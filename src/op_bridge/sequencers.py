@@ -12,7 +12,7 @@ from typing import Any, Sequence
 import mido
 
 from .score import Event, Note, Score, compile_events
-from .tape import tempo_cc_value
+from .tape import cc_value_to_tempo, tempo_cc_value
 
 CLOCK_TICKS_PER_BEAT = 24     # MIDI clock: pulses per quarter note
 TICKS_PER_SIXTEENTH = 6       # one song position unit (a "MIDI beat") is a 16th note, six clock ticks
@@ -178,14 +178,11 @@ def song_position_message(beat: float, ticks_per_beat: int = CLOCK_TICKS_PER_BEA
 
 
 def field_bpm_for_cc(value: int) -> int:
-    """The song BPM the Field adopts for a CC 80 value (inverse of tape.tempo_cc_value): 0-5 = 40-50 in 2s, 6-120 = 52-166, 121-127 = 168-180 in 2s."""
+    """The song BPM the Field adopts for a CC 80 value, as a whole number: tape.cc_value_to_tempo (the inverse of
+    tempo_cc_value: 0-5 = 40-50 in 2s, 6-120 = 52-166, 121-127 = 168-180 in 2s) for a value the Field accepts."""
     if not 0 <= value <= 127:
         raise ValueError("CC values are 0-127")
-    if value <= 5:
-        return 40 + 2 * value
-    if value <= 120:
-        return 46 + value
-    return 168 + 2 * (value - 121)
+    return int(round(cc_value_to_tempo(value)))
 
 
 def clock_plan(tempo: float, beats: float, ticks_per_beat: int = CLOCK_TICKS_PER_BEAT) -> dict[str, Any]:

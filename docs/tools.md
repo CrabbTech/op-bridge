@@ -160,12 +160,12 @@ before and the model relays `human_steps`.
 | Tool | What it does |
 |---|---|
 | `list_takes` / `get_take` | The session's takes, auditions included, with their audio length; the full record (score and analysis) of one. |
-| `view_spectrogram` | The spectrogram image of a take, audition or seed; `log_frequency=true` redraws it from 30 Hz. |
+| `view_spectrogram` | The spectrogram image of a take, audition or seed; `log_frequency=true` redraws it from 30 Hz, also for a sample cut or a backup stem named by its file stem. |
 | `hear_take` | An excerpt of a take's audio as an MCP audio block (16-bit WAV, 30 s at most) for clients and models that take audio input; the whole file is the resource `opbridge://takes/{id}.wav`. |
-| `measure_take` | Band levels, pitch track with vibrato, harmonic levels, periodic movement, onsets. |
+| `measure_take` | Band levels, pitch track with vibrato, harmonic levels, periodic movement, onsets, for a take, audition, seed, sample cut or backup stem by id. |
 | `speech_intelligibility` | STOI (0-1) of a vocoder or vocal take against the speech that was sent. |
 | `listener_status` | Is the local audio model installed, or the Gemini key configured. No network, no device. |
-| `listen_to_take` | Job. Ask an audio model about 1-30 s of a saved take. Local by default; Google only with `backend="gemini"`. |
+| `listen_to_take` | Job. Ask an audio model about 1-30 s of a saved take, seed, sample cut or backup stem. Local by default; Google only with `backend="gemini"`. |
 
 </details>
 
@@ -206,7 +206,7 @@ before and the model relays `human_steps`.
 | `capture_seed` | Device, job. Listen while the human plays: notes, chords, progression, key and tempo guesses, audio. |
 | `list_seeds` / `get_seed` | Seeds in the session; everything captured for one. |
 | `compile_arrangement` | Compile a node graph of sections, parts and automation into one score per part. |
-| `play_arrangement_part` | Device, job. Play or record one part, guarding its notes against the slot's playable range. |
+| `play_arrangement_part` | Device, job. Play or record one part, guarding its notes against the slot's playable range; the take is kept like `play`'s, spectrogram included. |
 
 </details>
 

@@ -44,6 +44,9 @@ def test_confined_tools_refuse_files_outside_home_and_still_read_the_sessions(ho
                lambda: srv.listen_to_take(outside, seconds=1),
                lambda: srv.speech_intelligibility("take-in", speech_wav=outside),
                lambda: srv.stream_to_tape(wav_path=outside),
+               lambda: srv.measure_take(outside),                           # by path through the shared lookup
+               lambda: srv.view_spectrogram(outside, log_frequency=True),
+               lambda: srv.hear_take(outside),
                lambda: srv.author_sampler_preset(1, "/etc/does-not-exist.wav", "x"),          # no probing for files either
                lambda: srv.sample_from_take(os.path.join(home, "..", "outside.wav"), 0.0, 0.5)]   # nor walking up out of home
     for call in refused:
@@ -59,7 +62,7 @@ def test_confined_tools_refuse_files_outside_home_and_still_read_the_sessions(ho
     assert srv.sample_from_take("take-in", 0.0, 0.5)["seconds"] == 0.5
     assert srv.sample_from_take(inside, 0.0, 0.5)["source"] == os.path.realpath(inside)
     assert srv.author_sampler_preset(1, inside, "ok")["slot"] == 1
-    assert srv.measure_take("take-in")["seconds"] == 1.0
+    assert srv.measure_take("take-in")["seconds"] == 1.0 and srv.measure_take(inside)["wav"] == os.path.realpath(inside)
     heard = []
     monkeypatch.setattr(L, "listen", lambda home_, source, report_dir, **kw: heard.append(source) or {"model_invoked": False})
     out = srv.listen_to_take(inside, seconds=1)

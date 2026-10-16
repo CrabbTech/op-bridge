@@ -29,7 +29,7 @@ from . import listener as LI
 from . import effects as FX, knowledge, presets as P, sampler as SM, sequencers as SQ, tape as T
 from .device import Field, find_midi_output, find_audio_input, midi_output_names, audio_devices, usb_layout
 from .jobs import Jobs, Job, Cancelled
-from .player import play_score, save_take
+from .player import TakeResult, play_score, save_take
 from .score import Score, compile_events, max_polyphony, validate, midi_to_name, pitch_to_midi
 from .seed import capture_seed as _capture_seed
 from .session import HOME, Config, Constraints, session_dir, list_sessions as _list_sessions, new_id, write_json, read_json, read_state, update_state
@@ -688,27 +688,11 @@ def _safe_name(name: str) -> str:
     return re.sub(r"[^a-zA-Z0-9_\-]+", "-", name).strip("-") or "sample"
 
 
-def _session_wav(d: str, take_id: str) -> str:
-    """The WAV behind a take, audition or seed id in session dir d; a path to a WAV also works (under OP_BRIDGE_HOME only
-    when the server is confined)."""
-    if take_id.lower().endswith(".wav") and (os.sep in take_id or os.path.isfile(os.path.expanduser(take_id))):
-        p = _confine(take_id)
-        if os.path.isfile(p):
-            return p
-        raise FileNotFoundError(f"no WAV at {take_id}")
-    tid = _id(take_id[:-4] if take_id.lower().endswith(".wav") else take_id)
-    for sub in ("takes", "seeds", "samples", "backups"):
-        p = os.path.join(d, sub, tid + ".wav")
-        if os.path.isfile(p):
-            return p
-    raise FileNotFoundError(f"no WAV for {take_id!r} in this session's takes, seeds, samples or backups (list_takes, list_seeds)")
-
-
 @mcp.tool(annotations=RW)
 def sample_from_take(take_id: str, start_s: float, end_s: float | None = None, name: str | None = None, fade_ms: float = 5.0, normalize_db: float | None = None) -> dict[str, Any]:
     """Cut a region out of a recorded take, audition or seed of the current session (its id, e.g. take-20260926-121031 or aud-20260926-121031; a WAV path also works, under OP_BRIDGE_HOME only when the server is confined) into sessions/<session>/samples/<name>.wav (get_status lists them): [start_s, end_s) in seconds of the take (end_s omitted = to the end), faded over fade_ms at both ends so it starts and ends at zero and loops without a click, optionally peak-normalized to normalize_db dBFS. Pass normalize_db=-1.0 unless you want the take's own level: the Field plays a sample at its recorded level, and a cut left at -22 dBFS came out about 16 dB quiet on the device. The cut keeps the take's sample rate and channels. Feed the path to author_sampler_preset (a synth sampler slot, 6 s at most; fits_sampler says whether it fits). This is the resampling loop: play a sound, record it, cut it, author it, install it."""
     cfg = _cfg(); d = _sess_dir(cfg)
-    src = _session_wav(d, take_id)
+    src = _take_wav(cfg, take_id)
     out_dir = os.path.join(d, "samples")
     os.makedirs(out_dir, exist_ok=True)
     base = _safe_name(name or f"{os.path.splitext(os.path.basename(src))[0]}-{start_s:.2f}s")
@@ -894,6 +878,26 @@ def play(score: Score, record: bool = True, name: str | None = None, wait: bool 
     return _run_or_job("play", name or "take", _expected(s), wait, lambda job: _play_and_keep(cfg, s, record, name or "take", job=job))
 
 
+def _keep_take(cfg: Config, res: TakeResult, tid: str, record: dict[str, Any]) -> dict[str, Any]:
+    """Keep a recorded take the way every playing tool does: the WAV of its live pair, that pair's spectrogram with the
+    score marks, and the JSON record (`record` with the id first and the wav after the analysis, the layout the files
+    have always had). Returns what the tool reports for it: take_id, wav, the analysis as recorded, and the
+    view_spectrogram call."""
+    d = _sess_dir(cfg)
+    wav = save_take(res, os.path.join(d, "takes", tid + ".wav"))
+    if res.live_pair:
+        x = res.recording.audio[:, res.live_pair[0] - 1: res.live_pair[1]].mean(axis=1)
+        an.spectrogram_png(x, res.recording.samplerate, os.path.join(d, "takes", tid + ".png"), marks=res.recording.marks)
+    rec: dict[str, Any] = {"id": tid}
+    for k, v in record.items():
+        rec[k] = v
+        if k == "analysis":
+            rec["wav"] = wav
+    rec.setdefault("wav", wav)
+    write_json(os.path.join(d, "takes", tid + ".json"), rec)
+    return {"take_id": tid, "wav": wav, "analysis": record.get("analysis"), "spectrogram": 'view_spectrogram("%s")' % tid}
+
+
 def _play_and_keep(cfg: Config, s: Score, record: bool, take_name: str, kind: str = "take", job: Job | None = None) -> dict[str, Any]:
     """Play a validated score on the device and, when recording, save and analyse the take the way play() does."""
     with _device(cfg, timeout=30.0 if job else 3.0) as f:
@@ -902,14 +906,7 @@ def _play_and_keep(cfg: Config, s: Score, record: bool, take_name: str, kind: st
     _stage(job, "analysing")
     out: dict[str, Any] = {"played": True, "seconds": round(res.seconds, 2), "events": res.events}
     if record and res.recording is not None:
-        tid = new_id(take_name)
-        d = _sess_dir(cfg)
-        wav = save_take(res, os.path.join(d, "takes", tid + ".wav"))
-        if res.live_pair:
-            x = res.recording.audio[:, res.live_pair[0] - 1: res.live_pair[1]].mean(axis=1)
-            an.spectrogram_png(x, res.recording.samplerate, os.path.join(d, "takes", tid + ".png"), marks=res.recording.marks)
-        write_json(os.path.join(d, "takes", tid + ".json"), {"id": tid, "score": s.model_dump(), "analysis": res.analysis, "wav": wav, "kind": kind})
-        out.update({"take_id": tid, "wav": wav, "analysis": res.analysis, "spectrogram": "view_spectrogram(\"%s\")" % tid})
+        out.update(_keep_take(cfg, res, new_id(take_name), {"score": s.model_dump(), "analysis": res.analysis, "kind": kind}))
     return out
 
 
@@ -990,19 +987,34 @@ def get_take(take_id: str) -> dict[str, Any]:
     return read_json(p)
 
 
+TAKE_FOLDERS = ("takes", "seeds", "samples", "backups")    # where a session keeps audio a tool can be pointed at by id
+
+
 def _take_wav(cfg: Config, id: str) -> str:
-    """The WAV of a take, audition or seed in the current session."""
-    d = _sess_dir(cfg); id = _id(id)
-    for sub in ("takes", "seeds"):
-        j = os.path.join(d, sub, id + ".json")
+    """The WAV behind an id in the current session: a take, audition or seed (its record's own wav field wins), a cut in
+    samples/ or a stem in backups/; a .wav suffix on the id is allowed. A path to a WAV also works, under OP_BRIDGE_HOME
+    only when the server is confined."""
+    if id.lower().endswith(".wav") and (os.sep in id or os.path.isfile(os.path.expanduser(id))):
+        p = _confine(id)
+        if os.path.isfile(p):
+            return p
+        raise FileNotFoundError(f"no WAV at {id}")
+    d = _sess_dir(cfg); tid = _id(id[:-4] if id.lower().endswith(".wav") else id)
+    for sub in TAKE_FOLDERS:
+        j = os.path.join(d, sub, tid + ".json")
         if os.path.exists(j):
             w = read_json(j).get("wav")
             if w and os.path.exists(w):
                 return w
-        w = os.path.join(d, sub, id + ".wav")
+        w = os.path.join(d, sub, tid + ".wav")
         if os.path.exists(w):
             return w
-    raise FileNotFoundError(f"no audio for {id!r} in session {cfg.current_session}; list_takes and list_seeds show the ids")
+    raise FileNotFoundError(f"no WAV for {id!r} in session {cfg.current_session}: not in its takes, seeds, samples or backups (list_takes and list_seeds show the ids)")
+
+
+def _beside(wav: str, suffix: str) -> str:
+    """A derived image next to a WAV, named after it: takes/<id>-log8000.png beside takes/<id>.wav."""
+    return os.path.join(os.path.dirname(wav), f"{os.path.splitext(os.path.basename(wav))[0]}-{suffix}.png")
 
 
 def _take_json(cfg: Config, id: str) -> dict[str, Any]:
@@ -1038,7 +1050,7 @@ def listen_to_take(id: str, start_s: float = 0.0, seconds: float = 15.0,
                    max_tokens: int | None = None, timeout_seconds: float = 300.0,
                    wait: bool | None = False, backend: Literal["local", "gemini"] = "local",
                    model: str | None = None) -> dict[str, Any]:
-    """Describe a saved take, seed, audition or absolute WAV path (under OP_BRIDGE_HOME only when the server is confined) with an audio model.
+    """Describe a saved take, seed, audition, sample cut or backup stem (by id), or an absolute WAV path (under OP_BRIDGE_HOME only when the server is confined), with an audio model.
     Default backend='local' uses offline Qwen2-Audio. Explicit backend='gemini' uploads the
     excerpt and question to Google, using the saved GEMINI_API_KEY; API charges may apply.
     Gemini model choices are in listener_status(backend='gemini'). No automatic retries.
@@ -1070,13 +1082,13 @@ def listen_to_take(id: str, start_s: float = 0.0, seconds: float = 15.0,
 
 @mcp.tool(annotations=RO)
 def view_spectrogram(id: str, log_frequency: bool = False, max_hz: float = 8000.0) -> Image:
-    """The spectrogram image of a take, audition or seed (time left to right, frequency bottom to top, red lines are score marks). log_frequency=true redraws it with a logarithmic axis from 30 Hz, which shows bass and low-mid detail the linear view hides."""
+    """The spectrogram image of a take, audition or seed (time left to right, frequency bottom to top, red lines are score marks). log_frequency=true redraws it with a logarithmic axis from 30 Hz, which shows bass and low-mid detail the linear view hides; redrawn, it also works for a sample cut or a backup stem named by its file stem."""
     cfg = _cfg()
     if log_frequency or max_hz != 8000.0:
         import soundfile as sf
         wav = _take_wav(cfg, id)
         x, sr = sf.read(wav, dtype="float32", always_2d=True)
-        out = os.path.join(os.path.dirname(wav), f"{id}-{'log' if log_frequency else 'lin'}{int(max_hz)}.png")
+        out = _beside(wav, f"{'log' if log_frequency else 'lin'}{int(max_hz)}")
         an.spectrogram_png(x.mean(axis=1), sr, out, max_hz=max_hz, log_frequency=log_frequency)
         return Image(path=out)
     return Image(path=_take_png(cfg, id))
@@ -1084,7 +1096,7 @@ def view_spectrogram(id: str, log_frequency: bool = False, max_hz: float = 8000.
 
 @mcp.tool(annotations=RO)
 def hear_take(id: str, start_s: float = 0.0, seconds: Annotated[float, Param(gt=0, le=30)] = 10.0, channels: list[int] | None = None) -> Audio:
-    """The sound of a take, audition or seed as an MCP audio block (16-bit WAV), for clients and models that take audio input. A text-only model sees only that audio arrived: for words about the sound use listen_to_take, for numbers measure_take, for a picture view_spectrogram. start_s and seconds (30 at most) cut the excerpt; channels are 1-based (default: the first two, the live pair of a saved take). The whole file is also the resource opbridge://takes/{id}.wav."""
+    """The sound of a take, audition, seed, sample cut or backup stem (by id) as an MCP audio block (16-bit WAV), for clients and models that take audio input. A text-only model sees only that audio arrived: for words about the sound use listen_to_take, for numbers measure_take, for a picture view_spectrogram. start_s and seconds (30 at most) cut the excerpt; channels are 1-based (default: the first two, the live pair of a saved take). The whole file is also the resource opbridge://takes/{id}.wav."""
     import io
     import soundfile as sf
     cfg = _cfg(); wav = _take_wav(cfg, id)
@@ -1104,7 +1116,7 @@ def hear_take(id: str, start_s: float = 0.0, seconds: Annotated[float, Param(gt=
 
 @mcp.tool(annotations=RO)
 def measure_take(id: str, f0_hz: float | None = None, start_s: float = 0.0, end_s: float | None = None) -> dict[str, Any]:
-    """Deeper numbers for a take, audition or seed (optionally a time window): level and peak, six band levels (sub, bass, low_mid, mid, presence, air, dBFS), a pitch track summary (median f0, note, cents, stability, voiced fraction), the levels of the first twelve harmonics against f0 (given, or the pitch track's), periodic movement (rate in Hz, prominence, swing in dB: a phaser, LFO or tremolo shows here), onset count, and a log-frequency spectrogram to view with view_spectrogram(id, log_frequency=true)."""
+    """Deeper numbers for a take, audition, seed, sample cut or backup stem, by id (optionally a time window): level and peak, six band levels (sub, bass, low_mid, mid, presence, air, dBFS), a pitch track summary (median f0, note, cents, stability, voiced fraction), the levels of the first twelve harmonics against f0 (given, or the pitch track's), periodic movement (rate in Hz, prominence, swing in dB: a phaser, LFO or tremolo shows here), onset count, and a log-frequency spectrogram to view with view_spectrogram(id, log_frequency=true)."""
     import soundfile as sf
     cfg = _cfg()
     wav = _take_wav(cfg, id)
@@ -1133,7 +1145,7 @@ def measure_take(id: str, f0_hz: float | None = None, start_s: float = 0.0, end_
         thr = float(np.percentile(ostr, 90)) * 0.6 + float(np.median(ostr)) * 0.4
         peaks = [i for i in range(1, len(ostr) - 1) if ostr[i] > thr and ostr[i] >= ostr[i - 1] and ostr[i] >= ostr[i + 1]]
         out["onsets"] = {"count": len(peaks), "first_s": [round(float(ot[i]), 2) for i in peaks[:12]]}
-    png = os.path.join(os.path.dirname(wav), f"{id}-log8000.png")
+    png = _beside(wav, "log8000")
     an.spectrogram_png(x, sr, png, log_frequency=True)
     out["log_spectrogram"] = f'view_spectrogram("{id}", log_frequency=true)'
     return out
@@ -1397,16 +1409,9 @@ def play_drums(pattern: Pattern, kit_slot: Slot | None = None, record: bool = Tr
         _stage(job, "analysing")
         out: dict[str, Any] = {"played": True, "seconds": round(res.seconds, 2), "hits": len(score.notes), "grid": DR.render_grid(d), "on_tape": to_tape, "clock_sent": score.send_clock}
         if record and res.recording is not None:
-            tid = new_id(name or ("drums-tape" if to_tape else "drums"))
-            dd = _sess_dir(cfg)
-            wav = save_take(res, os.path.join(dd, "takes", tid + ".wav"))
-            analysis = _drum_analysis(res, score)
-            if res.live_pair:
-                x = res.recording.audio[:, res.live_pair[0] - 1: res.live_pair[1]].mean(axis=1)
-                an.spectrogram_png(x, res.recording.samplerate, os.path.join(dd, "takes", tid + ".png"), marks=res.recording.marks)
-            write_json(os.path.join(dd, "takes", tid + ".json"), {"id": tid, "score": score.model_dump(), "pattern": pattern, "analysis": analysis, "wav": wav,
-                                                                  "kind": "tape" if to_tape else "take", "tape_track": _tape_track(armed)})
-            out.update({"take_id": tid, "wav": wav, "analysis": analysis, "spectrogram": 'view_spectrogram("%s")' % tid})
+            out.update(_keep_take(cfg, res, new_id(name or ("drums-tape" if to_tape else "drums")),
+                                  {"score": score.model_dump(), "pattern": pattern, "analysis": _drum_analysis(res, score),
+                                   "kind": "tape" if to_tape else "take", "tape_track": _tape_track(armed)}))
         return out
     return _run_or_job("play_drums", name or "drums", _expected(score), wait, work)
 
@@ -1733,13 +1738,10 @@ def speak_through_vocoder(text: str | None = None, lines: list[dict[str, Any]] |
         out: dict[str, Any] = {"spoken": True, "lines": [{k: v for k, v in r.items() if k != "path"} for r in rendered], "speech_wav": wav, "chords": [c for _, _, c in segs],
                                "chord_beats": [[round(s0, 3), round(d0, 3)] for s0, d0, _ in segs], "seconds": round(res.seconds, 2), "on_tape": to_tape, "clock": send_clock}
         if record and res.recording is not None:
-            tid = new_id(name or ("vocoder-tape" if to_tape else "vocoder"))
-            take = save_take(res, os.path.join(d, "takes", tid + ".wav"))
-            if res.live_pair:
-                x = res.recording.audio[:, res.live_pair[0] - 1: res.live_pair[1]].mean(axis=1)
-                an.spectrogram_png(x, res.recording.samplerate, os.path.join(d, "takes", tid + ".png"), marks=res.recording.marks)
-            write_json(os.path.join(d, "takes", tid + ".json"), {"id": tid, "score": score.model_dump(), "text": full_text, "lines": out["lines"], "speech_wav": wav, "analysis": res.analysis, "wav": take, "kind": "tape" if to_tape else "vocoder", "tape_track": _tape_track(armed)})
-            out.update({"take_id": tid, "wav": take, "analysis": {k: v for k, v in res.analysis.items() if k != "notes"}, "spectrogram": 'view_spectrogram("%s")' % tid,
+            kept = _keep_take(cfg, res, new_id(name or ("vocoder-tape" if to_tape else "vocoder")),
+                              {"score": score.model_dump(), "text": full_text, "lines": out["lines"], "speech_wav": wav, "analysis": res.analysis,
+                               "kind": "tape" if to_tape else "vocoder", "tape_track": _tape_track(armed)})
+            out.update({**kept, "analysis": {k: v for k, v in res.analysis.items() if k != "notes"},
                         "hint": "silence means the Field's input is not on usb audio or the input is off; a dry voice with no chords means no vocoder preset is loaded"})
             try:
                 if res.live_pair:
@@ -2038,7 +2040,7 @@ def compile_arrangement(arrangement: Arrangement) -> dict[str, Any]:
 @mcp.tool(annotations=OVERWRITES)
 def play_arrangement_part(arrangement: Arrangement, part: str, record: bool = True, to_tape: bool = False, auto_transpose: bool = True, name: str | None = None, wait: bool | None = None,
                           armed: Annotated[AcceptedElicitation[TapeArmed] | Asked, Resolve(_ask_tape_armed_for_tape)] = None) -> dict[str, Any]:
-    """Play one part of an arrangement on its sound (selected first), guarding its notes against the slot's playable range. With to_tape=true the human must have selected the part's track and armed recording (a client that shows forms asks them inside this call; declining cancels); no tempo change is sent, and the tape is stopped at the end. Parts longer than about 25 s run as a background job (poll job_status for the same result)."""
+    """Play one part of an arrangement on its sound (selected first), guarding its notes against the slot's playable range; with record=true the take is kept like play's (USB capture, analysis, spectrogram). With to_tape=true the human must have selected the part's track and armed recording (a client that shows forms asks them inside this call; declining cancels); no tempo change is sent, and the tape is stopped at the end. Parts longer than about 25 s run as a background job (poll job_status for the same result)."""
     cfg = _cfg()
     out = AR.compile_arrangement(arrangement)
     if part not in out["parts"]:
@@ -2071,14 +2073,10 @@ def play_arrangement_part(arrangement: Arrangement, part: str, record: bool = Tr
         _stage(job, "analysing")
         result: dict[str, Any] = {"played": True, "part": part, "seconds": round(res.seconds, 2), "guard": guard, "on_tape": to_tape}
         if record and res.recording is not None:
-            tid = new_id(name or f"arr-{part}")
-            d = _sess_dir(cfg)
-            wav = save_take(res, os.path.join(d, "takes", tid + ".wav"))
-            a = res.analysis
-            if sound.get("kind") == "drum":
-                a = _drum_analysis(res, score)
-            write_json(os.path.join(d, "takes", tid + ".json"), {"id": tid, "part": part, "score": score.model_dump(), "analysis": a, "wav": wav, "kind": "tape" if to_tape else "take", "tape_track": _tape_track(armed)})
-            result.update({"take_id": tid, "wav": wav, "analysis": {k: v for k, v in a.items() if k != "notes"}})
+            a = _drum_analysis(res, score) if sound.get("kind") == "drum" else res.analysis
+            kept = _keep_take(cfg, res, new_id(name or f"arr-{part}"),
+                              {"part": part, "score": score.model_dump(), "analysis": a, "kind": "tape" if to_tape else "take", "tape_track": _tape_track(armed)})
+            result.update({**kept, "analysis": {k: v for k, v in a.items() if k != "notes"}})
         return result
     return _run_or_job("play_arrangement_part", name or f"arr-{part}", _expected(score), wait, work)
 
