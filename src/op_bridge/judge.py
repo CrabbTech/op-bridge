@@ -12,13 +12,20 @@ weights, the rubric and the option descriptions are all here, where they can be 
 from __future__ import annotations
 
 import json
+import math
 import os
+import time
 import urllib.request
+from concurrent.futures import ThreadPoolExecutor, TimeoutError as FutureTimeout
 from typing import Any
 
+from .jobs import check
 from .sounds import local_rank
 
 JEV_URL = "https://api.typesafe.ai/v1/systemone"
+JEV_TIMEOUT = 15.0           # seconds one Jev request may take
+JEV_WORKERS = 4              # Jev requests in flight at once while ranking
+JEV_TYPICAL_SECONDS = 3.0    # what one request usually takes: the server's estimate for turning a long ranking into a job
 
 LEGEND = {
     "attack_ms": "time from note-on to the level peak; under 15 is instant, over 150 is a swell",
@@ -99,7 +106,7 @@ def _state(candidate: dict[str, Any]) -> dict[str, Any]:
     return keep
 
 
-def jev_ask(candidate: dict[str, Any], questions: dict[str, Any], timeout: float = 15.0) -> dict[str, Any] | None:
+def jev_ask(candidate: dict[str, Any], questions: dict[str, Any], timeout: float = JEV_TIMEOUT) -> dict[str, Any] | None:
     key = os.environ.get("TYPESAFE_API_KEY")
     if not key:
         return None
@@ -120,10 +127,10 @@ def jev_taxonomy(candidate: dict[str, Any]) -> dict[str, Any] | None:
     return {q: {"choice": a.get("choice"), "confidence": a.get("confidence"), "probabilities": a.get("probabilities")} for q, a in ans.items()}
 
 
-def jev_match(candidate: dict[str, Any], request: str) -> tuple[float, float] | None:
+def jev_match(candidate: dict[str, Any], request: str, timeout: float = JEV_TIMEOUT) -> tuple[float, float] | None:
     """(score 0-1, confidence) for how well the candidate fits the request."""
     q = {"match": {"type": "score", "instructions": f"How well does this sound fit the request: \"{request}\"? Judge from its descriptors, measurements, engine and name.", "criteria": MATCH_RUBRIC}}
-    ans = jev_ask(candidate, q)
+    ans = jev_ask(candidate, q, timeout=timeout)
     if not ans or "match" not in ans:
         return None
     a = ans["match"]
@@ -165,19 +172,60 @@ def jev_score(candidate: dict[str, Any], criteria: str) -> float | None:
     return composite(m[0], candidate.get("taxonomy"), implied(criteria))
 
 
-def rank(candidates: list[dict[str, Any]], criteria: str, top: int = 5) -> dict[str, Any]:
-    """Best candidates for a request: {"judge": "jev"|"local", "wants": {...}, "ranked": [(score, candidate)...]}."""
+def expected_rank_seconds(n: int) -> float:
+    """How long ranking n candidates should take: nothing with the local rules; with Jev one typical request per batch of
+    JEV_WORKERS candidates, which is what the server uses to turn a long ranking into a job."""
+    if n <= 0 or not jev_available():
+        return 0.0
+    return math.ceil(n / JEV_WORKERS) * JEV_TYPICAL_SECONDS + 0.5
+
+
+def rank(candidates: list[dict[str, Any]], criteria: str, top: int = 5, deadline: float | None = None, cancel=None,
+         progress=lambda text: None) -> dict[str, Any]:
+    """Best candidates for a request: {"judge": "jev"|"local", "wants": {...}, "ranked": [(score, candidate)...]}.
+    With Jev the match questions go out JEV_WORKERS at a time, each within JEV_TIMEOUT and within `deadline` (a
+    time.monotonic() value, so a tool call stays inside its limit); when a request fails or the deadline passes, the
+    local rules rank instead and "fallback" says why. `cancel` (a job's event) stops the wait between answers and
+    `progress` hears which answer is awaited."""
     wants = implied(criteria)
     if jev_available() and candidates:
-        scored = []
-        ok = True
-        for c in candidates:
-            m = jev_match(c, criteria)
-            if m is None:
-                ok = False; break
-            scored.append((composite(m[0], c.get("taxonomy"), wants), c))
-        if ok:
+        matches, why = _jev_matches(candidates, criteria, deadline, cancel, progress)
+        if matches is not None:
+            scored = [(composite(m[0], c.get("taxonomy"), wants), c) for m, c in zip(matches, candidates)]
             scored.sort(key=lambda x: -x[0])
             return {"judge": "jev", "wants": wants, "ranked": scored[:top]}
-    ranked = local_rank(candidates, criteria)
-    return {"judge": "local", "wants": wants, "ranked": ranked[:top]}
+        return {"judge": "local", "wants": wants, "ranked": local_rank(candidates, criteria)[:top], "fallback": why}
+    return {"judge": "local", "wants": wants, "ranked": local_rank(candidates, criteria)[:top]}
+
+
+def _match_by(candidate: dict[str, Any], criteria: str, deadline: float | None) -> tuple[float, float] | None:
+    """One candidate's match within what is left of the deadline; None, like a failed request, when nothing is left."""
+    timeout = JEV_TIMEOUT if deadline is None else min(JEV_TIMEOUT, deadline - time.monotonic())
+    if timeout <= 0.05:
+        return None
+    return jev_match(candidate, criteria, timeout=timeout)
+
+
+def _jev_matches(candidates: list[dict[str, Any]], criteria: str, deadline: float | None, cancel, progress) -> tuple[list | None, str | None]:
+    """Jev's match for every candidate, JEV_WORKERS requests in flight at a time: (matches, None), or (None, why) as soon
+    as one request fails or runs out of time. Requests still in flight then end on their own timeouts, unwaited."""
+    started = time.monotonic()
+    pool = ThreadPoolExecutor(max_workers=JEV_WORKERS, thread_name_prefix="op-bridge-jev")
+    try:
+        futures = [pool.submit(_match_by, c, criteria, deadline) for c in candidates]
+        matches = []
+        for i, fut in enumerate(futures):
+            check(cancel)
+            progress(f"waiting for Jev on sound {i + 1} of {len(candidates)}")
+            try:
+                m = fut.result(timeout=None if deadline is None else max(0.0, deadline - time.monotonic()) + 1.0)
+            except FutureTimeout:
+                m = None
+            if m is None:
+                allowed = f", {deadline - started:.0f} s allowed" if deadline is not None else ""
+                return None, (f"Jev gave no answer for sound {i + 1} of {len(candidates)} ({time.monotonic() - started:.0f} s in{allowed}); "
+                              "ranked by the local rules instead")
+            matches.append(m)
+        return matches, None
+    finally:
+        pool.shutdown(wait=False, cancel_futures=True)

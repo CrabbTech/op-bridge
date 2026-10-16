@@ -1976,14 +1976,26 @@ def audit_sound(kind: Kind = "synth", slot: Slot = 1, notes: list[str | int] | N
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=True, open_world_hint=True))
-def find_sounds(query: str, top: int = 5, kind: Kind | None = None) -> dict[str, Any]:
-    """Search the sound index with a plain request such as "dark sustained bass" or "bright plucky keys". Uses the Jev judge when TYPESAFE_API_KEY is set, otherwise the local rule-based ranking. Returns the best few with their tags and where they live."""
+def find_sounds(query: str, top: int = 5, kind: Kind | None = None, wait: bool | None = None) -> dict[str, Any]:
+    """Search the sound index with a plain request such as "dark sustained bass" or "bright plucky keys". Uses the Jev judge when TYPESAFE_API_KEY is set, otherwise the local rule-based ranking. Returns the best few with their tags and where they live. Jev is asked about a few sounds at a time; a large index runs as a job (poll job_status; wait=false forces one, wait=true forces waiting), and when Jev cannot answer for every sound within the call's time the local rules rank instead and the result says so under fallback."""
     idx = SO.load_index(HOME)
     cands = [{"id": sid, **{k: v for k, v in e.items() if k not in ("per_note", "spectrogram")}} for sid, e in idx["sounds"].items() if not kind or e.get("kind") == kind]
     if not cands:
         return {"judge": None, "results": [], "hint": "the sound index is empty; run audit_sound on slots (or kit_map for drums) first"}
-    r = JU.rank(cands, query, top=top)
-    return {"judge": r["judge"], "request_implies": r["wants"], "results": [{"score": round(float(s), 3), **{k: v for k, v in c.items() if k not in ("measured", "per_register", "taxonomy", "summary")}} for s, c in r["ranked"]], "indexed": len(cands)}
+    expected = JU.expected_rank_seconds(len(cands))
+
+    def work(job):
+        # inline, the ranking must end inside the tool call; as a job, or when the caller insists on waiting, every
+        # request may take its full time
+        budget = max(1.0, SYNC_LIMIT - 2.0) if job is None and wait is not True else len(cands) * JU.JEV_TIMEOUT
+        r = JU.rank(cands, query, top=top, deadline=time.monotonic() + budget, cancel=_cancel(job), progress=lambda text: _stage(job, text))
+        out: dict[str, Any] = {"judge": r["judge"], "request_implies": r["wants"],
+                               "results": [{"score": round(float(s), 3), **{k: v for k, v in c.items() if k not in ("measured", "per_register", "taxonomy", "summary")}} for s, c in r["ranked"]],
+                               "indexed": len(cands)}
+        if r.get("fallback"):
+            out["fallback"] = r["fallback"]
+        return out
+    return _run_or_job("find_sounds", "find-sounds", expected, wait, work)
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))
@@ -1997,6 +2009,7 @@ def sound_search(slot: Slot, want: str, iterations: Annotated[int, Param(ge=1, l
 
     def work(job):
         rolls = []
+        t0 = time.monotonic()
         with _device(cfg, timeout=30.0 if job else 3.0) as f:
             f.select_synth_slot(slot); time.sleep(0.4)
             for i in range(iterations):
@@ -2017,13 +2030,18 @@ def sound_search(slot: Slot, want: str, iterations: Annotated[int, Param(ge=1, l
                 feats = SO.SoundFeatures(**{k: deep[k] for k in SO.SoundFeatures.__dataclass_fields__})
                 tg = SO.tags_for(feats, m)
                 rolls.append({"roll": i + 1, "descriptors": SO.describe(deep), "tags": tg["tags"], "roles": tg["roles"], "measured": {k: deep.get(k) for k in ("attack_ms", "sustain_ratio_db", "centroid_hz", "odd_even_db", "inharmonic_share", "brightness_change", "level_mod_hz")}, "brightness_hz": feats.centroid_hz, "attack_ms": feats.attack_ms, "sustain_db": feats.sustain_ratio_db, "peak_db": feats.peak_db})
-        ranked = JU.rank([r for r in rolls if not r.get("silent")], want, top=len(rolls))
+        # inline, the ranking gets what is left of the tool call after the rolls; as a job every request may take its full time
+        deadline = t0 + max(1.0, SYNC_LIMIT - 1.0) if job is None and wait is not True else None
+        ranked = JU.rank([r for r in rolls if not r.get("silent")], want, top=len(rolls), deadline=deadline, cancel=_cancel(job), progress=lambda text: _stage(job, text))
         best = ranked["ranked"][0] if ranked["ranked"] else None
-        return {"slot": slot, "want": want, "judge": ranked["judge"], "rolls": rolls,
-                "best_roll": best[1]["roll"] if best else None, "best_score": round(float(best[0]), 3) if best else None,
-                "loaded_now": f"roll {len(rolls)}, the last one; the Field cannot recall an earlier roll, so if the best was earlier, roll again toward it or accept this one",
-                "to_keep": "ask the human to hold the sound key for two seconds, which saves the loaded sound as a snapshot; a program change reloads the saved preset and discards the roll"}
-    return _run_or_job("sound_search", f"search-synth-{slot}", 0.5 + iterations * (seconds + 1.7) + 1.0, wait, work)
+        out = {"slot": slot, "want": want, "judge": ranked["judge"], "rolls": rolls,
+               "best_roll": best[1]["roll"] if best else None, "best_score": round(float(best[0]), 3) if best else None,
+               "loaded_now": f"roll {len(rolls)}, the last one; the Field cannot recall an earlier roll, so if the best was earlier, roll again toward it or accept this one",
+               "to_keep": "ask the human to hold the sound key for two seconds, which saves the loaded sound as a snapshot; a program change reloads the saved preset and discards the roll"}
+        if ranked.get("fallback"):
+            out["fallback"] = ranked["fallback"]
+        return out
+    return _run_or_job("sound_search", f"search-synth-{slot}", 0.5 + iterations * (seconds + 1.7) + 1.0 + JU.expected_rank_seconds(iterations), wait, work)
 
 
 @mcp.tool(annotations=RO)

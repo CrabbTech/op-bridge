@@ -115,7 +115,7 @@ before and the model relays `human_steps`.
 | `audition_slots` | Device, job. Audition a list of slots in one call, one compact line per slot. |
 | `slot_profile` | Engine, name, sampler root and playable range of a slot, from its file in the latest disk backup. |
 | `audit_sound` | Device. Measure a slot at three pitches, derive tags and roles, store it in the sound index. |
-| `find_sounds` | Rank the sound index against a plain request ("dark sustained bass"). |
+| `find_sounds` | Rank the sound index against a plain request ("dark sustained bass"). With Jev, a few requests at a time; a large index runs as a job, and a ranking Jev cannot finish in time falls back to the local rules and says so. |
 | `sound_search` | Device, job. Randomize a slot repeatedly and score each roll against a request; the last roll is what stays loaded. |
 | `list_effects` | The ten effects with their knob names, character and uses. |
 | `slot_effects` | Which effect a slot's saved preset carries and its knob values. |

@@ -228,7 +228,9 @@ SOUNDS_GUIDE = """Sounds: what a slot can play, what it sounds like, and how to 
   decaying/short, harmonic/noisy, static/moving) and role suggestions (bass, pad, keys, pluck, lead, drone, fx,
   percussive), and stores everything in the sound index. Audit each slot once; then reason from the index.
 - find_sounds(query): ranks the index against a plain request. With TYPESAFE_API_KEY the Jev judge scores
-  candidates; otherwise a local rule-based ranking does. Either way the model reads only the top picks.
+  candidates, a few at a time (a large index runs as a job; when Jev cannot answer in time the local rules rank
+  and the result says so under fallback); otherwise a local rule-based ranking does. Either way the model reads
+  only the top picks.
 - sound_search(slot, want): randomizes the loaded patch and auditions each roll, scoring rolls against the
   request. The Field cannot recall an earlier roll and a program change discards the current one, so when a
   roll is right, ask the human to hold the sound key for two seconds to snapshot it, then read the snapshot
