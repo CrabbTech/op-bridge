@@ -64,21 +64,22 @@ class Bend(BaseModel):
 
 
 class Sustain(BaseModel):
-    start: float
-    end: float
+    start: float = Field(ge=0, description="beat where the sustain pedal (CC 64) goes down")
+    end: float = Field(gt=0, description="beat where it comes up")
 
 
 class Score(BaseModel):
-    tempo: float = Field(default=100.0, ge=20, le=300)
+    """What the Field plays: notes, CC automation, pitch bends and sustain on a beat grid; get_guide("score") has an example."""
+    tempo: float = Field(default=100.0, ge=20, le=300, description="BPM; also sets the Field's tempo and the MIDI clock rate while playing")
     beats_per_bar: int = Field(default=4, ge=1, le=16)
     swing: float = Field(default=0.0, ge=0, le=1, description="delays every second 8th note; 0.5 is a classic triplet swing")
     humanize_ms: float = Field(default=0.0, ge=0, le=60, description="random timing jitter, standard deviation")
-    humanize_velocity: int = Field(default=0, ge=0, le=40)
+    humanize_velocity: int = Field(default=0, ge=0, le=40, description="random velocity jitter, standard deviation")
     seed: int | None = Field(default=None, description="random seed for humanize, for repeatable takes")
-    notes: list[Note] = Field(default_factory=list)
-    cc: list[Automation] = Field(default_factory=list)
-    bends: list[Bend] = Field(default_factory=list)
-    sustain: list[Sustain] = Field(default_factory=list)
+    notes: list[Note] = Field(default_factory=list, description="the notes; a chord is notes with the same start")
+    cc: list[Automation] = Field(default_factory=list, description="CC automation lanes")
+    bends: list[Bend] = Field(default_factory=list, description="pitch bend lanes")
+    sustain: list[Sustain] = Field(default_factory=list, description="sustain pedal spans")
     length_beats: float | None = Field(default=None, description="total length; default is the last event plus a tail")
     tail_seconds: float = Field(default=1.5, ge=0, le=20, description="recording continues this long after the last note-off")
     send_clock: bool = Field(default=True, description="send MIDI clock at the score tempo while playing")
@@ -225,6 +226,11 @@ def validate(score: Score, cfg: Config) -> list[str]:
             problems.append(str(e)); continue
         if not 24 <= m <= 108:
             problems.append(f"pitch {n.pitch} is outside the useful range C1-C8")
+    for a in score.cc:
+        try:
+            a.cc_number()
+        except ValueError as e:
+            problems.append(str(e))
     if cfg.guided():
         if cons.tempo is not None and abs(score.tempo - cons.tempo) > 0.01:
             problems.append(f"tempo must be {cons.tempo} in this session")
@@ -246,6 +252,8 @@ def validate(score: Score, cfg: Config) -> list[str]:
             group = _cc_group(a.param)
             if group == "sound_design" and not cons.allow_sound_design:
                 problems.append(f"automation of {a.param} is sound design, reserved for the human")
+            if group == "sound_select" and not cons.allow_sound_select:
+                problems.append(f"automation of {a.param} selects a sound, reserved for the human")
             if group == "master" and not cons.allow_master:
                 problems.append(f"automation of {a.param} touches the master bus, reserved for the human")
             if group == "mixer" and not cons.allow_mixer:
@@ -258,14 +266,17 @@ def validate(score: Score, cfg: Config) -> list[str]:
 
 
 def _cc_group(param: str) -> str:
+    """Which guided-mode permission a CC falls under: sound_design, sound_select, master, mixer, transport or other."""
     if param.isdigit():
         n = int(param)
-        if 46 <= n <= 63: return "sound_design"
+        if 1 <= n <= 4 or 46 <= n <= 63: return "sound_design"
+        if n in (93, 102): return "sound_select"
         if 70 <= n <= 77 or 90 <= n <= 92: return "master"
         if n in (7, 9, 10): return "mixer"
         if 78 <= n <= 88 or n in (104, 105): return "transport"
         return "other"
-    if param.startswith(("engine", "attack", "decay", "sustain", "release", "fx", "lfo", "randomize", "reset")): return "sound_design"
+    if param.startswith(("engine", "attack", "decay", "sustain", "release", "fx", "lfo", "midi_lfo", "randomize", "reset")): return "sound_design"
+    if param in ("mode", "slot_select"): return "sound_select"
     if param.startswith(("master", "eq_")): return "master"
     if param.startswith("mixer_"): return "mixer"
     if param.startswith("tape_") or param in ("tempo", "metronome", "octave"): return "transport"

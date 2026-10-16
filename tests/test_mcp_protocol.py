@@ -1,0 +1,305 @@
+"""The MCP surface as a client sees it, driven in-process through the SDK's own Client (protocol 2026-07-28): the typed
+schemas, titles, hints and cache hint in tools/list, the take resources and the audio block, and the forms the tools put
+to the human when the client can show them. No test opens the device: the calls that would reach the Field run against a
+stand-in that records what was sent, and the Field must not be in disk mode."""
+import base64
+import contextlib
+import io
+import json
+import os
+import time
+
+import anyio
+import numpy as np
+import pytest
+import soundfile as sf
+from mcp import Client, MCPError
+from mcp.server.mcpserver.exceptions import ToolError
+from mcp.types import ElicitResult
+from PIL import Image as PILImage
+
+from op_bridge import presets as P, server as srv, session
+from op_bridge.player import TakeResult
+from op_bridge.score import Automation, Note, Score, validate
+from op_bridge.session import Config, read_state, session_dir
+
+
+@pytest.fixture
+def home(tmp_path, monkeypatch):
+    """An empty home for the server, the session module and the catalogue; nothing in the real ~/Music/op-bridge is touched."""
+    d = tmp_path / "home"
+    d.mkdir()
+    monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
+    monkeypatch.setattr(session, "HOME", str(d))
+    monkeypatch.setattr(session, "STATE_PATH", str(d / "device-state.json"))
+    monkeypatch.setattr(srv, "HOME", str(d))
+    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
+    return str(d)
+
+
+class _SentLog:
+    """Stands in for the connected Field: remembers what the bridge would send and opens no device."""
+    def __init__(self):
+        self.sent = []
+
+    def __getattr__(self, name):
+        return lambda *a, **k: self.sent.append((name, *a))
+
+
+@pytest.fixture
+def field_log(monkeypatch):
+    log = _SentLog()
+    monkeypatch.setattr(srv, "_field", lambda cfg: contextlib.nullcontext(log))
+    monkeypatch.setattr(srv, "play_score", lambda field, score, **kw: TakeResult(None, None, None, 0, 0.0))
+    return log
+
+
+def _take(tid: str, seconds: float = 2.0, sr: int = 44100) -> str:
+    """A saved take in the current session: WAV, record and spectrogram, the files the tools and resources read."""
+    d = session_dir(Config.load().current_session)
+    t = np.arange(int(seconds * sr)) / sr
+    x = np.stack([0.4 * np.sin(2 * np.pi * 220 * t), 0.2 * np.sin(2 * np.pi * 330 * t)], axis=1).astype("float32")
+    wav = os.path.join(d, "takes", tid + ".wav")
+    sf.write(wav, x, sr, subtype="FLOAT")
+    session.write_json(os.path.join(d, "takes", tid + ".json"), {"id": tid, "kind": "take", "score": {"tempo": 100}, "analysis": {"peak_db": -8.0, "notes_heard": 1}, "wav": wav})
+    PILImage.new("RGB", (8, 4), (20, 20, 20)).save(os.path.join(d, "takes", tid + ".png"))
+    return wav
+
+
+def _data(result):
+    assert not result.is_error, result.content
+    return result.structured_content
+
+
+def _text(result) -> str:
+    return "\n".join(c.text for c in result.content if getattr(c, "type", "") == "text")
+
+
+def _answer(asked: list, content=None, action="accept"):
+    """An elicitation callback for the in-memory client: records the question, returns one fixed answer."""
+    async def cb(ctx, params):
+        asked.append(params.message)
+        return ElicitResult(action=action, content=content)
+    return cb
+
+
+SCORE = {"tempo": 100, "notes": [{"start": 0, "duration": 1, "pitch": "D4"}]}
+BEAT = {"tempo": 100, "kit_map": {"BD": 53, "SN": 55}, "patterns": {"A": {"BD": "x.......x.......", "SN": "....x.......x..."}}}
+
+
+# --------------------------------------------------------------------------- what tools/list says
+
+@pytest.mark.anyio
+async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
+    async with Client(srv._server) as c:
+        res = await c.list_tools()
+        tools = {t.name: t for t in res.tools}
+        assert len(tools) == 73 and "hear_take" in tools
+        assert res.ttl_ms == 3_600_000 and res.cache_scope == "public", "the tool list never changes while the server runs"
+        assert all(t.title for t in res.tools) and tools["record_to_tape"].title == "Record to tape"
+        play = tools["play"].input_schema
+        assert "Score" in play["$defs"] and {"tempo", "notes", "cc", "bends", "sustain", "swing"} <= set(play["$defs"]["Score"]["properties"])
+        assert play["$defs"]["Note"]["properties"]["pitch"]["description"].startswith("MIDI number")
+        assert "armed" not in tools["record_to_tape"].input_schema["properties"], "the form fills it, not the model"
+        sel = tools["select_sound"].input_schema["properties"]
+        assert sel["kind"]["enum"] == ["synth", "drum"] and (sel["slot"]["minimum"], sel["slot"]["maximum"]) == (1, 8)
+        assert set(tools["human_steps"].input_schema["properties"]["topic"]["enum"]) == set(srv.HUMAN_STEPS)
+        assert {"play", "stop", "loop_in", "midi_start"} <= set(tools["tape"].input_schema["properties"]["action"]["enum"])
+        assert tools["set_effect"].input_schema["properties"]["knobs"]["additionalProperties"]["type"] == "number", "the fazer takes a rate in Hz"
+        assert tools["play"].output_schema["type"] == "object"
+        a = {n: t.annotations for n, t in tools.items()}
+        assert a["get_status"].read_only_hint is True and a["play"].destructive_hint is False
+        assert a["randomize_sound"].destructive_hint and a["install_presets"].destructive_hint and a["record_to_tape"].destructive_hint
+        assert a["set_tempo"].idempotent_hint and a["select_sound"].idempotent_hint
+        assert a["find_sounds"].open_world_hint and a["listen_to_take"].open_world_hint and not a["play"].open_world_hint
+        assert [p.name for p in (await c.list_prompts()).prompts] == ["make_a_track"]
+
+
+@pytest.mark.anyio
+async def test_schema_refuses_bad_arguments_before_the_device_is_touched(home, field_log):
+    async with Client(srv._server) as c:
+        r = await c.call_tool("select_sound", {"kind": "synth", "slot": 9})
+        assert r.is_error and "slot" in _text(r) and "less than or equal to 8" in _text(r)
+        r = await c.call_tool("select_sound", {"kind": "piano", "slot": 1})
+        assert r.is_error and "'synth' or 'drum'" in _text(r)
+        r = await c.call_tool("human_steps", {"topic": "make_coffee"})
+        assert r.is_error and "Input should be" in _text(r)
+        assert field_log.sent == [], "nothing reached the Field"
+        # the fazer's rate in Hz is a float, which the schema now admits
+        d = _data(await c.call_tool("set_effect", {"knobs": {"rate_hz": 2.5, "depth": 100}, "fx_type": "fazer"}))
+        assert d["effect"] == "fazer" and ("cc", "fx3", srv.FX.fazer_rate_cc(2.5)) in field_log.sent and ("cc", "fx4", 100) in field_log.sent
+        # a score with an unknown automation parameter is a problem to read, not a crash
+        v = _data(await c.call_tool("validate_score", {"score": {**SCORE, "cc": [{"param": "cutoff", "points": [[0, 1]]}]}}))
+        assert v["ok"] is False and any("cutoff" in p for p in v["problems"]) and v["events"] is None
+        # remote clients often send the score as JSON text; it is parsed
+        v = _data(await c.call_tool("validate_score", {"score": json.dumps(SCORE)}))
+        assert v["ok"] is True and v["events"] > 0
+        # ids stay inside the session folder
+        r = await c.call_tool("get_take", {"take_id": "../../config"})
+        assert r.is_error and "not a take id" in _text(r)
+
+
+# --------------------------------------------------------------------------- resources and audio
+
+@pytest.mark.anyio
+async def test_take_resources_and_the_audio_block(home):
+    wav = _take("take-proto")
+    async with Client(srv._server) as c:
+        templates = {t.uri_template for t in (await c.list_resource_templates()).resource_templates}
+        assert {"opbridge://guide/{topic}", "opbridge://takes/{id}.json", "opbridge://takes/{id}.png", "opbridge://takes/{id}.wav"} <= templates
+        g = await c.read_resource("opbridge://guide/score")
+        assert "tempo" in g.contents[0].text and g.ttl_ms == 300_000 and g.cache_scope == "private"
+        j = await c.read_resource("opbridge://takes/take-proto.json")
+        assert j.contents[0].mime_type == "application/json" and json.loads(j.contents[0].text)["wav"] == wav
+        w = await c.read_resource("opbridge://takes/take-proto.wav")
+        assert w.contents[0].mime_type == "audio/wav" and base64.b64decode(w.contents[0].blob)[:4] == b"RIFF"
+        p = await c.read_resource("opbridge://takes/take-proto.png")
+        assert p.contents[0].mime_type == "image/png" and base64.b64decode(p.contents[0].blob)[:4] == b"\x89PNG"
+        with pytest.raises(MCPError):
+            await c.read_resource("opbridge://takes/nope.wav")
+        h = await c.call_tool("hear_take", {"id": "take-proto", "start_s": 0.5, "seconds": 1.0})
+        assert not h.is_error and h.content[0].type == "audio" and h.content[0].mime_type == "audio/wav"
+        raw = io.BytesIO(base64.b64decode(h.content[0].data))
+        assert sf.info(raw).subtype == "PCM_16"
+        raw.seek(0)
+        x, sr = sf.read(raw, always_2d=True)
+        assert sr == 44100 and x.shape == (44100, 2)
+        r = await c.call_tool("hear_take", {"id": "take-proto", "start_s": 5.0})
+        assert r.is_error and "past the end" in _text(r)
+        listed = _data(await c.call_tool("list_takes", {}))["result"]
+        assert listed == [{"id": "take-proto", "kind": "take", "seconds": 2.0, "notes_heard": 1, "peak_db": -8.0, "tape_track": None}]
+        assert _data(await c.call_tool("get_status", {}))["takes"] == ["take-proto"]
+
+
+# --------------------------------------------------------------------------- forms for the human
+
+@pytest.mark.anyio
+async def test_forms_ask_the_human_when_the_client_can_show_them(home, field_log):
+    asked: list[str] = []
+    async with Client(srv._server, elicitation_callback=_answer(asked, {"track": "T2", "armed": True})) as c:
+        d = _data(await c.call_tool("record_to_tape", {"score": SCORE, "name": "form"}))
+        assert d["recorded"] is True and d["tape_track"] == 2
+        assert len(asked) == 1 and "hold shift and press record" in asked[0]
+        assert srv.get_take(d["take_id"])["tape_track"] == 2, "the record remembers the track the human named"
+        assert ("cc", "tape_stop", 127) in field_log.sent
+    sent = len(field_log.sent)
+    async with Client(srv._server, elicitation_callback=_answer(asked, action="decline")) as c:
+        d = _data(await c.call_tool("record_to_tape", {"score": SCORE}))
+        assert d["recorded"] is False and "declined" in d["aborted"] and len(field_log.sent) == sent, "nothing went to the Field"
+        d = _data(await c.call_tool("play_drums", {"pattern": BEAT, "to_tape": True, "record": False}))
+        assert d["played"] is False and "declined" in d["aborted"] and "grid" in d
+        d = _data(await c.call_tool("play_drums", {"pattern": BEAT, "record": False}))
+        assert d["played"] is True and d["clock_sent"] is True, "off the tape there is nothing to ask"
+        d = _data(await c.call_tool("stream_to_tape", {"wav_path": _take("take-dry"), "start": "now"}))
+        assert d["streamed"] is False and "declined" in d["aborted"] and "usb audio" in asked[-1] and "press play" in asked[-1]
+        assert len(asked) == 4
+    async with Client(srv._server, elicitation_callback=_answer(asked, {"armed": False})) as c:
+        d = _data(await c.call_tool("play_drums", {"pattern": BEAT, "to_tape": True, "record": False}))
+        assert d["played"] is False and "armed = false" in d["aborted"]
+    async with Client(srv._server) as c:   # a client without forms: the tool runs as before and the model relays human_steps
+        d = _data(await c.call_tool("record_to_tape", {"score": SCORE}))
+        assert d["recorded"] is True and d["tape_track"] is None
+    assert len(asked) == 5
+
+
+@pytest.mark.anyio
+async def test_install_presets_asks_for_disk_mode_or_runs_as_a_job(home, tmp_path):
+    if P.find_field_volume():
+        pytest.skip("the Field is in disk mode; this test must not install anything")
+    wav = str(tmp_path / "s.wav")
+    t = np.arange(44100) / 44100
+    sf.write(wav, (0.3 * np.sin(2 * np.pi * 440 * t)).astype("float32"), 44100, subtype="FLOAT")
+    assert srv.author_sampler_preset(5, wav, "proto")["slot"] == 5
+    asked: list[str] = []
+    async with Client(srv._server, elicitation_callback=_answer(asked, action="decline")) as c:
+        d = _data(await c.call_tool("install_presets", {}))
+        assert d["installed"] == [] and "declined" in d["message"] and "stay staged" in d["message"]
+        assert len(asked) == 1 and "COM" in asked[0] and P.staged_presets(home), "the presets are kept"
+    async with Client(srv._server) as c:    # no forms: the wait for the disk is a job, never a tool call blocked for minutes
+        d = _data(await c.call_tool("install_presets", {"wait_seconds": 1}))
+        assert d["status"] == "running" and d["kind"] == "install_presets"
+        for _ in range(60):
+            st = _data(await c.call_tool("job_status", {"job_id": d["job_id"]}))
+            if st["status"] != "running":
+                break
+            await anyio.sleep(0.25)
+        assert st["status"] == "done", st
+        assert st["result"]["installed"] == [] and "did not appear" in st["result"]["message"] and "COM" in st["result"]["message"]
+        assert P.staged_presets(home)
+
+
+@pytest.mark.anyio
+async def test_master_effect_form_remembers_the_answer(home, field_log):
+    asked: list[str] = []
+    async with Client(srv._server) as c:
+        r = await c.call_tool("set_master_effect", {"knobs": {"1": 64}})
+        assert r.is_error and "unknown" in _text(r)
+    async with Client(srv._server, elicitation_callback=_answer(asked, {"fx_type": "delay"})) as c:
+        d = _data(await c.call_tool("set_master_effect", {"knobs": {"1": 64}}))
+        assert d["master_effect"] == "delay" and d["set"] == {"range": 64} and ("cc", "master_fx1", 64) in field_log.sent
+        assert len(asked) == 1 and "T3" in asked[0] and read_state()["master_fx"] == "delay"
+    async with Client(srv._server) as c:   # remembered: no form is needed any more
+        assert _data(await c.call_tool("set_master_effect", {"knobs": {"feedback": 90}}))["master_effect"] == "delay"
+    assert len(asked) == 1
+
+
+# --------------------------------------------------------------------------- guards the review found open
+
+def test_guided_mode_gaps_are_closed(home):
+    cfg = Config.load(); cfg.mode = "guided"; cfg.constraints.allow_sound_select = False; cfg.constraints.allow_transport = False; cfg.save()
+    with pytest.raises(ToolError, match="select_sound"):
+        srv.set_parameters({"slot_select": 3})
+    with pytest.raises(ToolError, match="set_tempo"):
+        srv.set_parameters({"tempo": 60})
+    score = Score(tempo=100, notes=[Note(start=0, duration=1, pitch="C4")], cc=[Automation(param="slot_select", points=[[0, 3]])], send_clock=False)
+    assert any("selects a sound" in p for p in validate(score, cfg))
+    out = srv.compile_drum_pattern(BEAT)
+    assert out["problems"] == [] and out["score"]["send_clock"] is False, "transport is the human's: the clock is dropped and the beat still plays"
+    with pytest.raises(ToolError, match="list of strings"):
+        srv.set_constraints({"allowed_slots": "synth 1"})
+    with pytest.raises(ToolError, match="could not convert"):
+        srv.set_constraints({"tempo": "fast"})
+    with pytest.raises(ToolError, match="true or false"):
+        srv.set_constraints({"allow_master": "no"})
+    assert Config.load().constraints.tempo is None and Config.load().constraints.allowed_slots is None
+
+
+def test_endless_steps_follow_the_naming_of_their_context(home, field_log):
+    assert srv.endless_program(["C4", "E4", "G4"], gap_ms=1)["notes"] == [60, 64, 67], "a melodic line uses standard names"
+    assert srv.endless_program(["F2", "E4", 55], kit_slot=1, gap_ms=1)["notes"] == [53, 76, 55], "a drum kit uses the Field's key names"
+
+
+def test_backups_restores_and_ids_stay_where_they_belong(home):
+    root = os.path.join(home, "field-backup")
+    for d in ("2026-10-01-100000-disk", "2026-10-01-110000-replaced", "2026-10-01-110000-installed"):
+        os.makedirs(os.path.join(root, d))
+    assert P.latest_backup_dir(home).endswith("-disk"), "engines are learned from a whole disk copy, not from the slots one install touched"
+    with pytest.raises(ToolError, match="no backup folder"):
+        srv.restore_slot("synth", 1, backup="../elsewhere")
+    with pytest.raises(ToolError, match="no backup of synth 1 in 2026-10-01-100000-disk"):
+        srv.restore_slot("synth", 1, backup="2026-10-01-100000-disk")
+    assert session.new_id("../../x").startswith("x-"), "a take name cannot leave the session folder"
+    a = srv._run_or_job("test", "same", 100.0, False, lambda job: {"ok": True})
+    b = srv._run_or_job("test", "same", 100.0, False, lambda job: {"ok": True})
+    assert a["job_id"] != b["job_id"], "two jobs started in the same second keep distinct ids"
+    for j in (a, b):
+        for _ in range(100):
+            if srv.job_status(j["job_id"])["status"] != "running":
+                break
+            time.sleep(0.05)
+        assert srv.job_status(j["job_id"])["result"] == {"ok": True}
+
+
+def test_describe_kit_key_reports_what_the_file_holds(home):
+    from op_bridge import kits as KT
+    km = KT.KitMap(kit_name="proto", slot=2, roles={"BD": 53, "SN": 55},
+                   keys={53: KT.KitKey(midi=53, field_name="F2", label="kick", source="audio", confidence=0.8),
+                         55: KT.KitKey(midi=55, field_name="G2", label="snare", notes="by ear", source="human", confidence=1.0)})
+    KT.save_kit_map(home, 2, km)
+    # a model's label never displaces the owner's, and the response says what was kept; the role binding survives the merge
+    out = srv.describe_kit_key(2, "G2", label="rim", role="RS")
+    assert out["key"]["label"] == "snare" and out["key"]["source"] == "human" and "outranks" in out["note"]
+    assert out["roles"]["RS"] == 55 and srv.get_kit_map(2)["roles"]["RS"] == 55 and srv.get_kit_map(2)["roles"]["BD"] == 53
+    # the owner's own word replaces it
+    out = srv.describe_kit_key(2, 55, label="rim", by_human=True)
+    assert out["key"]["label"] == "rim" and "note" not in out and srv.get_kit_map(2)["keys"]["55"]["label"] == "rim"

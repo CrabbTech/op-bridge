@@ -15,6 +15,7 @@ from __future__ import annotations
 import json
 import os
 import re
+import tempfile
 import time
 from dataclasses import dataclass, field, asdict
 from typing import Any
@@ -90,6 +91,8 @@ class Constraints:
                 raise ValueError(f"unknown constraint {k!r}")
             cur = getattr(self, k)
             if k.startswith("allow_"):
+                if not isinstance(v, bool):
+                    raise ValueError(f"{k} must be true or false")
                 if cur and v is False:
                     setattr(self, k, False); changed.append(k)
             elif k == "max_polyphony":
@@ -98,12 +101,23 @@ class Constraints:
             elif k == "max_take_seconds":
                 if v is not None and float(v) < cur:
                     setattr(self, k, float(v)); changed.append(k)
-            elif k in ("key", "tempo"):
+            elif k == "tempo":
                 if cur is None and v is not None:
-                    setattr(self, k, v); changed.append(k)
+                    v = float(v)
+                    if not 20 <= v <= 300:
+                        raise ValueError(f"tempo must be 20-300 BPM, not {v}")
+                    self.tempo = v; changed.append(k)
+            elif k == "key":
+                if cur is None and v is not None:
+                    parse_key(str(v))           # raises for a key the bridge cannot read
+                    self.key = str(v); changed.append(k)
             elif k == "tempo_range":
                 if v is not None:
+                    if isinstance(v, (str, bytes)) or len(v) != 2:
+                        raise ValueError("tempo_range must be [low, high]")
                     lo, hi = float(v[0]), float(v[1])
+                    if lo > hi:
+                        raise ValueError(f"tempo_range low {lo} is above high {hi}")
                     if cur is None:
                         self.tempo_range = [lo, hi]; changed.append(k)
                     else:
@@ -112,6 +126,8 @@ class Constraints:
                             self.tempo_range = [nl, nh]; changed.append(k)
             elif k in ("allowed_slots", "allowed_cc_params"):
                 if v is not None:
+                    if isinstance(v, str) or not all(isinstance(x, str) for x in v):
+                        raise ValueError(f'{k} must be a list of strings, like ["synth 1", "drum 2"]')
                     new = list(v) if cur is None else [x for x in cur if x in v]
                     if new != cur:
                         setattr(self, k, new); changed.append(k)
@@ -153,8 +169,7 @@ class Config:
     def save(self) -> str:
         os.makedirs(HOME, exist_ok=True)
         path = os.path.join(HOME, "config.json")
-        with open(path, "w") as f:
-            json.dump(asdict(self), f, indent=1)
+        _write_json_atomically(path, asdict(self))
         return path
 
     def guided(self) -> bool:
@@ -191,7 +206,26 @@ def list_sessions() -> list[str]:
 
 
 def new_id(prefix: str) -> str:
-    return f"{prefix}-{time.strftime('%Y%m%d-%H%M%S')}"
+    """A take, seed or job id from a name and the time. The name becomes a file name, so it keeps only letters, digits,
+    '-' and '_' (a name with a path in it cannot leave the session folder)."""
+    safe = re.sub(r"[^a-zA-Z0-9_\-]+", "-", prefix).strip("-") or "take"
+    return f"{safe}-{time.strftime('%Y%m%d-%H%M%S')}"
+
+
+def _write_json_atomically(path: str, data: Any) -> None:
+    """Write through a uniquely named temporary file in the same folder, so a reader never sees a half-written file and two
+    writers (a job thread and a tool call) never clobber each other's temporary file."""
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=os.path.basename(path) + ".", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w") as f:
+            json.dump(data, f, indent=1)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def write_json(path: str, data: Any) -> str:
@@ -215,7 +249,8 @@ def read_state() -> dict[str, Any]:
     anything the human changed by hand is unknown until the bridge sets it again or hears it on MIDI input."""
     if os.path.exists(STATE_PATH):
         try:
-            return json.load(open(STATE_PATH))
+            with open(STATE_PATH) as f:
+                return json.load(f)
         except Exception:
             return {}
     return {}
@@ -228,10 +263,7 @@ def update_state(**fields: Any) -> dict[str, Any]:
         st[k] = v
         st[k + "_at"] = now
     os.makedirs(HOME, exist_ok=True)
-    tmp = STATE_PATH + ".tmp"
-    with open(tmp, "w") as f:
-        json.dump(st, f, indent=1)
-    os.replace(tmp, STATE_PATH)
+    _write_json_atomically(STATE_PATH, st)
     return st
 
 

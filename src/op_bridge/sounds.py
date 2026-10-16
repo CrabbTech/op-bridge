@@ -263,7 +263,8 @@ def load_index(home: str) -> dict[str, Any]:
     p = index_path(home)
     if os.path.exists(p):
         try:
-            return json.load(open(p))
+            with open(p) as f:
+                return json.load(f)
         except Exception:
             pass
     return {"sounds": {}}
@@ -272,9 +273,8 @@ def load_index(home: str) -> dict[str, Any]:
 def save_index(home: str, idx: dict[str, Any]) -> str:
     p = index_path(home)
     os.makedirs(os.path.dirname(p), exist_ok=True)
-    tmp = p + ".tmp"
-    json.dump(idx, open(tmp, "w"), indent=1)
-    os.replace(tmp, p)
+    from .session import _write_json_atomically
+    _write_json_atomically(p, idx)
     return p
 
 

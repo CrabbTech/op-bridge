@@ -58,7 +58,7 @@ def test_cc_automation_moves_the_sound():
         f.set_mode("synth"); time.sleep(0.1)
         f.select_synth_slot(1); time.sleep(0.3)
         res = play_score(f, score, record=True)
-        f.select_synth_slot(1)  # reload the saved preset, undoing the sweep
+        f.select_synth_slot(1)  # re-select the slot; a program change does not reload the saved preset (docs/device.md), restore_field below does what MIDI can
         from op_bridge.session import update_state
         update_state(**{k: v for k, v in before.items() if k in ("mode", "synth_slot", "drum_slot")})
         restore_field(f)

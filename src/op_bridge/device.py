@@ -152,6 +152,7 @@ class Recorder:
                     break
             time.sleep(0.002)
         if self._t0_adc is None:
+            self.stop()
             raise RuntimeError("audio input never delivered a block; is the OP-1 field in normal mode?")
         return self
 
@@ -170,11 +171,16 @@ class Recorder:
         return idx
 
     def stop(self) -> Recording:
+        """Close the stream and return what was recorded. Safe to call more than once: the stream is closed on the first
+        call (so a `finally: rec.stop()` after a failure never leaves the input running), later calls just return the audio."""
         global _open_streams
-        assert self._stream is not None
-        self._stream.stop()
-        self._stream.close()
-        _open_streams = max(0, _open_streams - 1)
+        if self._stream is not None:
+            try:
+                self._stream.stop()
+                self._stream.close()
+            finally:
+                self._stream = None
+                _open_streams = max(0, _open_streams - 1)
         with self._lock:
             audio = np.concatenate(self._blocks, axis=0) if self._blocks else np.zeros((0, self.channels), np.float32)
         return Recording(audio=audio, samplerate=self.samplerate, marks=list(self.marks))
@@ -183,9 +189,7 @@ class Recorder:
         return self.start()
 
     def __exit__(self, *exc):
-        if self._stream is not None and self._stream.active:
-            self._stream.stop()
-            self._stream.close()
+        self.stop()
 
 
 # --------------------------------------------------------------------------- the field
@@ -378,8 +382,6 @@ class StreamRecorder:
                 f.write(block)
 
     def start(self) -> "StreamRecorder":
-        self._writer = threading.Thread(target=self._write_loop, daemon=True)
-        self._writer.start()
         global _open_streams
         try:
             self._stream = sd.InputStream(device=self.device, channels=self.channels, samplerate=self.samplerate, blocksize=self.blocksize, dtype="float32", callback=self._callback)
@@ -390,7 +392,15 @@ class StreamRecorder:
                 raise
             self.device = dev["index"]
             self._stream = sd.InputStream(device=self.device, channels=self.channels, samplerate=self.samplerate, blocksize=self.blocksize, dtype="float32", callback=self._callback)
-        self._stream.start()
+        # the writer (which creates the file) starts only once the stream exists, so a failed open leaves no thread behind
+        self._writer = threading.Thread(target=self._write_loop, daemon=True)
+        self._writer.start()
+        try:
+            self._stream.start()
+        except Exception:
+            self._q.put(None)
+            self._stream.close(); self._stream = None
+            raise
         _open_streams += 1
         return self
 
@@ -407,13 +417,17 @@ class StreamRecorder:
         return max(hist) if hist else 0.0
 
     def stop(self) -> tuple[str, int]:
+        """Close the stream, finish the file and return its path and frame count; a second call only returns them."""
         global _open_streams
-        assert self._stream is not None
-        self._stream.stop(); self._stream.close()
-        _open_streams = max(0, _open_streams - 1)
-        self._q.put(None)
-        if self._writer is not None:
-            self._writer.join(timeout=30)
+        if self._stream is not None:
+            try:
+                self._stream.stop(); self._stream.close()
+            finally:
+                self._stream = None
+                _open_streams = max(0, _open_streams - 1)
+            self._q.put(None)
+            if self._writer is not None:
+                self._writer.join(timeout=30)
         return self.path, self.frames
 
 
@@ -474,6 +488,7 @@ class DuplexRecorder(Recorder):
                     break
             time.sleep(0.002)
         if self._t0_adc is None:
+            self.stop()
             raise RuntimeError("the duplex audio stream never delivered a block")
         return self
 

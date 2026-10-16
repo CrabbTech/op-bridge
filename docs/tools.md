@@ -1,9 +1,15 @@
 # Tools and capabilities
 
-op-bridge exposes **72 MCP tools**, one resource (`opbridge://guide/{topic}`, the same text as
-`get_guide`) and one prompt (`make_a_track`). Every client sees the same surface. The server
-carries its own instructions, so a new session needs no preamble: the model starts with
+op-bridge exposes **73 MCP tools**, four resource templates (`opbridge://guide/{topic}`, the same
+text as `get_guide`, and `opbridge://takes/{id}.json`, `.png` and `.wav`: a take's record, spectrogram
+and audio) and one prompt (`make_a_track`). Every client sees the same surface. The server carries
+its own instructions, so a new session needs no preamble: the model starts with
 `get_guide("quickstart")` and `get_status`.
+
+The schemas carry the limits (slot 1-8, kind `synth` or `drum`, the score format with every field
+described, the tape actions, the effect names), so a wrong value is refused with the allowed ones
+before anything reaches the device. The tool list never changes while the server runs and says so
+with an hour-long cache hint; resource reads carry a five-minute private one.
 
 The authoritative descriptions are the docstrings in [`src/op_bridge/server.py`](../src/op_bridge/server.py);
 this page summarises them.
@@ -73,7 +79,10 @@ this page summarises them.
 ## Tool reference
 
 "Device" means the call talks to the Field over USB MIDI and/or USB audio. "Job" means the call
-returns a `job_id` when the work is expected to take longer than the sync limit.
+returns a `job_id` when the work is expected to take longer than the sync limit. "Asks" means that
+in a client with MCP elicitation (forms) the tool puts its hand step to the human itself, with the
+key presses from `human_steps`, and stops if they decline; in any other client the tool runs as
+before and the model relays `human_steps`.
 
 <details open>
 <summary><b>Status, knowledge and session</b> (11)</summary>
@@ -107,11 +116,11 @@ returns a `job_id` when the work is expected to take longer than the sync limit.
 | `slot_profile` | Engine, name, sampler root and playable range of a slot, from its file in the latest disk backup. |
 | `audit_sound` | Device. Measure a slot at three pitches, derive tags and roles, store it in the sound index. |
 | `find_sounds` | Rank the sound index against a plain request ("dark sustained bass"). |
-| `sound_search` | Device. Randomize a slot repeatedly and score each roll against a request. |
+| `sound_search` | Device, job. Randomize a slot repeatedly and score each roll against a request; the last roll is what stays loaded. |
 | `list_effects` | The ten effects with their knob names, character and uses. |
 | `slot_effects` | Which effect a slot's saved preset carries and its knob values. |
 | `set_effect` | Device. Turn the loaded patch's effect by knob name; the fazer also takes a rate in Hz. |
-| `set_master_effect` | Device. Turn the master effect by knob name once its type is known. |
+| `set_master_effect` | Device, asks. Turn the master effect by knob name; when the type is unknown it asks the human which effect the mixer's T3 page shows and remembers the answer. |
 
 </details>
 
@@ -124,7 +133,7 @@ returns a `job_id` when the work is expected to take longer than the sync limit.
 | `author_sampler_preset` | Stage a synth sampler preset from any WAV of up to 6 s, with root note and region. |
 | `sample_from_take` | Cut a faded, optionally normalised region of a take into the session's `samples/`. |
 | `list_staged_presets` / `discard_staged` | See or drop presets waiting for disk mode. |
-| `install_presets` | Disk mode. Check every staged file (drum kits and sampler presets have validators; nothing is copied if one fails), back up the slots being replaced, write and read back each file, eject, wait for the Field to return. |
+| `install_presets` | Disk mode, job, asks. Check every staged file (drum kits and sampler presets have validators; nothing is copied if one fails), back up the slots being replaced, write and read back each file, eject, wait for the Field to return. |
 | `restore_slot` | Stage a slot's file from a disk backup so the next install puts the original back. |
 | `learn_engines` | Read every preset on the mounted disk (or the latest backup) and record the Field's own engine, FX and LFO identifiers. |
 | `read_slots` | What the 16 slots contain, from the mounted disk or the latest backup. |
@@ -140,18 +149,19 @@ returns a `job_id` when the work is expected to take longer than the sync limit.
 | `validate_score` | Check a score against the Field's limits and the session constraints without playing it. |
 | `play` | Device, job. Play a score on the loaded sound; with `record=true` capture, analyse and save the take. |
 | `hold_chord` | Device, job. Hold a chord with MIDI clock for the arpeggio, hold, finger, sketch and tombola sequencers. |
-| `record_to_tape` | Device, job. Commit a part to the armed tape track; the bridge stops the tape at the end. |
+| `record_to_tape` | Device, job, asks. Commit a part to the armed tape track; the bridge stops the tape at the end. |
 | `panic` | Device. All notes off on every channel. |
 
 </details>
 
 <details>
-<summary><b>Takes and analysis</b> (7)</summary>
+<summary><b>Takes and analysis</b> (8)</summary>
 
 | Tool | What it does |
 |---|---|
-| `list_takes` / `get_take` | Takes and auditions in the session; the full record (score and analysis) of one. |
+| `list_takes` / `get_take` | The session's takes, auditions included, with their audio length; the full record (score and analysis) of one. |
 | `view_spectrogram` | The spectrogram image of a take, audition or seed; `log_frequency=true` redraws it from 30 Hz. |
+| `hear_take` | An excerpt of a take's audio as an MCP audio block (16-bit WAV, 30 s at most) for clients and models that take audio input; the whole file is the resource `opbridge://takes/{id}.wav`. |
 | `measure_take` | Band levels, pitch track with vibrato, harmonic levels, periodic movement, onsets. |
 | `speech_intelligibility` | STOI (0-1) of a vocoder or vocal take against the speech that was sent. |
 | `listener_status` | Is the local audio model installed, or the Gemini key configured. No network, no device. |
@@ -178,7 +188,7 @@ returns a `job_id` when the work is expected to take longer than the sync limit.
 | Tool | What it does |
 |---|---|
 | `compile_drum_pattern` | Validate a drum grid and return an ASCII grid, problems, and the compiled score. |
-| `play_drums` | Device, job. Play a grid on a kit (or to tape); hits are checked by onset, not pitch. |
+| `play_drums` | Device, job, asks when `to_tape`. Play a grid on a kit (or to tape); hits are checked by onset, not pitch. |
 | `kit_map` | Device. Audition all 24 keys of a kit, classify each, save the map. Human labels always survive. |
 | `get_kit_map` | The saved map of a drum slot. |
 | `describe_kit_key` | Label one key; `by_human=true` outranks the classifier. |
@@ -207,7 +217,7 @@ returns a `job_id` when the work is expected to take longer than the sync limit.
 |---|---|
 | `list_voices` | Voices the Mac's built-in speech engine offers (offline). |
 | `speak_through_vocoder` | Device, job. Stream synthesised speech into the Field's USB input while holding carrier chords; reports STOI and on-beat error. |
-| `stream_to_tape` | Device, job. Stream a WAV or spoken text into the Field's USB input while the tape records, dry. |
+| `stream_to_tape` | Device, job, asks. Stream a WAV or spoken text into the Field's USB input while the tape records, dry. |
 | `probe_usb_input` | Device. Send a test tone into the USB input and check it comes back. |
 
 </details>

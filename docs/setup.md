@@ -50,7 +50,8 @@ The model can ask for any of these with `human_steps("midi_settings")` or
 
 ## Connect a client
 
-Every client sees the same 72 tools and the same guides; the server carries its own instructions
+Every client sees the same 73 tools and the same guides (a client that can show forms, MCP
+elicitation, is also asked for the hand steps directly); the server carries its own instructions
 (`get_guide("quickstart")`, then `get_status`), so a new session needs no preamble beyond what you
 want made.
 
@@ -121,7 +122,8 @@ add the URL.
 The secret path is the only access control, so treat the URL like a password and restart with a
 new one when done. Anyone with the URL can play your Field and read the session files, nothing
 more. `--public` makes the server accept any Host header (it turns off the MCP SDK's DNS-rebinding
-protection), which a tunnel such as cloudflared or ngrok needs; leave it off for local use.
+protection), which a tunnel such as cloudflared or ngrok needs; leave it off for local use. `--public` is refused without `--path-secret`, so a tunnel never exposes the Field
+without a secret in the URL.
 
 ## Modes and constraints
 

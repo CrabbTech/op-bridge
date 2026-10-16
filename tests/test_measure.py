@@ -48,7 +48,7 @@ def test_measure_take_reads_pitch_bands_vibrato_and_draws_a_log_spectrogram(home
     assert m["harmonics_db_rel_h1"][0] == 0.0 and m["harmonics_db_rel_h1"][1] < 0
     assert m["seconds"] == 4.0 and os.path.exists(os.path.join(os.path.dirname(m["wav"]), "vib-log8000.png"))
     img = srv.view_spectrogram("vib", log_frequency=True)
-    assert img is not None
+    assert img.path is not None and os.path.exists(img.path) and img.path.name == "vib-log8000.png"
     w = srv.measure_take("vib", start_s=1.0, end_s=2.0)
     assert w["window"] == [1.0, 2.0] and w["seconds"] == 1.0
 

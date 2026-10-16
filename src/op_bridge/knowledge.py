@@ -330,19 +330,25 @@ def guide(topic: str = "overview") -> str:
     if topic in ("drums", "drum", "beats", "kits"):
         from .drums import DRUM_GUIDE
         return DRUM_GUIDE + DRUMS_WORKFLOW
-    if topic in ("engines", "sounds", "fx", "lfo"):
+    if topic in ("engines", "engine", "lfo"):
         import json
         return json.dumps(engines_catalog(), indent=1)
     if topic in ("midi", "cc"):
         p = os.path.join(REFERENCE_DIR, "midi-reference-fw1.7.0.txt")
-        return open(p).read() if os.path.exists(p) else MIDI_MISSING
+        return _read(p) if os.path.exists(p) else MIDI_MISSING
     if topic in ("manual", "guide"):
         p = manual_path()
-        return open(p).read() if os.path.exists(p) else MANUAL_MISSING
+        return _read(p) if os.path.exists(p) else MANUAL_MISSING
     if topic == "device":
         p = os.path.join(os.path.dirname(REFERENCE_DIR), "device.md")
-        return open(p).read() if os.path.exists(p) else "device brief not found"
-    return f"unknown topic {topic!r}; try overview, workflow, listening, score, sampler, sequencers, engines, midi, manual, device"
+        return _read(p) if os.path.exists(p) else "device brief not found"
+    return (f"unknown topic {topic!r}; try quickstart, overview, workflow, score, drums, arrangement, sounds, effects, sampler, "
+            "sequencers, listening, engines, midi, device, manual")
+
+
+def _read(path: str) -> str:
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        return fh.read()
 
 
 def manual_path() -> str:

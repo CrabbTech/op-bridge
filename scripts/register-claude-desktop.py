@@ -22,8 +22,9 @@ import time
 
 CONFIG = os.path.expanduser("~/Library/Application Support/Claude/claude_desktop_config.json")
 APP_EXE = "/Applications/Claude.app/Contents/MacOS/Claude"
-LOG = os.path.expanduser("~/Music/op-bridge/register-claude-desktop.log")
-ENTRY = {"command": "/opt/homebrew/bin/uv", "args": ["--directory", os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "run", "op-bridge", "serve"]}
+LOG = os.path.join(os.environ.get("OP_BRIDGE_HOME", os.path.expanduser("~/Music/op-bridge")), "register-claude-desktop.log")
+UV = shutil.which("uv") or "/opt/homebrew/bin/uv"      # Claude Desktop runs the entry without a shell, so the path must be absolute
+ENTRY = {"command": UV, "args": ["--directory", os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "run", "op-bridge", "serve"]}
 
 
 def claude_running() -> bool:

@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="docs/tools.md">All 72 tools</a> ·
+  <a href="docs/tools.md">All 73 tools</a> ·
   <a href="#making-a-finicky-device-reliable-and-honest">Engineering notes</a> ·
   <a href="docs/device.md">What was verified on the device</a>
 </p>
@@ -69,8 +69,9 @@ model works from what came out of the device, not from what it meant to send.
    Then it looks: `view_spectrogram` returns the image below, and `measure_take` adds band levels,
    a pitch track, harmonics and periodic movement when a question needs them.
 6. **It asks for hands when it needs them.** Arming a tape track is something MIDI cannot do, so
-   the model calls `human_steps("arm_recording")` and relays the exact key presses, then
-   `record_to_tape` commits the part. `backup_tape` keeps the stems on the Mac.
+   the model calls `human_steps("arm_recording")` and relays the exact key presses, or, in a client
+   that shows forms, `record_to_tape` asks the human itself; then `record_to_tape` commits the part.
+   `backup_tape` keeps the stems on the Mac.
 
 <table>
   <tr>
@@ -123,7 +124,7 @@ calls never drive it at once.
 | **Voices** | Speech through the Field's vocoder or onto tape through the USB input, scored for intelligibility. Optional; nothing assumes a vocal. |
 | **Seeds** | Listen while the human plays and build on their chords, key and tempo. |
 
-The full surface, 72 tools in ten groups, is in [docs/tools.md](docs/tools.md).
+The full surface, 73 tools in ten groups, is in [docs/tools.md](docs/tools.md).
 
 ## Making a finicky device reliable and honest
 
@@ -135,13 +136,13 @@ steps. These are the decisions that make the integration dependable, with the fi
 |---|---|---|
 | Documentation and reality disagree | Behaviour is tested on a real Field and written down with dates; untested items stay marked **verify**. The model's overview guide marks verified items with `*`. TE's reset CC did nothing in five trials, so `revert_sound` says so and returns the human step that works. | [`docs/device.md`](docs/device.md), [`knowledge.py`](src/op_bridge/knowledge.py) |
 | The Field cannot be queried | The bridge records what it last set and reports it in `get_status` with a note saying hand changes are unknown; `set_device_state` takes the human's changes; `detect_mode` guesses synth or drum by ear and labels the result a guess. | [`session.py`](src/op_bridge/session.py), [`server.py`](src/op_bridge/server.py) |
-| Some steps need hands on the device | `human_steps` returns exact key presses for over 30 tasks (arm a track, disk mode, sampling, sequencer setup). Tools that hit such a step return the instruction in their result instead of failing. | [`server.py`](src/op_bridge/server.py) |
+| Some steps need hands on the device | `human_steps` returns exact key presses for over 30 tasks (arm a track, disk mode, sampling, sequencer setup). Tools that hit such a step return the instruction in their result instead of failing. In a client with MCP elicitation (forms), `record_to_tape`, `play_drums(to_tape)`, `stream_to_tape`, `install_presets` and `set_master_effect` put the step to the human themselves and stop if they decline. | [`server.py`](src/op_bridge/server.py) |
 | Chat clients cut a tool call off near a minute | Work expected to exceed 25 s runs as a background job; `job_status` returns the identical result, `cancel_job` stops it between events and releases held notes. A direct call that cannot get the device within 3 s fails at once, naming the job that holds it. | [`jobs.py`](src/op_bridge/jobs.py), [`server.py`](src/op_bridge/server.py) |
 | A bad preset file becomes a sample on the device | Synth presets are composed only from values the Field itself wrote. Staged files are checked before anything is copied, and nothing is copied if one fails; replaced slots are backed up; each file is written under a temporary name, synced and read back before the staged copy is removed. | [`presets.py`](src/op_bridge/presets.py), [device.md §11](docs/device.md#11-preset-files-verified-2026-09-26) |
 | A model's opinion is not a measurement | Analysis numbers come from the audio; drum takes are judged by onsets, not pitch. Audio-model descriptions come back labelled as fallible, next to measured levels, and the server tells every connecting model they can be wrong. A Gemini review's `usable` flag means complete, not accurate. | [`player.py`](src/op_bridge/player.py), [listening.md](docs/listening.md) |
 | The human stays in charge | Guided mode enforces key, tempo, polyphony, allowed slots and which parameter groups the model may touch. The model can only tighten constraints; the human loosens them from the CLI. Refusals come back as readable tool errors. | [`session.py`](src/op_bridge/session.py) (`Constraints.tighten`, `Config.check`) |
 | Secrets and data leaving the machine | API keys are typed with hidden input into an owner-only file outside the repo. Audio goes to Google only on an explicit `backend="gemini"` call. TE's manual is not redistributed; the tools that use it explain how to add your own copy. | [`scripts/set-secret.sh`](scripts/set-secret.sh), [`gemini.py`](src/op_bridge/gemini.py), [`docs/reference`](docs/reference/README.md) |
-| Tests without the hardware | Device tests skip themselves when no Field is connected; the rest run offline, including a test that drives the real MCP server over stdio the way a client does. | [`tests/conftest.py`](tests/conftest.py), [`tests/test_mcp_surface.py`](tests/test_mcp_surface.py) |
+| Tests without the hardware | Device tests skip themselves when no Field is connected; the rest run offline, including a test that drives the real MCP server over stdio the way a client does and one that drives it in-process through the SDK's client (schemas, cache hints, resources, forms). | [`tests/conftest.py`](tests/conftest.py), [`tests/test_mcp_surface.py`](tests/test_mcp_surface.py), [`tests/test_mcp_protocol.py`](tests/test_mcp_protocol.py) |
 
 ## Quick start
 
@@ -206,7 +207,7 @@ All tests are functional. Without a Field attached the device-dependent ones ski
 ## Documentation
 
 - [docs/setup.md](docs/setup.md): install, Field settings, every client, modes, CLI, secrets, files.
-- [docs/tools.md](docs/tools.md): capabilities and all 72 tools, grouped.
+- [docs/tools.md](docs/tools.md): capabilities and all 73 tools, grouped.
 - [docs/listening.md](docs/listening.md): measurements, spectrograms, the optional local and Google listeners.
 - [docs/device.md](docs/device.md): the device brief and what was measured on a real Field (served to the model as `get_guide("device")`).
 - [docs/reference/](docs/reference/README.md): how to add your own copy of Teenage Engineering's user guide and MIDI tables; they are not distributed here.

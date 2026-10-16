@@ -34,6 +34,8 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "serve":
         from .server import run
         secret = secrets.token_urlsafe(18) if a.path_secret == "auto" else a.path_secret
+        if a.http and a.public and not secret:
+            ap.error("--public needs --path-secret (use 'auto'): without it anyone who finds the tunnel URL can drive the Field")
         if a.http:
             url = f"http://{a.host}:{a.port}/{secret + '/' if secret else ''}mcp"
             print(f"op-bridge MCP server on {url}", file=sys.stderr)

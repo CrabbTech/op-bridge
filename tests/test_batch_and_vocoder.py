@@ -70,7 +70,7 @@ def test_vocoder_lines_are_placed_and_chords_held():
     assert sum(d for _, d in out["chord_beats"]) >= 4.0
     assert os.path.exists(out["speech_wav"]) and out["take_id"]
     a = out["analysis"]
-    if a.get("main_mix", {}).get("peak_db", a.get("peak_db", -120)) < -50:
+    if (a.get("main_mix") or {}).get("peak_db", a.get("peak_db", -120)) < -50:
         pytest.skip("nothing came back from the Field: the vocoder path is not set up (input usb audio, input on, vocoder preset)")
     print(out.get("intelligibility"), a)
     assert "intelligibility" in out

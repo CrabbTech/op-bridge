@@ -564,7 +564,10 @@ def latest_backup_dir(home: str) -> str | None:
     if not os.path.isdir(root):
         return None
     dirs = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))
-    return os.path.join(root, dirs[-1]) if dirs else None
+    # a "-disk" folder is a whole copy of the Field's disk; "-replaced" and "-installed" folders hold only the slots one
+    # install touched, in a different layout, so they are never the place to read every preset from
+    full = [d for d in dirs if d.endswith("-disk")]
+    return os.path.join(root, (full or dirs)[-1]) if dirs else None
 
 
 def learn_engines(source: str, catalog_path: str) -> dict[str, Any]:
