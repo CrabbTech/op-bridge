@@ -9,10 +9,9 @@ import time
 from typing import Any
 
 import numpy as np
-import sounddevice as sd
 import soundfile as sf
 
-from .device import find_audio_input, refresh_audio_devices
+from .device import audio_devices
 
 
 def available_voices() -> list[dict[str, str]]:
@@ -49,8 +48,7 @@ def synthesize(text: str, out_path: str, voice: str | None = None, rate: int | N
 
 def find_field_output() -> dict | None:
     """The Field as an audio output device (the computer -> Field direction, 2 channels)."""
-    refresh_audio_devices()
-    for i, d in enumerate(sd.query_devices()):
-        if "OP-1" in d["name"] and d["max_output_channels"] >= 2:
-            return {"index": i, "name": d["name"], "outputs": d["max_output_channels"], "samplerate": d["default_samplerate"]}
+    for d in audio_devices():      # re-scans the devices only while no stream is open, under the device module's lock
+        if "OP-1" in d["name"] and d["outputs"] >= 2:
+            return {"index": d["index"], "name": d["name"], "outputs": d["outputs"], "samplerate": d["samplerate"]}
     return None

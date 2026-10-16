@@ -1,7 +1,8 @@
 """Low-level access to the OP-1 field over USB MIDI and USB audio.
 
-Everything here talks to the real device. There are no mocks: the functional tests
-open the same ports this module opens.
+Everything here talks to the real device. The functional tests open the same ports this
+module opens; only the stream count that guards PortAudio re-initialisation is checked with
+stand-in streams (tests/test_device_streams.py).
 """
 from __future__ import annotations
 
@@ -40,23 +41,83 @@ def find_midi_input(hint: str = DEFAULT_NAME) -> str | None:
     return None
 
 
-_open_streams = 0
+# PortAudio keeps one device list per initialisation. After the Field re-enumerates (disk mode, USB mode change, replug)
+# stream opening fails until PortAudio is re-initialised, but re-initialising it under a live stream tears that stream
+# down. So every stream is counted from before it is opened until it is closed, and the refresh runs only at a count of
+# zero. A job thread opens streams while tool calls (get_status, find_audio_input) ask for a refresh, hence the lock.
+_streams_lock = threading.RLock()
+_open_streams = 0          # streams opening or open; read and written only under _streams_lock
 
 
-def refresh_audio_devices() -> None:
+def _count_stream(delta: int) -> None:
+    global _open_streams
+    with _streams_lock:
+        _open_streams = max(0, _open_streams + delta)
+
+
+def open_stream_count() -> int:
+    """How many streams are opening or open right now."""
+    with _streams_lock:
+        return _open_streams
+
+
+def _open_counted(make):
+    """Open a stream with `make()` while it is already counted, so no refresh can run between the stream coming into
+    being and its count; a failed open gives the count back."""
+    _count_stream(+1)
+    try:
+        return make()
+    except BaseException:
+        _count_stream(-1)
+        raise
+
+
+def _close_counted(stream) -> None:
+    """Stop and close a counted stream; its count goes back only once it is closed, so a refresh never runs under it."""
+    try:
+        stream.stop()
+    finally:
+        try:
+            stream.close()
+        finally:
+            _count_stream(-1)
+
+
+def _open_input(rec, callback) -> "sd.InputStream":
+    """A counted input stream on a recorder's device; after a re-enumeration the Field is looked up again by name."""
+    make = lambda: sd.InputStream(device=rec.device, channels=rec.channels, samplerate=rec.samplerate, blocksize=rec.blocksize, dtype="float32", callback=callback)
+    try:
+        return _open_counted(make)
+    except sd.PortAudioError:
+        # stale device list after a re-enumeration: refresh and look the device up again by name
+        refresh_audio_devices()
+        dev = find_audio_input()
+        if dev is None:
+            raise
+        rec.device = dev["index"]
+        return _open_counted(make)
+
+
+def refresh_audio_devices() -> bool:
     """Re-scan CoreAudio. Needed after the Field re-enumerates (disk mode, USB mode change, replug);
-    PortAudio otherwise keeps a stale device list and stream opening fails with an internal error."""
-    if _open_streams == 0:
+    PortAudio otherwise keeps a stale device list and stream opening fails with an internal error.
+    Skipped, returning False, while any stream is opening or open: re-initialising PortAudio would tear it down."""
+    with _streams_lock:
+        if _open_streams:
+            return False
         try:
             sd._terminate(); sd._initialize()
         except Exception:
             pass
+        return True
 
 
 def audio_devices() -> list[dict]:
-    refresh_audio_devices()
+    with _streams_lock:     # no refresh from another thread between the re-scan and the query
+        refresh_audio_devices()
+        devices = list(sd.query_devices())
     out = []
-    for i, d in enumerate(sd.query_devices()):
+    for i, d in enumerate(devices):
         out.append(
             {
                 "index": i,
@@ -131,19 +192,12 @@ class Recorder:
             self._blocks.append(indata.copy())
 
     def start(self) -> "Recorder":
-        global _open_streams
+        self._stream = _open_input(self, self._callback)
         try:
-            self._stream = sd.InputStream(device=self.device, channels=self.channels, samplerate=self.samplerate, blocksize=self.blocksize, dtype="float32", callback=self._callback)
-        except sd.PortAudioError:
-            # stale device list after a re-enumeration: refresh and look the device up again by name
-            refresh_audio_devices()
-            dev = find_audio_input()
-            if dev is None:
-                raise
-            self.device = dev["index"]
-            self._stream = sd.InputStream(device=self.device, channels=self.channels, samplerate=self.samplerate, blocksize=self.blocksize, dtype="float32", callback=self._callback)
-        self._stream.start()
-        _open_streams += 1
+            self._stream.start()
+        except BaseException:
+            self._close_stream()
+            raise
         # wait for the first block so the clock origin exists
         deadline = time.perf_counter() + 2.0
         while time.perf_counter() < deadline:
@@ -170,17 +224,18 @@ class Recorder:
         self.marks.append((label, idx))
         return idx
 
+    def _close_stream(self) -> bool:
+        """Close the stream on the first call (its count goes back once it is closed); later calls do nothing."""
+        stream, self._stream = self._stream, None
+        if stream is None:
+            return False
+        _close_counted(stream)
+        return True
+
     def stop(self) -> Recording:
         """Close the stream and return what was recorded. Safe to call more than once: the stream is closed on the first
         call (so a `finally: rec.stop()` after a failure never leaves the input running), later calls just return the audio."""
-        global _open_streams
-        if self._stream is not None:
-            try:
-                self._stream.stop()
-                self._stream.close()
-            finally:
-                self._stream = None
-                _open_streams = max(0, _open_streams - 1)
+        self._close_stream()
         with self._lock:
             audio = np.concatenate(self._blocks, axis=0) if self._blocks else np.zeros((0, self.channels), np.float32)
         return Recording(audio=audio, samplerate=self.samplerate, marks=list(self.marks))
@@ -382,27 +437,25 @@ class StreamRecorder:
                 f.write(block)
 
     def start(self) -> "StreamRecorder":
-        global _open_streams
-        try:
-            self._stream = sd.InputStream(device=self.device, channels=self.channels, samplerate=self.samplerate, blocksize=self.blocksize, dtype="float32", callback=self._callback)
-        except sd.PortAudioError:
-            refresh_audio_devices()
-            dev = find_audio_input()
-            if dev is None:
-                raise
-            self.device = dev["index"]
-            self._stream = sd.InputStream(device=self.device, channels=self.channels, samplerate=self.samplerate, blocksize=self.blocksize, dtype="float32", callback=self._callback)
+        self._stream = _open_input(self, self._callback)
         # the writer (which creates the file) starts only once the stream exists, so a failed open leaves no thread behind
         self._writer = threading.Thread(target=self._write_loop, daemon=True)
         self._writer.start()
         try:
             self._stream.start()
-        except Exception:
+        except BaseException:
             self._q.put(None)
-            self._stream.close(); self._stream = None
+            self._close_stream()
             raise
-        _open_streams += 1
         return self
+
+    def _close_stream(self) -> bool:
+        """Close the stream on the first call (its count goes back once it is closed); later calls do nothing."""
+        stream, self._stream = self._stream, None
+        if stream is None:
+            return False
+        _close_counted(stream)
+        return True
 
     def mark(self, label: str) -> int:
         with self._lock:
@@ -418,13 +471,7 @@ class StreamRecorder:
 
     def stop(self) -> tuple[str, int]:
         """Close the stream, finish the file and return its path and frame count; a second call only returns them."""
-        global _open_streams
-        if self._stream is not None:
-            try:
-                self._stream.stop(); self._stream.close()
-            finally:
-                self._stream = None
-                _open_streams = max(0, _open_streams - 1)
+        if self._close_stream():
             self._q.put(None)
             if self._writer is not None:
                 self._writer.join(timeout=30)
@@ -477,10 +524,12 @@ class DuplexRecorder(Recorder):
         self._pos = end
 
     def start(self) -> "DuplexRecorder":
-        global _open_streams
-        self._stream = sd.Stream(device=(self.device, self.device), channels=(self.channels, 2), samplerate=self.samplerate, blocksize=self.blocksize, dtype="float32", callback=self._duplex_callback)
-        self._stream.start()
-        _open_streams += 1
+        self._stream = _open_counted(lambda: sd.Stream(device=(self.device, self.device), channels=(self.channels, 2), samplerate=self.samplerate, blocksize=self.blocksize, dtype="float32", callback=self._duplex_callback))
+        try:
+            self._stream.start()
+        except BaseException:
+            self._close_stream()
+            raise
         deadline = time.perf_counter() + 2.0
         while time.perf_counter() < deadline:
             with self._lock:
