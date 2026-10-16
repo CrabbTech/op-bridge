@@ -19,6 +19,9 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--path-secret", default=None, help="random path segment so the URL itself is the secret; 'auto' generates one")
     s.add_argument("--public", action="store_true", help="accept any Host header (needed behind a tunnel such as cloudflared or ngrok)")
+    s.add_argument("--confine-paths", action=argparse.BooleanOptionalAction, default=None,
+                   help="let the tools that take a file path (author_sampler_preset, sample_from_take, listen_to_take, stream_to_tape, "
+                        "speech_intelligibility) read only files under OP_BRIDGE_HOME, never any WAV on this computer; on by default with --public, off otherwise")
 
     st = sub.add_parser("status", help="show config and device presence")
     m = sub.add_parser("mode", help="set freeform or guided mode"); m.add_argument("mode", choices=MODES)
@@ -36,10 +39,11 @@ def main(argv: list[str] | None = None) -> int:
         secret = secrets.token_urlsafe(18) if a.path_secret == "auto" else a.path_secret
         if a.http and a.public and not secret:
             ap.error("--public needs --path-secret (use 'auto'): without it anyone who finds the tunnel URL can drive the Field")
+        confined = a.public if a.confine_paths is None else a.confine_paths
         if a.http:
             url = f"http://{a.host}:{a.port}/{secret + '/' if secret else ''}mcp"
-            print(f"op-bridge MCP server on {url}", file=sys.stderr)
-        run("streamable-http" if a.http else "stdio", a.host, a.port, secret, a.public)
+            print(f"op-bridge MCP server on {url}" + (" (file paths confined to OP_BRIDGE_HOME)" if confined else ""), file=sys.stderr)
+        run("streamable-http" if a.http else "stdio", a.host, a.port, secret, a.public, confine=a.confine_paths)
         return 0
     cfg = Config.load()
     if a.cmd == "status":

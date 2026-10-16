@@ -282,7 +282,8 @@ python3 adapters/qwen_audio/setup.py (Apple Silicon, uv and hf required; about 6
 Inference uses a separate Python runtime, runs offline, and releases model memory after each request.
 
 listen_to_take(id, start_s=0, seconds=15, question=..., channels=None) reads a saved take, audition,
-seed, or absolute WAV path. It does not access the Field. Choose 1–30 seconds and ask one concrete
+seed, or absolute WAV path (under OP_BRIDGE_HOME only when the server is confined for remote use; get_status
+says). It does not access the Field. Choose 1–30 seconds and ask one concrete
 question about audible instruments, rhythm, texture or balance. Start with the default neutral question;
 menus of possible instruments and long rubrics caused false positives in calibration. Channels default to 1–2 (main mix on
 10-channel Field USB). For another track, supply its one or two 1-based channel numbers explicitly.
