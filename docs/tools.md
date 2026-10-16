@@ -252,5 +252,5 @@ and the modules it imports:
 | `sequencers` | The seven sequencers and what MIDI drives. |
 | `listening` | The audio-model listeners and their limits. |
 | `engines` | The engine, FX and LFO catalogue as JSON. |
-| `device` | [`docs/device.md`](device.md), the device brief with what was verified on the real Field. |
+| `device` | [`docs/device.md`](device.md), the device brief with what was verified on the real Field (a copy ships inside the package, so an installed wheel serves it too). |
 | `manual`, `midi` | TE's user guide and MIDI tables, if you added local copies ([docs/reference](reference/README.md)). |

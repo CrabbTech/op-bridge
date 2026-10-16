@@ -2,12 +2,17 @@
 from __future__ import annotations
 
 import os
+from importlib import resources
 
 from .presets import SYNTH_ENGINES, FX_TYPES, LFO_TYPES
 from .score import SCORE_GUIDE
 from .sequencers import SEQUENCER_GUIDE
 
 REFERENCE_DIR = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "docs", "reference")
+# A wheel ships docs/device.md inside the package (pyproject's force-include) because a wheel install has no checkout to read
+# it from; a checkout has no copy there and reads its own docs/device.md.
+PACKAGE_DOCS = resources.files(__package__).joinpath("docs")
+DEVICE_BRIEF_MISSING = "device brief not found: neither the installed package nor a checkout has docs/device.md"
 # Teenage Engineering's documents are not distributed with the bridge; docs/reference/README.md says how to add them
 MANUAL_MISSING = ("manual not found: Teenage Engineering's user guide is not distributed with op-bridge. Download the PDF from "
                   "https://teenage.engineering/guides/op-1 and run: uv run scripts/extract-manual.py <pdf> "
@@ -340,10 +345,19 @@ def guide(topic: str = "overview") -> str:
         p = manual_path()
         return _read(p) if os.path.exists(p) else MANUAL_MISSING
     if topic == "device":
-        p = os.path.join(os.path.dirname(REFERENCE_DIR), "device.md")
-        return _read(p) if os.path.exists(p) else "device brief not found"
+        return device_brief() or DEVICE_BRIEF_MISSING
     return (f"unknown topic {topic!r}; try quickstart, overview, workflow, score, drums, arrangement, sounds, effects, sampler, "
             "sequencers, listening, engines, midi, device, manual")
+
+
+def device_brief() -> str | None:
+    """The text of docs/device.md: the copy a wheel ships inside the package first, then the checkout's file; None when
+    neither exists."""
+    packaged = PACKAGE_DOCS.joinpath("device.md")
+    if packaged.is_file():
+        return packaged.read_bytes().decode("utf-8", errors="replace")
+    p = os.path.join(repo_dir(), "docs", "device.md")
+    return _read(p) if os.path.exists(p) else None
 
 
 def _read(path: str) -> str:
