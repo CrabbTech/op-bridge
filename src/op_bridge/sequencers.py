@@ -1,27 +1,16 @@
-"""The Field's seven sequencers: what they are, what the bridge can drive over MIDI, and helpers that build the messages.
+"""The Field's seven sequencers: what they are, how a hand fills them, and what the bridge does with them: it plays keys into
+the one that is switched on and catches the notes it makes, which the Field sends back over MIDI.
 
-Sources: the OP-1 field user guide for firmware 1.7 (pages 47 to 53), TE's MIDI reference for firmware 1.7.0, the
-firmware changelog and docs/device.md. Nothing in this module opens a device. The integrator wires SEQUENCER_GUIDE into
-get_guide("sequencers"), HUMAN_STEPS into human_steps, and the helpers into tools.
+Sources: the OP-1 field user guide for firmware 1.7 (pages 47 to 53), TE's guide to the original OP-1, whose sequencers these
+are (https://teenage.engineering/guides/op-1/original/sequencers), and tries on the real Field (docs/device.md, section 20).
+Nothing in this module opens a device.
 """
 from __future__ import annotations
 
 import copy
 from typing import Any, Sequence
 
-import mido
-
-from .score import Event, Note, Score, compile_events
-from .tape import cc_value_to_tempo, tempo_cc_value
-
-CLOCK_TICKS_PER_BEAT = 24     # MIDI clock: pulses per quarter note
-TICKS_PER_SIXTEENTH = 6       # one song position unit (a "MIDI beat") is a 16th note, six clock ticks
-MAX_SONG_POSITION = 16383     # 14 bits: LSB then MSB after the F2 status byte
-MAX_ENDLESS_STEPS = 999       # raised from 128 in firmware 1.2.5
-SAFE_POLYPHONY = 6            # held chord notes or tombola balls; matches Constraints.max_polyphony
-
-# Browser order on the device.
-SEQUENCER_NAMES: tuple[str, ...] = ("arpeggio", "endless", "finger", "hold", "pattern", "sketch", "tombola")
+from .score import Note, Score
 
 _ENC = ("blue", "ochre", "gray", "orange")
 
@@ -31,8 +20,9 @@ def _enc(*labels: str | None) -> dict[str, str | None]:
 
 
 # The catalog. "encoders" is the main page, "shift" the page reached by holding shift (None when there is none).
-# "midi_driveable" says whether a MIDI note-on from the bridge makes the sequencer produce sound; "midi_evidence"
-# says how well that is established. Content entry (steps, grid, curve, finger patterns) is always human-only.
+# "midi_driveable" says whether notes from the bridge drive the sequencer and its own notes come back, as seen on the device
+# ("verified"), or what else it does; "midi_evidence" is what was seen, on firmware 1.7.3.
+# What a sequencer stores (steps, grid, curve, finger patterns) is put there by hand: notes over MIDI are played, never stored.
 _SEQUENCERS: list[dict[str, Any]] = [
     {
         "name": "arpeggio", "manual_page": 48,
@@ -41,30 +31,30 @@ _SEQUENCERS: list[dict[str, Any]] = [
         "content": "none stored; the held notes are the material",
         "encoders": _enc("note value", "trigger mode", "trigger pattern", "hold"),
         "shift": _enc("note length", "type", "pause / skip", "swing"),
-        "midi_driveable": True,
-        "midi_evidence": "changelog 1.2.5 'velocity support in arpeggio and hold sequencer' (before the keyboard had velocity) and 1.2.7 'support full external midi range in arpeggio sequencer'",
-        "notes": "a chord held N beats at note value 1/n yields N*n/4 arpeggio notes; trigger modes seen: ALL and EACH; the type encoder sets the arpeggio order",
+        "midi_driveable": "verified",
+        "midi_evidence": "2026-12-22, synth mode: held chords came back as 16ths at the Field's tempo, from the first moment of the key, in the order the keys were pressed, then an octave up, back, and an octave down; strength as sent; a key added while it ran joined in",
+        "notes": "a chord held N beats at note value 1/n yields N*n/4 notes; trigger mode (none, once, each, all, trig) and type decide which notes are added to the chord",
     },
     {
         "name": "endless", "manual_page": 48,
         "screen": "the step count (128 in the manual), note value (1/4), OFF/HOLD",
-        "drives_by": "stored steps entered from the keys, or from the bridge's notes, while stopped; a key press or note plays them transposed to that key",
-        "content": "up to 999 steps, entered on the device or sent as short notes while the sequencer is stopped",
+        "drives_by": "a held key plays the stored steps for as long as it is held, moved by its distance from C; the C key plays them as they were stored",
+        "content": "up to 999 steps, stored by hand: hold shift and play, a chord being one step; shift + right arrow adds a rest, shift + left arrow takes the last step away",
         "encoders": _enc("note value", "swing", "trigger pattern", "hold"),
         "shift": _enc("manual mode", None, "rotate pattern", "direction"),
-        "midi_driveable": True,
-        "midi_evidence": "verified 2026-09-26 in drum mode (docs/device.md): eight short incoming notes entered steps while the sequencer was stopped and one held note played the sequence back transposed, 18 hits in 4 s on a steady grid; synth mode by analogy",
-        "notes": "one step is 4/n beats at note value 1/n; a full pass over S steps takes S*4/n beats",
+        "midi_driveable": "verified",
+        "midi_evidence": "2026-12-22, synth mode: a held note played the stored chords and they came back, moved with the key. Short notes were played in the same way and not stored, not even with shift held down",
+        "notes": "one step is 4/n beats at note value 1/n; the trigger pattern can leave gaps between them",
     },
     {
         "name": "finger", "manual_page": 49,
         "screen": "two pattern players A and B, a JOIN control, -1 +1, a keyboard graphic (same for finger drum)",
-        "drives_by": "held keys: each key triggers a stored pattern in that key",
-        "content": "patterns edited on the device with the cursor and erase; velocity support since 1.3.2",
+        "drives_by": "held white keys: each plays the pattern stored under it; a second key joins, replaces or fills in, by play mode",
+        "content": "one pattern under each white key, filled with crosses by default; shift + a key inserts a note at the cursor",
         "encoders": _enc("move cursor", "swing", "pattern length", "hold"),
         "shift": _enc("erase notes", None, None, "play mode"),
-        "midi_driveable": True,
-        "midi_evidence": "by analogy with a key press (unverified); changelog 1.3.2 'finger sequencer velocity support'",
+        "midi_driveable": "verified",
+        "midi_evidence": "2026-12-22, synth mode: a held key played the chords stored under it and they came back; a key with nothing stored stayed silent",
         "notes": "finger exists for synth and for drum with the same encoders",
     },
     {
@@ -74,58 +64,50 @@ _SEQUENCERS: list[dict[str, Any]] = [
         "content": "none stored; the held notes are the material",
         "encoders": _enc("break point", "mono / poly", "transpose", "hold"),
         "shift": None,
-        "midi_driveable": True,
-        "midi_evidence": "changelog 1.2.5 'velocity support in arpeggio and hold sequencer'",
-        "notes": "clicking the orange encoder clears; whether a chord outlives the bridge's note-off until the next chord is unverified",
+        "midi_driveable": "verified",
+        "midi_evidence": "2026-12-22, synth mode: a chord came back as it was played and ended with its keys, because the orange hold setting was off",
+        "notes": "it keeps a chord sounding only with its own hold setting lit; tapping the orange encoder clears what is held",
     },
     {
         "name": "pattern", "manual_page": 50,
         "screen": "a 16-column step grid with a playhead, swing 48",
-        "drives_by": "placed grid steps, played by keys",
-        "content": "notes placed on the grid on the device",
+        "drives_by": "itself: with its orange hold setting lit the grid runs without a key",
+        "content": "up to 16 steps placed by hand: shift + a key puts a note at the cursor, also while it runs",
         "encoders": _enc("move cursor", "swing", "pattern length", "hold"),
         "shift": _enc("erase notes", "offset notes", "move section", "play mode"),
-        "midi_driveable": True,
-        "midi_evidence": "by analogy with a key press (unverified)",
-        "notes": "a drawn step sequencer; play mode is on the shift page",
+        "midi_driveable": "runs by itself",
+        "midi_evidence": "2026-12-22, synth mode: with hold lit the whole grid came back again and again, swing included (run_sequencer without chords). Without it a note from the bridge did not start the grid: the Field played the note itself, two octaves lower",
+        "notes": "notes over MIDI do not start it, so ask for hold; TE's guide says a key on the Field moves the grid by its distance from C, from any screen but the sequencer's",
     },
     {
         "name": "sketch", "manual_page": 51,
         "screen": "a curve drawn on a dotted grid",
         "drives_by": "a drawn curve, traced while a key is held",
-        "content": "the curve, drawn on the device with the four encoders",
+        "content": "the curve, drawn on the device with the encoders; its height is the pitch",
         "encoders": _enc("draw x", "draw y", "move x", "move y"),
         "shift": _enc("erase", "use divider", "use grid", "hold"),
-        "midi_driveable": True,
-        "midi_evidence": "by analogy with a key press (unverified)",
-        "notes": "hold is on the shift page",
+        "midi_driveable": "sound only",
+        "midi_evidence": "2026-12-22, synth mode: a held key traced the curve, but whatever the key the Field sent note 127; the curve only bends the sound",
+        "notes": "record it as audio; hold is on the shift page",
     },
     {
         "name": "tombola", "manual_page": 51,
         "screen": "balls bouncing inside a rotating polygon (a hexagon), G-FORCE, BOUNCE",
-        "drives_by": "held keys: each key drops a ball into the polygon and every bounce retriggers the note",
+        "drives_by": "each key drops a ball into the polygon, and every bounce plays its note, the harder the louder",
         "content": "none stored; the balls are the material",
         "encoders": _enc("rotation speed", "heaviness (g-force)", "shape (polygon sides)", "bounciness"),
         "shift": _enc("manual mode", None, None, None),
-        "midi_driveable": True,
-        "midi_evidence": "by analogy with a key press (unverified); whether balls outlive the note-off is open",
-        "notes": "each note-on is one ball; keep balls at or below six so the engine does not steal voices",
+        "midi_driveable": "verified",
+        "midi_evidence": "2026-12-22, synth mode: every bounce came back with its force as the strength (6 to 87 for keys struck at 100), two octaves below the key; balls went on bouncing after their keys were let go",
+        "notes": "each note-on is one ball, and it stays in: ask the human to empty the tombola between tries; keep balls at or below six so the engine does not steal voices",
     },
 ]
 
 
 def sequencer_catalog() -> list[dict[str, Any]]:
     """The seven sequencers as data, in browser order: name, screen, drives_by, content, encoders (blue, ochre, gray,
-    orange), shift page or None, midi_driveable, midi_evidence, notes, manual_page. Returns copies."""
+    orange), shift page or None, midi_driveable (what the bridge can do with it), midi_evidence, notes, manual_page. Returns copies."""
     return copy.deepcopy(_SEQUENCERS)
-
-
-def sequencer_info(name: str) -> dict[str, Any]:
-    key = name.lower().strip()
-    for s in _SEQUENCERS:
-        if s["name"] == key:
-            return copy.deepcopy(s)
-    raise ValueError(f"unknown sequencer {name!r}; the Field has {', '.join(SEQUENCER_NAMES)}")
 
 
 # ------------------------------------------------------------------ human-only steps (exact key presses from the manual)
@@ -136,230 +118,106 @@ HUMAN_STEPS: dict[str, str] = {
     "disable_sequencer": "Press the sequencer key on its own; each press toggles the selected sequencer off or on. Turn it off before a part that should record the bridge's notes exactly as sent.",
     "sequencer_parameters": "On the sequencer screen turn blue, ochre, gray and orange for the main page, and hold shift while turning for the shift page. No MIDI CC reaches these encoders (CC 46 to 61 stay on the sound pages), so set the values the model asks for by hand and tell it what the screen shows.",
     "arpeggio_setup": "Select and enable ARPEGGIO (shift + sequencer key, blue encoder, tap blue). Blue = note value (1/8, 1/16 ...), ochre = trigger mode (ALL or EACH), gray = trigger pattern, orange = hold. Hold shift: blue = note length, ochre = type (the arpeggio order), gray = pause / skip, orange = swing. Hold a chord to hear it.",
-    "endless_setup": "Select and enable ENDLESS. With the sequencer stopped, play keys to enter steps (up to 999; the step count is on the screen), or let the model send them: its short notes enter steps the same way while the sequencer is stopped (verified in drum mode). Blue = note value, ochre = swing, gray = trigger pattern, orange = hold (OFF or HOLD). Hold shift: blue = manual mode, gray = rotate pattern, orange = direction. Press a key (or let the model hold a note) to play the steps transposed to it.",
-    "finger_setup": "Select and enable FINGER (synth or drum). Blue = move cursor, ochre = swing, gray = pattern length, orange = hold. Hold shift: blue = erase notes, orange = play mode. The screen shows pattern players A and B and a JOIN control; each key plays a stored pattern in that key.",
+    "endless_setup": "Select and enable ENDLESS. To store steps hold shift and play them one after another, a chord counting as one step; shift + right arrow adds a rest, shift + left arrow takes the last step away. Let go of shift and hold any key to play them; C plays them as stored, other keys move them. Blue = note value, ochre = swing, gray = trigger pattern (a single dot = none), orange = hold (OFF or HOLD). Hold shift: blue = manual mode, gray = rotate pattern, orange = direction. Notes from the bridge play the steps but are never stored.",
+    "finger_setup": "Select and enable FINGER (synth or drum). Every white key plays a pattern of its own while it is held. To put a note into one hold shift and press a key; blue moves the cursor, ochre = swing, gray = pattern length, orange = hold. Hold shift: blue = erase notes, orange = play mode (what a second key does: join, replace or fill in).",
     "hold_setup": "Select and enable HOLD. Blue = break point (the split marker on the keyboard graphic), ochre = mono / poly, gray = transpose, orange = hold; click the orange encoder to clear what is held. There is no shift page. Play a chord and it keeps sounding.",
-    "pattern_setup": "Select and enable PATTERN. Blue = move cursor on the 16-column grid, ochre = swing, gray = pattern length, orange = hold. Hold shift: blue = erase notes, ochre = offset notes, gray = move section, orange = play mode. Place the notes on the grid, then play a key to run it.",
-    "sketch_setup": "Select and enable SKETCH. Draw the curve on the grid with blue = draw x, ochre = draw y, gray = move x, orange = move y. Hold shift: blue = erase, ochre = use divider, gray = use grid, orange = hold. Hold a key and the curve is traced.",
-    "tombola_setup": "Select and enable TOMBOLA. Blue = rotation speed, ochre = heaviness (g-force), gray = shape (the number of polygon sides), orange = bounciness. Hold shift: blue = manual mode; its effect on MIDI notes is unverified, so start with it off. Each key you hold drops a ball.",
-    "clear_sequencer": "HOLD: click the orange encoder (clear). PATTERN and FINGER: hold shift and use the blue encoder (erase notes). SKETCH: hold shift and use the blue encoder (erase). ENDLESS: the manual lists no erase control; look for one on the device and tell the model what you find.",
-    "sync_mode": "Open the tempo screen (the tempo key, marked with a metronome symbol). Blue sets the song BPM (tap tempo works too), ochre sets the sync mode: free, beat match, midi sync, PO sync; hold shift and turn ochre for 1/16 sync. Gray is tape speed, orange the metronome. For the bridge's clock choose midi sync and keep the BPM equal to the score tempo; choose free or beat match to ignore incoming clock.",
+    "pattern_setup": "Select and enable PATTERN. Blue moves the cursor over the 16 steps; hold shift and press a key to put its note there. Ochre = swing, gray = pattern length. Hold shift: blue = erase notes, ochre = offset notes, gray = move section, orange = play mode. Then turn orange until HOLD lights up: the grid runs by itself, and the bridge can read it.",
+    "sketch_setup": "Select and enable SKETCH. Draw the curve, whose height is the pitch: blue = draw x, ochre = draw y, gray = move x, orange = move y. Hold shift: blue = erase, ochre = use divider (its speed), gray = use grid, orange = hold. Hold a key and the curve is traced.",
+    "tombola_setup": "Select and enable TOMBOLA. Blue = rotation speed, ochre = heaviness (g-force), gray = shape (the number of polygon sides), orange = bounciness. Hold shift: blue = manual mode, which turns it by hand. Each key drops a ball that goes on bouncing after the key is let go, so empty it between tries: press the sequencer key twice and look whether the balls are gone.",
+    "clear_sequencer": "HOLD: click the orange encoder (clear). PATTERN and FINGER: hold shift and use the blue encoder (erase notes). SKETCH: hold shift and use the blue encoder (erase). ENDLESS: hold shift and press the left arrow, once for each step to take away.",
+    "sync_mode": "Open the tempo screen (the tempo key, marked with a metronome symbol). Blue sets the song BPM (tap tempo works too), ochre sets the sync mode: free, beat match, midi sync, PO sync; hold shift and turn ochre for 1/16 sync. Gray is tape speed, orange the metronome. Choose beat match for the bridge, with clock set to out or both under shift + COM, T1, midi: the Field then keeps the time itself, the tape always runs at its own speed, and the bridge reads the tempo off its clock. In midi sync the tape follows the bridge's clock, and a take goes to tape at the wrong speed when the two tempos differ.",
 }
 
 
-# ------------------------------------------------------------------ message helpers (no device access)
+# ------------------------------------------------------------------ scores to and from a sequencer (no device access)
 
-def bar_beat_to_beat(bar: int, beat: int = 1, beats_per_bar: int = 4) -> int:
-    """1-based bar and beat, as a musician counts, to the 0-based beat index a Score uses: bar 2 beat 1 in 4/4 is beat 4."""
-    if bar < 1 or beat < 1 or beats_per_bar < 1 or beat > beats_per_bar:
-        raise ValueError(f"bar and beat are 1-based and beat must be within beats_per_bar (got bar {bar}, beat {beat}, {beats_per_bar} per bar)")
-    return (bar - 1) * beats_per_bar + (beat - 1)
-
-
-def song_position(beat: float, ticks_per_beat: int = CLOCK_TICKS_PER_BEAT) -> int:
-    """MIDI song position for a beat: counts 16th notes (six clock ticks each) from the start. Beat 4 at 24 ticks per beat is 16."""
-    if ticks_per_beat <= 0 or ticks_per_beat % TICKS_PER_SIXTEENTH:
-        raise ValueError("ticks_per_beat must be a positive multiple of 6 (a 16th note is six MIDI clock ticks)")
-    if beat < 0:
-        raise ValueError("song position cannot be before the start")
-    exact = beat * ticks_per_beat / TICKS_PER_SIXTEENTH
-    pos = int(round(exact))
-    if abs(exact - pos) > 1e-6:
-        raise ValueError(f"beat {beat} is not on the 16th-note grid the song position pointer uses")
-    if pos > MAX_SONG_POSITION:
-        raise ValueError(f"song position {pos} exceeds the 14-bit maximum {MAX_SONG_POSITION} ({MAX_SONG_POSITION / 4:.0f} beats)")
-    return pos
+def held_chords_score(chords: Sequence[Sequence[int | str]], beats: float = 4.0, tempo: float = 100.0, velocity: int = 96,
+                      gap_beats: float = 0.0, tail_seconds: float = 1.5) -> Score:
+    """A score that holds one chord after another for `beats` each: what a running sequencer makes its notes of. gap_beats lets
+    go of each chord that much earlier, so that the sequencer starts anew with the next one."""
+    if not chords or not all(chords):
+        raise ValueError("give at least one chord, and at least one note in each")
+    if not 0 <= gap_beats < beats:
+        raise ValueError("gap_beats must be shorter than the beats a chord lasts")
+    notes = [Note(start=i * beats, duration=beats - gap_beats, pitch=pitch, velocity=velocity) for i, chord in enumerate(chords) for pitch in chord]
+    return Score(tempo=tempo, notes=notes, tail_seconds=tail_seconds, length_beats=len(chords) * beats)
 
 
-def song_position_message(beat: float, ticks_per_beat: int = CLOCK_TICKS_PER_BEAT) -> mido.Message:
-    """The song position pointer (TE: 'set sequencer position') for a beat, as a mido message: bytes F2, LSB, MSB.
-    Send it before the first note to start an endless or pattern sequence from that step (open question until tried)."""
-    return mido.Message("songpos", pos=song_position(beat, ticks_per_beat))
+# ------------------------------------------------------------------ what the Field played by itself
+
+def in_beats(caught: Sequence[tuple[float, float, int, int]], tempo: float, from_first: bool = False) -> dict[str, Any]:
+    """Caught notes (on and off in seconds from beat 0, MIDI note, velocity) as a take keeps them: [start, length, note,
+    velocity] in beats of `tempo`, which is noted as the whole number it is meant to be when the measured one is that close.
+    With `from_first` beat 0 is where the first of them began."""
+    whole, zero = round(tempo), caught[0][0] if from_first else 0.0
+    return {"tempo": whole if abs(tempo - whole) < 0.1 else round(tempo, 1),
+            "notes": [[round(max(0.0, on - zero) * tempo / 60.0, 3), round((off - on) * tempo / 60.0, 3), n, v] for on, off, n, v in caught]}
 
 
-def field_bpm_for_cc(value: int) -> int:
-    """The song BPM the Field adopts for a CC 80 value, as a whole number: tape.cc_value_to_tempo (the inverse of
-    tempo_cc_value: 0-5 = 40-50 in 2s, 6-120 = 52-166, 121-127 = 168-180 in 2s) for a value the Field accepts."""
-    if not 0 <= value <= 127:
-        raise ValueError("CC values are 0-127")
-    return int(round(cc_value_to_tempo(value)))
-
-
-def clock_plan(tempo: float, beats: float, ticks_per_beat: int = CLOCK_TICKS_PER_BEAT) -> dict[str, Any]:
-    """How the bridge's clock lines up with the Field for a span of beats: tick timing, the CC 80 value the score sends first,
-    the BPM the Field lands on, and the tape speed that mismatch would produce in midi sync mode."""
-    if tempo <= 0 or beats < 0:
-        raise ValueError("tempo must be positive and beats non-negative")
-    tick = 60.0 / (tempo * ticks_per_beat)
-    seconds = beats * 60.0 / tempo
-    cc80 = tempo_cc_value(tempo)
-    field_bpm = field_bpm_for_cc(cc80)
-    speed = 100.0 * tempo / field_bpm
-    plan: dict[str, Any] = {
-        "tempo": tempo, "beats": beats, "seconds": seconds,
-        "ticks_per_beat": ticks_per_beat, "tick_seconds": tick,
-        "ticks": int(round(beats * ticks_per_beat)),
-        "ticks_sent": int(seconds / tick) + 1,                   # what compile_events emits: t = 0 through t = end
-        "sixteenths": beats * ticks_per_beat / TICKS_PER_SIXTEENTH,
-        "song_position_at_end": int(round(beats * ticks_per_beat / TICKS_PER_SIXTEENTH)),
-        "cc80": cc80, "field_bpm": field_bpm, "tape_speed_percent": round(speed, 2),
-        "warning": "",
-    }
-    if abs(speed - 100.0) > 0.01:
-        plan["warning"] = (f"CC 80 puts the Field at {field_bpm} BPM, not {tempo}; in midi sync mode the tape would run at "
-                           f"{speed:.1f} percent and the take would play back off pitch. Use a tempo the Field offers: "
-                           "40-50 in steps of 2, 52-166 in steps of 1, 168-180 in steps of 2.")
-    return plan
-
-
-def held_chords_score(chords: Sequence[Sequence[int | str]], beats: float | Sequence[float] = 4.0, tempo: float = 100.0,
-                      velocity: int = 96, gap_beats: float = 0.0, tail_seconds: float = 1.5, send_clock: bool = True,
-                      beats_per_bar: int = 4) -> Score:
-    """A score that holds one chord after another, each for its beats: the material for the arpeggio, hold, finger and
-    sketch sequencers. gap_beats shortens each held chord so the sequencer sees a release before the next one."""
-    if not chords:
-        raise ValueError("give at least one chord")
-    durations = [float(beats)] * len(chords) if isinstance(beats, (int, float)) else [float(b) for b in beats]
-    if len(durations) != len(chords):
-        raise ValueError("one duration per chord, or a single number for all")
-    if any(d <= 0 for d in durations) or gap_beats < 0:
-        raise ValueError("durations must be positive and the gap non-negative")
-    notes: list[Note] = []
-    start = 0.0
-    for chord, dur in zip(chords, durations):
-        if not chord:
-            raise ValueError("a chord needs at least one pitch")
-        held = max(0.05, dur - gap_beats)
-        notes.extend(Note(start=start, duration=held, pitch=p, velocity=velocity) for p in chord)
-        start += dur
-    return Score(tempo=tempo, beats_per_bar=beats_per_bar, notes=notes, tail_seconds=tail_seconds, send_clock=send_clock, length_beats=start)
-
-
-def hold_chord_events(notes: Sequence[int | str], beats: float, tempo: float, velocity: int = 96, send_clock: bool = True) -> list[Event]:
-    """Compiled events that hold one chord for N beats: note-ons at 0 s, note-offs at N * 60 / tempo s, and MIDI clock at 24
-    ticks per beat from 0 s through the end when send_clock is on. Built through Score and compile_events, no humanize."""
-    if not notes:
-        raise ValueError("give at least one pitch")
-    score = held_chords_score([list(notes)], beats, tempo, velocity=velocity, tail_seconds=0.0, send_clock=send_clock)
-    return compile_events(score, humanize=False)
-
-
-def ball_drop_score(pitches: Sequence[int | str], tempo: float = 100.0, beats: float = 16.0, stagger_beats: float = 1.0,
-                    velocity: int = 96, tail_seconds: float = 4.0, send_clock: bool = True) -> Score:
-    """A score for the tombola: each pitch is one ball, dropped stagger_beats after the previous one and held to the end
-    of the span. At most SAFE_POLYPHONY balls, since every ball is a voice."""
-    if not pitches:
-        raise ValueError("give at least one pitch; each is one ball")
-    if len(pitches) > SAFE_POLYPHONY:
-        raise ValueError(f"{len(pitches)} balls would exceed the safe voice budget of {SAFE_POLYPHONY}")
-    if beats <= 0 or stagger_beats < 0:
-        raise ValueError("beats must be positive and the stagger non-negative")
-    notes: list[Note] = []
-    for i, p in enumerate(pitches):
-        start = i * stagger_beats
-        if start >= beats:
-            raise ValueError(f"ball {i + 1} would drop at beat {start}, after the span of {beats} beats")
-        notes.append(Note(start=start, duration=beats - start, pitch=p, velocity=velocity))
-    return Score(tempo=tempo, notes=notes, tail_seconds=tail_seconds, send_clock=send_clock, length_beats=beats)
-
-
-def arpeggio_notes(note_value: int, beats: float) -> float:
-    """How many notes the arpeggiator plays from a chord held for `beats` at note value 1/note_value in 4/4."""
-    if note_value <= 0 or beats < 0:
-        raise ValueError("note_value must be positive (8 for 1/8) and beats non-negative")
-    return beats * note_value / 4
-
-
-def endless_pass_beats(steps: int, note_value: int) -> float:
-    """Beats for one pass over an endless sequence of `steps` at note value 1/note_value."""
-    if not 1 <= steps <= MAX_ENDLESS_STEPS:
-        raise ValueError(f"endless holds 1 to {MAX_ENDLESS_STEPS} steps")
-    if note_value <= 0:
-        raise ValueError("note_value must be positive (16 for 1/16)")
-    return steps * 4 / note_value
-
-
-def endless_pass_seconds(steps: int, note_value: int, tempo: float) -> float:
-    if tempo <= 0:
-        raise ValueError("tempo must be positive")
-    return endless_pass_beats(steps, note_value) * 60.0 / tempo
+def caught_score(notes: Sequence[Sequence[float]], tempo: float, start_beat: float = 0.0, beats: float | None = None,
+                 grid: float | None = None, transpose: int = 0) -> dict[str, Any]:
+    """A score document of caught notes ([start, length, MIDI note, velocity] in beats): those that start within `beats` from
+    start_beat on, which becomes beat 0. `grid` puts every start on the nearest multiple of it; of two equal notes on one step
+    the stronger stays. None lasts beyond the end of the cut."""
+    end = None if beats is None else start_beat + beats
+    kept: dict[tuple[float, int], dict[str, Any]] = {}
+    for start, length, note, velocity in notes:
+        at = start if grid is None else round(start / grid) * grid
+        if at < start_beat - 1e-6 or end is not None and at >= end - 1e-6:
+            continue
+        key = (round(at - start_beat, 3), int(note))
+        if key not in kept or kept[key]["velocity"] < velocity:
+            kept[key] = {"start": max(0.0, key[0]), "duration": round(max(0.02, length if end is None else min(length, end - at)), 3), "pitch": int(note) + transpose, "velocity": int(velocity)}
+    out: dict[str, Any] = {"tempo": tempo, "notes": [kept[k] for k in sorted(kept)]}
+    return out if beats is None else {**out, "length_beats": beats}
 
 
 # ------------------------------------------------------------------ the guide, served through get_guide("sequencers")
 
-SEQUENCER_GUIDE = """The OP-1 field's sequencers and how to use them through this bridge.
+SEQUENCER_GUIDE = """The OP-1 field's sequencers, and how this bridge composes with them.
 
-The Field has seven: ARPEGGIO, ENDLESS, FINGER, HOLD, PATTERN, SKETCH and TOMBOLA. They store note data, not
-audio, so the sound can change while the notes run. Each mode has its own sequencer memory; one plays at a
-time. The song BPM drives every sequencer, the tempo-synced LFOs and the tape.
+The Field has seven: ARPEGGIO, ENDLESS, FINGER, HOLD, PATTERN, SKETCH and TOMBOLA. Synth and drum mode each remember their
+own; one plays at a time, at the Field's tempo. A key, or a note from the bridge, makes the one that is on play, and the Field
+sends every note it plays back over MIDI. So the bridge catches exactly what a sequencer did, as notes to keep and edit.
 
-Encoders in blue, ochre, gray, orange order, the shift page after "shift:":
-- ARPEGGIO: note value, trigger mode (ALL, EACH), trigger pattern, hold; shift: note length, type, pause-skip,
-  swing; a chord held N beats at 1/n yields N*n/4 notes.
-- ENDLESS: note value, swing, trigger pattern, hold; shift: manual mode, -, rotate pattern, direction; up to 999
-  steps, played transposed by a key, 4/n beats each at 1/n.
-- FINGER (synth and drum): move cursor, swing, pattern length, hold; shift: erase notes, -, -, play mode; each
-  held key plays a stored pattern, transposed.
-- HOLD: break point, mono-poly, transpose, hold; clicking orange clears; no shift page; sustains the chord you play.
-- PATTERN: move cursor, swing, pattern length, hold; shift: erase notes, offset notes, move section, play mode; a
-  16-column grid the human fills, played by keys.
-- SKETCH: draw x, draw y, move x, move y; shift: erase, use divider, use grid, hold; a drawn curve traced while a
-  key is held.
-- TOMBOLA: rotation speed, heaviness, shape (polygon sides), bounciness; shift: manual mode; each held key drops
-  a ball, every bounce retriggers the note.
+Who does what. The human selects a sequencer, switches it on, turns its encoders and fills it with notes: no MIDI message does
+any of that, and notes from the bridge are played, never stored. Ask with human_steps enable_sequencer, then arpeggio_setup,
+endless_setup, finger_setup, hold_setup, pattern_setup, sketch_setup or tombola_setup. The bridge plays chords and keys into it
+in time (run_sequencer), catches the result and turns it into a score (score_from_take).
 
-What the bridge drives over MIDI (evidence per sequencer in list_sequencers):
-- Notes on the Field's channel. ENDLESS is verified (2026-09-26, drum mode): short incoming notes entered steps
-  while stopped and a held note played them back transposed. Arpeggio and hold accept external notes with
-  velocity (changelog 1.2.5, 1.2.7); finger, pattern, sketch and tombola follow by analogy: confirm with one
-  held note first.
-- Tempo: set_tempo sends CC 80 (40-180 BPM). A score with send_clock sends CC 80 for its tempo, then MIDI clock
-  at 24 ticks per beat (play, record_to_tape and hold_chord; the latter returns the clock plan). In midi sync
-  mode the Field scales the tape speed to the clock relative to its song BPM: use a BPM the Field offers (40-50
-  in 2s, 52-166, 168-180 in 2s); free and beat match ignore clock. Guided mode: send_clock needs
-  allow_transport, and allow_tempo_change unless the score is on the fixed tempo.
-- Transport: MIDI start, continue and stop are tape transport (tape midi_start, midi_stop, midi_continue). The
-  song position pointer (TE: "set sequencer position") counts 16th notes, beat 4 in 4/4 being position 16; the
-  song_position tool sends it.
-- Tape: an armed take starts on the first note; record_to_tape stops the tape. With a sequencer running
-  notes_heard means nothing (the audible notes are not the sent ones): judge it by level, clipping, spectral
-  movement and spectrogram.
+- ARPEGGIO spreads a held chord into notes, in the order the keys were pressed. Encoders: note value, trigger mode, trigger
+  pattern, hold; shift: note length, type, pause-skip, swing. A chord held N beats at 1/n makes N*n/4 notes.
+- TOMBOLA: each key drops a ball; every bounce plays, the harder the louder, two octaves below the key. Balls stay in after the
+  key is let go. Encoders: rotation speed, heaviness, shape, bounciness; shift: manual mode.
+- ENDLESS plays up to 999 stored steps while a key is held; C plays them as stored, other keys move them. Encoders: note value,
+  swing, trigger pattern, hold; shift: manual mode, -, rotate pattern, direction.
+- PATTERN plays a grid of 16 steps by itself once its HOLD is lit; notes from the bridge do not start it. Encoders: move cursor, swing, pattern length, hold; shift: erase notes,
+  offset notes, move section, play mode.
+- FINGER plays a stored pattern for each white key while it is held. Encoders: move cursor, swing, pattern length, hold; shift: erase notes, -,
+  -, play mode.
+- SKETCH traces a drawn curve that bends the sound; it can be recorded, not caught as notes. Encoders: draw x, draw y, move x, move y; shift: erase, use divider, use grid, hold.
+- HOLD keeps a chord sounding once its own hold is lit. Encoders: break point, mono-poly, transpose, hold; tapping orange clears; no shift page.
+Any of them runs on by itself with HOLD lit; run_sequencer without chords then only listens. list_sequencers has what each did
+on the real Field.
 
-Only the human can (ask with human_steps): select and enable a sequencer (shift + sequencer key, turn the
-blue encoder, tap blue or press the sequencer key again), toggle it off (the sequencer key alone), turn its
-encoders and shift page, place pattern notes, draw the sketch curve, edit finger patterns, clear hold (click
-orange), choose the sync mode (ochre on the tempo screen), select the tape track and arm recording (shift +
-record). Endless steps can also be the bridge's short notes while it is stopped. Sequencer content is not a
-file: disk mode exposes synth/ and drum/ only.
+Recipes:
+1. An arpeggio as a part. Human: ARPEGGIO on. run_sequencer([["C3","Eb3","G3"], ["Ab2","C3","Eb3"]], beats=4, tempo=96)
+   returns the score it made. Change notes, velocities or the octave, then have the human press the sequencer key (off) and
+   play or record_to_tape that score on any sound. It is the same every time, unlike the live one.
+2. A melody out of the tombola. Human: TOMBOLA on and empty. run_sequencer([["C5","Eb5","G5","Bb5"]], beats=16), listen, pick
+   the bars that work: score_from_take(id, start_beat=8, beats=4, grid=0.25). Do it a few times and compare.
+3. Read what the human stored. ENDLESS: run_sequencer([["C4"]], beats=8). PATTERN with HOLD lit: run_sequencer(beats=8). Now
+   it is a score to vary, move to another key, or answer with a second part. The same loop twice shows where it repeats.
+4. A stored line through a chord change. Human: ENDLESS on. run_sequencer([["C4"], ["F4"], ["G4"], ["C4"]], beats=4): the steps
+   move with the key.
+5. Straight to tape, sequencer running: record_to_tape with the held chords as its score; the take keeps the caught notes too,
+   for a second part that fits.
+6. Layers: catch once, then cut the same take twice with other start_beat, transpose or grid, on two sounds.
 
-Recipes, each ending with a take on tape (validate_score first; at most six held notes; the human selects a track
-and arms recording before each). Try a chord with hold_chord (it returns its score); commit with record_to_tape:
-1. Arpeggiated pad. Human: enable ARPEGGIO, note value 1/16, trigger mode ALL, hold off. Model: record_to_tape
-   held chords, each chord's notes sharing start and duration (C4, E4, G4 at 0; A3, C4, E4 at 4; duration 3.8 so
-   the sequencer sees a release; "length_beats" 8).
-2. Hold chord bed. Human: enable HOLD, poly, break point at the bottom. Model: short chords and a long tail; the
-   sequencer should sustain each until the next (verify on the first take).
-3. Tombola texture. Human: enable TOMBOLA, manual mode off, set speed, heaviness, shape, bounciness. Model:
-   record_to_tape up to six long staggered notes, one ball each, held to the end (C3 at 0 for 16 beats, G3 at 1
-   for 15, C4 at 2 for 14; "length_beats" 16, "tail_seconds" 4), with automation.
-4. Endless or pattern loop. Human: enable ENDLESS or PATTERN, enter the steps or grid, set note value and
-   direction, leave it stopped (for ENDLESS the model can send the steps as short notes while stopped, hold off:
-   verified in drum mode). Model: one long root note; the sequence plays transposed while it lasts (hold latches
-   it), a pass of S steps at 1/n being S*4/n beats.
-5. Finger or sketch phrase. Human: enable FINGER (edit patterns) or SKETCH (draw the curve). Model: one note per
-   phrase, as long as the phrase.
-6. Capture a human's sequence: the human plays with a sequencer on; capture_seed keeps audio and spectrogram,
-   note data only if the Field transmits sequencer notes (unverified).
-
-Caveats: a trigger is expected to restart the sequencer's phase (unverified; the endless test used one held note):
-start phrases on the beat and check the first take's onsets. Disable the sequencer before recording a plain part.
+Notes. A take made while a sequencer ran is judged by the notes that came back, and says so under played_by_the_field; a key
+somebody touches during a take is only mentioned there. Without a tempo, run_sequencer leaves the Field's as it is.
+audition and soundcheck say when a running sequencer spoiled them. The tempo is the Field's own (CC 80, set_tempo).
+With the sync mode on beat match the Field keeps the time and the tape its speed (human_steps sync_mode); MIDI start, continue
+and the song position pointer then do nothing. A seed (capture_seed) taken while the human plays with a sequencer on holds the
+sequencer's notes, and score_from_take reads it too.
 """
-
-__all__ = [
-    "CLOCK_TICKS_PER_BEAT", "TICKS_PER_SIXTEENTH", "MAX_SONG_POSITION", "MAX_ENDLESS_STEPS", "SAFE_POLYPHONY",
-    "SEQUENCER_NAMES", "SEQUENCER_GUIDE", "HUMAN_STEPS",
-    "sequencer_catalog", "sequencer_info",
-    "bar_beat_to_beat", "song_position", "song_position_message", "field_bpm_for_cc", "clock_plan",
-    "held_chords_score", "hold_chord_events", "ball_drop_score",
-    "arpeggio_notes", "endless_pass_beats", "endless_pass_seconds",
-]

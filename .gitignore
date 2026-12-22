@@ -23,6 +23,9 @@ scratch/
 *.aif
 *.aiff
 !tests/fixtures/**
+tests/fixtures/**/secrets.env
+tests/fixtures/**/*.env
+tests/fixtures/**/.env.*
 
 # Teenage Engineering's documentation is added locally and never committed (see docs/reference/README.md)
 docs/reference/*.pdf

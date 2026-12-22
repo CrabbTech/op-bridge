@@ -17,9 +17,9 @@ import time
 import numpy as np
 import soundfile as sf
 
-from op_bridge import analysis as an, drums as DR, speech as SP, tape as T
-from op_bridge.device import Field
-from op_bridge.player import play_score, save_take
+from op_bridge import drums as DR, speech as SP, tape as T
+from op_bridge.device import Field, tempo_cc_value
+from op_bridge.player import play_score
 from op_bridge.score import Score, pitch_to_midi
 from op_bridge.session import Config, session_dir, new_id, write_json
 
@@ -212,16 +212,12 @@ def play_part(name: str, bars: int | None, to_tape: bool) -> dict:
         # never touch the transport after the human has armed: a jump or a MIDI start cancels the arm.
         # The first incoming note starts the armed recording (verified on the device); the tape must
         # already sit at the start, which rewind() does before the human arms.
-        res = play_score(f, score, record=True, latency_ms=cfg.latency_ms, playback=playback, set_tempo=not to_tape)
+        res = play_score(f, score, record=True, latency_ms=cfg.latency_ms, playback=playback, set_tempo=not to_tape, percussion=kind == "drum")
         if to_tape:
             f.cc("tape_stop", 127)
     tid = new_id(f"{'take' if to_tape else 'rehearsal'}-{name}")
-    wav = save_take(res, os.path.join(OUT, "takes", tid + ".wav"))
+    wav = res.recording.save(os.path.join(OUT, "takes", tid + ".wav"))
     a = res.analysis
-    if name == "drums":
-        for n in a.get("notes", []):
-            n["heard"] = n.get("onset_offset_ms") is not None
-        a["hits_heard"] = sum(1 for n in a.get("notes", []) if n["heard"]); a["hits_checked"] = len(a.get("notes", []))
     write_json(os.path.join(OUT, "takes", tid + ".json"), {"id": tid, "part": name, "bars": bars or BARS, "to_tape": to_tape, "analysis": a, "wav": wav})
     keep = {k: a.get(k) for k in ("live_usb_channels", "peak_db", "rms_db", "main_mix", "notes_heard", "notes_checked", "hits_heard", "hits_checked", "spectral_centroid_hz")}
     return {"part": name, "bars": bars or BARS, "seconds": round(score.seconds(), 1), "take": tid, **keep}
@@ -231,7 +227,7 @@ def rewind() -> None:
     cfg = Config.load()
     with Field(channel=cfg.midi_channel - 1) as f:
         f.cc("tape_stop", 127); time.sleep(0.2); f.cc("tape_start", 127); time.sleep(0.2)
-        f.cc("tempo", T.tempo_cc_value(TEMPO))      # tempo before arming; a tempo change after arming may cancel it
+        f.cc("tempo", tempo_cc_value(TEMPO))      # tempo before arming; a tempo change after arming may cancel it
 
 
 def bounce() -> dict:

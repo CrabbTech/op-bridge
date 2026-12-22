@@ -59,28 +59,61 @@ def fazer_rate_hz(cc: int) -> float:
 KNOB_ALIASES: dict[str, dict[str, int]] = {
     "fazer": {"rate": 2, "mix": 3, "amount": 3},
     "nitro": {"lows": 0, "low": 0, "highs": 3, "high": 3, "frequency 2": 3, "frequency2": 3},
-    "delay": {"time": 0, "mix": 3},
+    "delay": {"time": 1, "mix": 3},             # speed sets the echo time, within the range the first knob chooses
     "terminal": {"level": 3},
 }
 
 
-def knob_index(fx_type: str, name: str) -> int:
-    """0-3 for a knob given by name, position ("1".."4") or alias, on an effect type."""
-    fx = EFFECTS.get(fx_type)
-    if fx is None:
-        raise ValueError(f"unknown effect {fx_type!r}; known: {sorted(EFFECTS)}")
+_POSITIONS = ["1", "2", "3", "4"]
+
+
+def labels(fx_type: str | None) -> list[str]:
+    """The four knob names, told apart where the manual uses one twice: the nitro has two frequencies, LOWS and HIGHS on its
+    screen. The positions when the type is unknown."""
+    if fx_type not in EFFECTS:
+        return _POSITIONS
+    return ["frequency (lows)", "filter follow", "feedback", "frequency (highs)"] if fx_type == "nitro" else EFFECTS[fx_type]["knobs"]
+
+
+def by_position(knobs: dict[str, float]) -> bool:
+    """Whether every knob is named by its position, which means the same on any effect."""
+    return all(name.strip() in _POSITIONS for name in knobs)
+
+
+def knob_index(fx_type: str | None, name: str) -> int:
+    """0-3 for a knob given by name, position ("1".."4") or alias; an effect that is not known, or not one of EFFECTS, takes
+    positions only."""
     n = name.strip().lower()
-    if n in ("1", "2", "3", "4"):
+    if n in _POSITIONS:
         return int(n) - 1
+    if fx_type not in EFFECTS:
+        why = "cannot tell which effect is loaded" if fx_type is None else f"the bridge does not know the effect {fx_type!r}"
+        raise ValueError(f"{why}, so {name!r} could be any knob: pass fx_type (one of {', '.join(sorted(EFFECTS))}), or give the knobs by position, \"1\" to \"4\"")
     if n in KNOB_ALIASES.get(fx_type, {}):
         return KNOB_ALIASES[fx_type][n]
-    for i, k in enumerate(fx["knobs"]):
-        if n == k.lower() or n == k.lower().split()[0] or n == f"knob{i + 1}" or n == f"fx{i + 1}":
+    knobs = EFFECTS[fx_type]["knobs"]
+    if knobs.count(n) > 1:
+        raise ValueError(f"{fx_type} has {knobs.count(n)} knobs called {n}: say lows or highs")
+    for i, k in enumerate(knobs):
+        if n in (k, k.split()[0], labels(fx_type)[i], f"knob{i + 1}", f"fx{i + 1}"):
             return i
-    # the nitro effect has two knobs called frequency: accept "frequency 2" / "frequency2"
-    if n.replace(" ", "") in ("frequency2",) and fx_type == "nitro":
-        return 3
-    raise ValueError(f"{fx_type} has knobs {fx['knobs']}; {name!r} is none of them")
+    raise ValueError(f"{fx_type} has knobs {labels(fx_type)}; {name!r} is none of them")
+
+
+def knob_values(fx_type: str | None, knobs: dict[str, float]) -> dict[int, int]:
+    """Knob settings by name as {encoder 0-3: value 0-127}. The fazer also takes its speed as rate_hz, a sweep rate in Hz."""
+    out: dict[int, int] = {}
+    for name, value in knobs.items():
+        if fx_type == "fazer" and name.strip().lower() in ("rate_hz", "speed_hz", "hz"):
+            i, v = knob_index(fx_type, "speed"), fazer_rate_cc(value)
+        else:
+            i, v = knob_index(fx_type, name), int(round(value))
+            if not 0 <= v <= 127:
+                raise ValueError(f"{name} {value:g} is outside 0-127")
+        if i in out:
+            raise ValueError(f"{name!r} is the {labels(fx_type)[i]} knob, which was already given")
+        out[i] = v
+    return out
 
 
 def guide() -> str:
@@ -90,16 +123,17 @@ def guide() -> str:
         lines.append(f"- {name}: {fx['character']}. Knobs: {', '.join(fx['knobs'])}. Good for: {', '.join(fx['good_for'])}.")
         if name == "fazer":
             lines.append("  fazer speed CC -> Hz: " + ", ".join(f"{c} -> {h:g}" for c, h in FAZER_RATE_TABLE) + "; set_effect accepts rate_hz for it.")
-    lines += ["", "Tools: slot_effects(kind, slot) tells which effect a slot's saved file carries and its knob values;",
+    lines += ["", "Tools: sounds(kind, slot) tells which effect the sound in a slot was saved with, and its knob values;",
               "set_effect({knob: value}) turns the loaded patch's effect by knob name (say the type if the file is stale);",
               "set_master_effect({knob: value}) does the same for the master bus once set_device_state(master_fx=...) has",
               "recorded which effect the human chose; author_synth_preset(fx=...) chooses a type for a new preset.",
               "All ten effects have Field-written examples in the catalog, so any of them can be chosen in an authored",
-              "preset. Every effect responds to MIDI clock for its tempo-synced times when the bridge sends clock.",
-              "The manual (page 22): the master effect is not recorded to tape, only into an output mixdown, so a",
+              "preset. The manual does not say which effects follow the tempo, and nobody has measured it: set echo and",
+              "modulation times by ear or from a take rather than expecting them to lock to the clock.",
+              "The manual (page 23): the master effect is not recorded to tape, only into an output mixdown, so a",
               "master effect the human set is absent from tape captures and stems; patch effects are on the tape.",
-              "", "Two facts from the device: the four FX encoders keep the last value sent until the human reverts the",
-              "preset (a program change does not reload it and CC 63 does nothing), so set every knob you rely on;",
+              "", "Two facts from the device: the four FX encoders keep the last value sent until revert_sound (a program",
+              "change does not reload the preset), so set every knob you rely on;",
               "and a patch's LFO can have an effect parameter as its destination, in which case the effect moves on its",
               "own (audition shows the modulation rate). The bridge cannot switch an LFO off; set_parameters lfo2 (the",
               "amount knob of random, element and value LFOs) to 0 quiets it, or ask the human to turn it off."]

@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="docs/tools.md">All 73 tools</a> ·
+  <a href="docs/tools.md">All 64 tools</a> ·
   <a href="#making-a-finicky-device-reliable-and-honest">Engineering notes</a> ·
   <a href="docs/device.md">What was verified on the device</a>
 </p>
@@ -33,13 +33,15 @@ model works from what came out of the device, not from what it meant to send.
 ## What happens when you ask it to play something
 
 1. **It orients itself.** The server's instructions send the model to `get_guide("quickstart")` and
-   `get_status`: is the Field connected, which mode the human has set, what the bridge last set on
-   the device (the Field cannot be queried), and whether a job is already running.
-2. **It chooses a sound from what is known.** Palette notes, `slot_profile` (engine, playable
-   range), `find_sounds` over an index of audited slots, then `audition_slots` to hear the
-   candidates in one call.
+   `get_status`: is the Field connected, its firmware and tempo, which mode the human has set, what the
+   bridge last set on the device (the Field tells little else), and whether a job is already running.
+2. **It auditions your sounds for this song.** You load other sounds between two songs, so `soundcheck` goes through all
+   sixteen slots and says what each holds now. One it has met is known by a single note. A new one plays a 20-second
+   test: the Mac measures whether it plays chords, how fast it speaks, how long it rings and where on the keyboard it is
+   good, and Gemini, once you have saved a Google key, says what it resembles and what it suits. What you say about a
+   sound outranks both, and all of it stays with the sound when you move it to another slot.
 3. **It writes a score and checks it.** `validate_score` checks the notes against the Field's
-   voices and range and, in guided mode, the session's key, tempo and parameter limits, before
+   voices and range, against the sound they are for and, in guided mode, the session's key, tempo and parameter limits, before
    anything plays.
 4. **It plays and records.** `play(score, record=true)` sets the Field's tempo to the score's, sends
    notes, CC automation, pitch bend and MIDI clock, and records the USB audio at the same time. Anything
@@ -68,10 +70,10 @@ model works from what came out of the device, not from what it meant to send.
 
    Then it looks: `view_spectrogram` returns the image below, and `measure_take` adds band levels,
    a pitch track, harmonics and periodic movement when a question needs them.
-6. **It asks for hands when it needs them.** Arming a tape track is something MIDI cannot do, so
-   the model calls `human_steps("arm_recording")` and relays the exact key presses, or, in a client
-   that shows forms, `record_to_tape` asks the human itself; then `record_to_tape` commits the part.
-   `backup_tape` keeps the stems on the Mac.
+6. **It asks for hands when it needs them.** Selecting a tape track is something MIDI cannot do, so
+   the model calls `human_steps("select_track")` and relays the exact key presses, or, in a client that shows
+   forms, `record_to_tape` asks the human itself. Then the bridge winds the tape, starts the recording, plays the part in
+   time with the tape and checks that it is there. `backup_tape` keeps the stems on the Mac.
 
 <table>
   <tr>
@@ -103,7 +105,7 @@ flowchart LR
     bridge -->|"record and analyse"| take
     take -->|"notes heard, levels, timing, image"| model
     bridge -.->|"human_steps: exact key presses"| human
-    human -.->|"arm record, disk mode"| field
+    human -.->|"tape track, disk mode"| field
 ```
 
 The server is one Python process ([`src/op_bridge/server.py`](src/op_bridge/server.py)) speaking
@@ -114,35 +116,36 @@ calls never drive it at once.
 
 | Area | What the model gets |
 |---|---|
-| **Sounds** | Load any of the 16 slots, turn every encoder, randomize, audit and tag a slot from its recorded sound, search an index of sounds by plain description. |
+| **Sounds** | Load any of the 16 slots, turn every encoder, randomize. A soundcheck plays every sound the same test and measures how to write for it; what you say about a sound stays with it, whichever slot it moves to. |
 | **Presets** | Author synth and sampler presets as files and install them in a disk-mode round; resample a recorded take into a new instrument. |
 | **Playing** | Scores with velocity, swing, humanize, CC automation, pitch bend and sustain, sent with MIDI clock. |
-| **Drums** | A step-grid notation (accents, ghosts, ratchets, swing, sections), kit maps of all 24 keys, the endless sequencer over MIDI. |
+| **Drums** | A step-grid notation (accents, ghosts, ratchets, swing, sections), kit maps of all 24 keys that follow a kit from slot to slot. |
+| **Sequencers** | Play chords into the Field's own arpeggio, tombola or stored steps and catch every note they make, as a score to edit and play on any sound. |
 | **Tape and mix** | Transport, loops, per-track level, pan and mute, master EQ, effects and drive; stem backups. |
 | **Arrangement** | A graph of sections and parts compiled to one score per track, recorded track by track. |
-| **Listening** | Per-take measurements, spectrograms, `measure_take`, and optional audio-model descriptions ([listening.md](docs/listening.md)). |
+| **Listening** | Measurements of every take and every mix, spectrograms, and, when you ask for it, a model that hears ([listening.md](docs/listening.md)). |
 | **Voices** | Speech through the Field's vocoder or onto tape through the USB input, scored for intelligibility. Optional; nothing assumes a vocal. |
 | **Seeds** | Listen while the human plays and build on their chords, key and tempo. |
 
-The full surface, 73 tools in ten groups, is in [docs/tools.md](docs/tools.md).
+The full surface, 64 tools in ten groups, is in [docs/tools.md](docs/tools.md).
 
 ## Making a finicky device reliable and honest
 
-The OP-1 field was not built to be driven by software. It cannot report its state, ignores notes on
+The OP-1 field was not built to be driven by software. It reports little of its state, ignores notes on
 the wrong channel, silently turns a malformed preset into a sample, and needs a human for several
 steps. These are the decisions that make the integration dependable, with the file that shows each.
 
 | Problem | What op-bridge does | Where |
 |---|---|---|
-| Documentation and reality disagree | Behaviour is tested on a real Field and written down with dates; untested items stay marked **verify**. The model's overview guide marks verified items with `*`. TE's reset CC did nothing in five trials, so `revert_sound` says so and returns the human step that works. | [`docs/device.md`](docs/device.md), [`knowledge.py`](src/op_bridge/knowledge.py) |
-| The Field cannot be queried | The bridge records what it last set and reports it in `get_status` with a note saying hand changes are unknown; `set_device_state` takes the human's changes; `detect_mode` guesses synth or drum by ear and labels the result a guess. | [`session.py`](src/op_bridge/session.py), [`server.py`](src/op_bridge/server.py) |
-| Some steps need hands on the device | `human_steps` returns exact key presses for over 30 tasks (arm a track, disk mode, sampling, sequencer setup). Tools that hit such a step return the instruction in their result instead of failing. In a client with MCP elicitation (forms), `record_to_tape`, `play_drums(to_tape)`, `stream_to_tape`, `install_presets` and `set_master_effect` put the step to the human themselves and stop if they decline. | [`server.py`](src/op_bridge/server.py) |
+| Documentation and reality disagree | Behaviour is tested on a real Field and written down with dates; untested items stay marked **verify**. The model's overview guide marks verified items with `*`. TE's reset CC did nothing in five trials on firmware 1.7.3 and restores a sound to the last knob on 1.7.6, so `revert_sound` asks the Field for its firmware first. | [`docs/device.md`](docs/device.md), [`knowledge.py`](src/op_bridge/knowledge.py) |
+| The Field tells little | `get_status` asks it for its firmware and reads its tempo off the clock it sends; for the rest it reports what the bridge last set, with a note saying hand changes are unknown. `set_device_state` takes the human's changes; `detect_mode` guesses synth or drum by ear and labels the result a guess. | [`device.py`](src/op_bridge/device.py), [`session.py`](src/op_bridge/session.py), [`server.py`](src/op_bridge/server.py) |
+| Some steps need hands on the device | `human_steps` returns exact key presses for over 30 tasks (select a track, disk mode, sampling, sequencer setup). Tools that hit such a step return the instruction in their result instead of failing. In a client with MCP elicitation (forms), the tools that record to tape, `install_presets` and `set_master_effect` put the step to the human themselves and stop if they decline. | [`server.py`](src/op_bridge/server.py) |
 | Chat clients cut a tool call off near a minute | Work expected to exceed 25 s runs as a background job; `job_status` returns the identical result, `cancel_job` stops it between events and releases held notes. A direct call that cannot get the device within 3 s fails at once, naming the job that holds it. | [`jobs.py`](src/op_bridge/jobs.py), [`server.py`](src/op_bridge/server.py) |
 | A bad preset file becomes a sample on the device | Synth presets are composed only from values the Field itself wrote. Staged files are checked before anything is copied, and nothing is copied if one fails; replaced slots are backed up; each file is written under a temporary name, synced and read back before the staged copy is removed. | [`presets.py`](src/op_bridge/presets.py), [device.md §11](docs/device.md#11-preset-files-verified-2026-09-26) |
-| A model's opinion is not a measurement | Analysis numbers come from the audio; drum takes are judged by onsets, not pitch. Audio-model descriptions come back labelled as fallible, next to measured levels, and the server tells every connecting model they can be wrong. A Gemini review's `usable` flag means complete, not accurate. | [`player.py`](src/op_bridge/player.py), [listening.md](docs/listening.md) |
+| A model's opinion is not a measurement | Analysis numbers come from the audio; drum takes are judged by onsets, not pitch. A listening model's words stand apart from what was measured, are shown in the table of sounds only after the model has passed a test on your own sounds, and never replace what you said. | [`player.py`](src/op_bridge/player.py), [listening.md](docs/listening.md) |
 | The human stays in charge | Guided mode enforces key, tempo, polyphony, allowed slots and which parameter groups the model may touch. The model can only tighten constraints; the human loosens them from the CLI. Refusals come back as readable tool errors. | [`session.py`](src/op_bridge/session.py) (`Constraints.tighten`, `Config.check`) |
-| Secrets and data leaving the machine | API keys are typed with hidden input into an owner-only file outside the repo. Audio goes to Google only on an explicit `backend="gemini"` call. TE's manual is not redistributed; the tools that use it explain how to add your own copy. | [`scripts/set-secret.sh`](scripts/set-secret.sh), [`gemini.py`](src/op_bridge/gemini.py), [`docs/reference`](docs/reference/README.md) |
-| Tests without the hardware | Device tests skip themselves when no Field is connected; the rest run offline, including a test that drives the real MCP server over stdio the way a client does and one that drives it in-process through the SDK's client (schemas, cache hints, resources, forms). | [`tests/conftest.py`](tests/conftest.py), [`tests/test_mcp_surface.py`](tests/test_mcp_surface.py), [`tests/test_mcp_protocol.py`](tests/test_mcp_protocol.py) |
+| Secrets and data leaving the machine | API keys are typed with hidden input into an owner-only file outside the repo. Audio goes to Google only when you have saved a Google key: the test notes of a soundcheck, once per sound (`hear=false` keeps them here), and what `backend="gemini"` is asked about. TE's manual is not redistributed; the tools that use it explain how to add your own copy. | [`scripts/set-secret.sh`](scripts/set-secret.sh), [`gemini.py`](src/op_bridge/gemini.py), [`docs/reference`](docs/reference/README.md) |
+| Tests with and without the hardware | Device tests skip themselves when no Field is connected. With one they keep their takes out of your sessions, put the sound and the tempo back, and turn no knob unless you name a spare slot. The rest never touch it, including a test that drives the real MCP server over stdio the way a client does and one that drives it in-process through the SDK's client (schemas, cache hints, resources, forms). | [`tests/conftest.py`](tests/conftest.py), [`tests/test_mcp_surface.py`](tests/test_mcp_surface.py), [`tests/test_mcp_protocol.py`](tests/test_mcp_protocol.py) |
 
 ## Quick start
 
@@ -155,7 +158,8 @@ uv run op-bridge status        # shows whether the Field's MIDI port and audio d
 ```
 
 On the Field (hold shift + COM, then T1): set **midi** to channel 1 with clock, notes and other
-enabled, and **usb audio** to **10 channel** so the main mix is captured. Grant microphone
+on both, and **usb audio** to **10 channel** so the main mix is captured. On its tempo page choose
+**beat match**. Grant microphone
 permission the first time macOS asks. Then add the server to your client, for example Claude Code:
 
 ```bash
@@ -182,8 +186,11 @@ sessions of takes, seeds, samples and backups, presets staged for the next disk-
 uv run pytest -q
 ```
 
-All tests are functional. Without a Field attached the device-dependent ones skip themselves
-(currently 140 passed, 12 skipped), and `OP_BRIDGE_HOME` points at a temporary directory.
+All tests are functional: they run the tools on files in a temporary `OP_BRIDGE_HOME`, on a software Field
+([`tests/virtual_field.py`](tests/virtual_field.py)) that answers MIDI with sound, and on the real one where it is attached.
+Without it the tests that need it skip themselves. With it, `uv run pytest -m field` runs only those: they play for about
+four minutes and leave the Field as it was. Two of them turn knobs and bring the saved preset back, which loses edits you have not
+saved, so they run only when `OP_BRIDGE_SPARE_SLOT` names a synth slot they may change; one records on the tape and waits for `OP_BRIDGE_SPARE_TAPE=1`.
 
 <details>
 <summary><b>Repository map</b></summary>
@@ -199,7 +206,7 @@ All tests are functional. Without a Field attached the device-dependent ones ski
 | [`src/op_bridge/jobs.py`](src/op_bridge/jobs.py) | Background jobs. |
 | [`src/op_bridge/session.py`](src/op_bridge/session.py) | Config, modes, constraints, sessions, device state, secrets loading. |
 | [`adapters/qwen_audio/`](adapters/qwen_audio) | Optional local audio-model installer and adapter. |
-| [`scripts/`](scripts) | Secret storage, Claude Desktop registration, manual extraction, an effect-knob sweep. |
+| [`scripts/`](scripts) | Secret storage, Claude Desktop registration, manual extraction, an effect-knob sweep, test sounds for new presets. |
 | [`examples/lofi_vocoder_song.py`](examples/lofi_vocoder_song.py) | The script behind the first piece recorded to tape. |
 
 </details>
@@ -207,8 +214,8 @@ All tests are functional. Without a Field attached the device-dependent ones ski
 ## Documentation
 
 - [docs/setup.md](docs/setup.md): install, Field settings, every client, modes, CLI, secrets, files.
-- [docs/tools.md](docs/tools.md): capabilities and all 73 tools, grouped.
-- [docs/listening.md](docs/listening.md): measurements, spectrograms, the optional local and Google listeners.
+- [docs/tools.md](docs/tools.md): capabilities and all 64 tools, grouped.
+- [docs/listening.md](docs/listening.md): measurements, the soundcheck, spectrograms, and what a listening model's words are worth.
 - [docs/device.md](docs/device.md): the device brief and what was measured on a real Field (served to the model as `get_guide("device")`).
 - [docs/reference/](docs/reference/README.md): how to add your own copy of Teenage Engineering's user guide and MIDI tables; they are not distributed here.
 

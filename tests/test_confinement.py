@@ -45,6 +45,7 @@ def test_confined_tools_refuse_files_outside_home_and_still_read_the_sessions(ho
                lambda: srv.speech_intelligibility("take-in", speech_wav=outside),
                lambda: srv.stream_to_tape(wav_path=outside),
                lambda: srv.measure_take(outside),                           # by path through the shared lookup
+               lambda: srv.view_spectrogram(outside),
                lambda: srv.view_spectrogram(outside, log_frequency=True),
                lambda: srv.hear_take(outside),
                lambda: srv.author_sampler_preset(1, "/etc/does-not-exist.wav", "x"),          # no probing for files either

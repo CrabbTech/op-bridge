@@ -1,7 +1,6 @@
 """Capture a starting point from the player: notes, chords, knob moves and the sound itself."""
 from __future__ import annotations
 
-import os
 import time
 from collections import Counter
 from typing import Any
@@ -10,8 +9,8 @@ import mido
 import numpy as np
 
 from . import analysis as an
-from .device import Field, Recorder
-from .score import midi_to_name
+from .device import Field, Recorder, clock_bpm, note_spans
+from .notes import PITCH_NAMES, midi_to_name
 from .session import SCALES
 
 CHORD_TEMPLATES = {
@@ -19,13 +18,12 @@ CHORD_TEMPLATES = {
     "7": {0, 4, 7, 10}, "maj7": {0, 4, 7, 11}, "m7": {0, 3, 7, 10}, "m7b5": {0, 3, 6, 10}, "dim7": {0, 3, 6, 9},
     "6": {0, 4, 7, 9}, "m6": {0, 3, 7, 9}, "add9": {0, 2, 4, 7}, "madd9": {0, 2, 3, 7}, "5": {0, 7},
 }
-NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 
 def name_chord(pitches: list[int]) -> str:
     pcs = sorted({p % 12 for p in pitches})
     if len(pcs) == 1:
-        return NAMES[pcs[0]]
+        return PITCH_NAMES[pcs[0]]
     best = None
     for root in pcs:
         rel = {(p - root) % 12 for p in pcs}
@@ -33,28 +31,29 @@ def name_chord(pitches: list[int]) -> str:
             if rel == tmpl:
                 score = (len(tmpl) == len(rel), root == min(pitches) % 12)
                 if best is None or score > best[0]:
-                    best = (score, f"{NAMES[root]}{suffix}")
+                    best = (score, f"{PITCH_NAMES[root]}{suffix}")
     if best:
         bass = min(pitches) % 12
         name = best[1]
-        if not name.startswith(NAMES[bass]) and len(pcs) >= 3:
-            name += f"/{NAMES[bass]}"
+        if not name.startswith(PITCH_NAMES[bass]) and len(pcs) >= 3:
+            name += f"/{PITCH_NAMES[bass]}"
         return name
-    return "+".join(NAMES[p] for p in pcs)
+    return "+".join(PITCH_NAMES[p] for p in pcs)
 
 
-def guess_key(pitches: list[int]) -> list[dict[str, Any]]:
-    """Rank keys by how many of the played pitch classes fit, weighted by occurrence."""
+def guess_key(pitches: list[int], basses: list[int] = ()) -> list[dict[str, Any]]:
+    """Rank keys by how many of the played pitch classes fit, weighted by occurrence. Relative keys and modes share their
+    notes, so between equals the one whose root is in the bass of the first or last chord comes first, then major and minor."""
     hist = Counter(p % 12 for p in pitches)
     total = sum(hist.values()) or 1
+    ends = [b % 12 for b in (basses[:1] + basses[-1:] if basses else [])]
     ranked = []
-    for scale in ("major", "minor", "dorian", "mixolydian", "pentatonic_minor", "pentatonic_major"):
+    for order, scale in enumerate(("major", "minor", "dorian", "mixolydian", "pentatonic_minor", "pentatonic_major")):
         for root in range(12):
             members = {(root + i) % 12 for i in SCALES[scale]}
             fit = sum(c for pc, c in hist.items() if pc in members) / total
-            ranked.append((fit, -len(members), f"{NAMES[root]} {scale}"))
-    ranked.sort(reverse=True)
-    return [{"key": k, "fit": round(f, 2)} for f, _, k in ranked[:5]]
+            ranked.append((-fit, len(members), -ends.count(root), order, f"{PITCH_NAMES[root]} {scale}"))
+    return [{"key": key, "fit": round(-fit, 2)} for fit, *_, key in sorted(ranked)[:5]]
 
 
 def guess_tempo(onsets: list[float]) -> dict[str, Any] | None:
@@ -78,65 +77,69 @@ def guess_tempo(onsets: list[float]) -> dict[str, Any] | None:
     return {"bpm": round(float(np.median(sel)), 1), "confidence": round(float(hist[k] / len(cands)), 2)}
 
 
+def _event(m: "mido.Message") -> dict[str, Any] | None:
+    """A MIDI message as the seed keeps it (None for clock and other messages it does not)."""
+    if m.type in ("note_on", "note_off"):
+        kind = "note_off" if m.type == "note_on" and m.velocity == 0 else m.type
+        return {"type": kind, "note": m.note, "velocity": m.velocity, "channel": m.channel + 1}
+    if m.type == "control_change":
+        return {"type": m.type, "cc": m.control, "value": m.value, "channel": m.channel + 1}
+    if m.type == "pitchwheel":
+        return {"type": m.type, "bend": m.pitch, "channel": m.channel + 1}
+    if m.type == "program_change":
+        return {"type": m.type, "program": m.program, "channel": m.channel + 1}
+    return None
+
+
 def capture_seed(field: Field, wait_seconds: float = 60.0, max_seconds: float = 40.0, silence_seconds: float = 4.0, record_audio: bool = True, on_status=None, cancel=None) -> dict[str, Any]:
     """Listen to what the player does on the Field. Returns notes, chords, knob moves, key and tempo guesses, and audio.
-    A set `cancel` event ends the listening early (what was heard so far is returned; nothing heard counts as not captured)."""
-    if field.midi_in_name is None:
-        raise RuntimeError("no OP-1 field MIDI input")
+    It ends after `silence_seconds` without a key held or a control moved, or `max_seconds` after the first event. A set
+    `cancel` event ends the listening early (what was heard so far is returned; nothing heard counts as not captured)."""
     events: list[dict[str, Any]] = []
-    rec: Recorder | None = None
-    with mido.open_input(field.midi_in_name) as inp:
-        for _ in inp.iter_pending():
-            pass
-        if record_audio and field.audio is not None:
-            rec = field.recorder().start()
-        t_start = time.perf_counter()
-        first: float | None = None
-        last_activity = time.perf_counter()
-        while True:
-            now = time.perf_counter()
-            for m in inp.iter_pending():
-                if m.type in ("note_on", "note_off", "control_change", "pitchwheel", "program_change"):
+    messages: list[tuple[float, mido.Message]] = []
+    ticks: list[float] = []             # the Field's own MIDI clock, if it sends one
+    held: set[tuple[int, int]] = set()
+    first: float | None = None
+    r = None
+    with field.ear() as ear:
+        rec: Recorder | None = field.recorder().start() if record_audio and field.audio is not None else None
+        try:
+            t_start = last_activity = time.perf_counter()
+            while True:
+                now = time.perf_counter()
+                for at, m in ear.heard():
+                    if m.type == "clock":
+                        ticks.append(at)
+                    d = _event(m)
+                    if d is None:
+                        continue
                     if first is None:
-                        first = now
+                        first = at
                         if rec: rec.mark("first_event")
                         if on_status: on_status("player started")
-                    last_activity = now
-                    d = {"t": round(now - first, 4), "type": m.type}
-                    if m.type in ("note_on", "note_off"):
-                        d.update(note=m.note, velocity=m.velocity, channel=m.channel + 1)
-                        if m.type == "note_on" and m.velocity == 0:
-                            d["type"] = "note_off"
-                    elif m.type == "control_change":
-                        d.update(cc=m.control, value=m.value, channel=m.channel + 1)
-                    elif m.type == "pitchwheel":
-                        d.update(bend=m.pitch, channel=m.channel + 1)
-                    elif m.type == "program_change":
-                        d.update(program=m.program, channel=m.channel + 1)
-                    events.append(d)
-            if first is None and now - t_start > wait_seconds:
-                break
-            if first is not None and (now - first > max_seconds or now - last_activity > silence_seconds):
-                break
-            if cancel is not None and cancel.is_set():
-                break
-            time.sleep(0.005)
-        if rec:
-            time.sleep(0.3)
-    r = rec.stop() if rec else None
+                    last_activity = at
+                    if d["type"] == "note_on":
+                        held.add((d["channel"], d["note"]))
+                    elif d["type"] == "note_off":
+                        held.discard((d["channel"], d["note"]))
+                    events.append({"t": round(at - first, 4), **d})
+                    messages.append((at - first, m))
+                if first is None and now - t_start > wait_seconds:
+                    break
+                if first is not None and (now - first > max_seconds or (not held and now - last_activity > silence_seconds)):
+                    break
+                if cancel is not None and cancel.is_set():
+                    break
+                time.sleep(0.005)
+            if rec:
+                time.sleep(0.3)
+        finally:
+            if rec:
+                r = rec.stop()
     if first is None:
-        return {"captured": False, "reason": f"nothing played within {wait_seconds:.0f} s"}
-    # notes with durations
-    notes: list[dict[str, Any]] = []
-    open_notes: dict[int, dict[str, Any]] = {}
-    for e in events:
-        if e["type"] == "note_on":
-            open_notes[e["note"]] = {"t": e["t"], "pitch": e["note"], "name": midi_to_name(e["note"]), "velocity": e["velocity"]}
-        elif e["type"] == "note_off" and e["note"] in open_notes:
-            n = open_notes.pop(e["note"]); n["duration"] = round(e["t"] - n["t"], 3); notes.append(n)
-    for n in open_notes.values():
-        n["duration"] = None; notes.append(n)
-    notes.sort(key=lambda n: n["t"])
+        return {"captured": False, "reason": "cancelled before anything was played" if cancel is not None and cancel.is_set() else f"nothing played within {wait_seconds:.0f} s"}
+    notes = [{"t": round(on, 4), "pitch": n, "name": midi_to_name(n), "velocity": v, "duration": None if off is None else round(off - on, 3)}
+             for on, off, n, v in note_spans(messages)]
     # chords: note-ons within 80 ms of each other
     chords: list[dict[str, Any]] = []
     group: list[dict[str, Any]] = []
@@ -155,20 +158,13 @@ def capture_seed(field: Field, wait_seconds: float = 60.0, max_seconds: float = 
         "notes": notes,
         "chords": chord_list,
         "progression": [c["chord"] for c in chord_list],
-        "key_guesses": guess_key([n["pitch"] for n in notes]) if notes else [],
+        "key_guesses": guess_key([n["pitch"] for n in notes], [min(c["pitches"]) for c in chord_list]) if notes else [],
         "tempo_guess": guess_tempo([c["t"] for c in chord_list]),
+        "field_tempo_bpm": clock_bpm(ticks),
         "knob_moves": knob_moves,
         "raw_event_count": len(events),
     }
-    if r is not None:
-        lv = [an.rms_db(r.audio[:, c]) for c in range(r.audio.shape[1])]
-        pairs = [(lv[i] + lv[i + 1], i) for i in range(0, r.audio.shape[1] - 1, 2)]
-        best = max(pairs)
-        if best[0] > -200:
-            pair = (best[1] + 1, best[1] + 2)
-            x = r.audio[:, pair[0] - 1: pair[1]]
-            t, cent = an.spectral_centroid_series(x.mean(axis=1), r.samplerate)
-            out["audio"] = {"live_usb_channels": list(pair), "peak_db": round(an.peak_db(x), 1), "rms_db": round(an.rms_db(x), 1), "spectral_centroid_hz": round(float(np.median(cent))) if len(cent) else None}
-            out["_recording"] = r
-            out["_pair"] = pair
+    if r is not None and r.live_pair is not None:
+        out["audio"] = {"live_usb_channels": list(r.live_pair), "peak_db": round(an.peak_db(r.pair()), 1), "rms_db": round(an.rms_db(r.pair()), 1), "spectral_centroid_hz": an.brightness(r.mono, r.samplerate)["median"]}
+        out["_recording"] = r
     return out

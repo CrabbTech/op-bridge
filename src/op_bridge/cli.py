@@ -6,7 +6,20 @@ import json
 import secrets
 import sys
 
-from .session import Config, Constraints, HOME, MODES
+from .session import HOME, JUDGES, MODES, Config, Constraints
+
+
+def _constraint_value(key: str, text: str) -> object:
+    """The value typed after key= as the type Constraints.clean expects; "none" or nothing lifts the limit."""
+    if key.startswith("allow_"):
+        return {"true": True, "yes": True, "on": True, "1": True, "false": False, "no": False, "off": False, "0": False}.get(text.lower(), text)
+    if text.lower() in ("", "none"):
+        default = Constraints()
+        return getattr(default, key, None)
+    if key in ("allowed_slots", "allowed_cc_params", "tempo_range", "extra_pitch_classes"):
+        items = [x.strip() for x in text.split(",") if x.strip()]
+        return [int(x) for x in items] if key == "extra_pitch_classes" else items
+    return text
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -26,9 +39,9 @@ def main(argv: list[str] | None = None) -> int:
     st = sub.add_parser("status", help="show config and device presence")
     m = sub.add_parser("mode", help="set freeform or guided mode"); m.add_argument("mode", choices=MODES)
     c = sub.add_parser("constraints", help="set or clear constraints (human side; the model can only tighten)")
-    c.add_argument("action", choices=["set", "clear", "show"]); c.add_argument("pairs", nargs="*", help="key=value, e.g. key='D minor' tempo=96 allow_master=false allowed_slots='synth 1,synth 2'")
-    ch = sub.add_parser("channel", help="tell the bridge which MIDI channel the Field is set to"); ch.add_argument("channel", type=int)
-    jd = sub.add_parser("judge", help="ranking judge for sound search: auto (Jev when a key is set), local (never call out), jev (require Jev)"); jd.add_argument("mode", choices=["auto", "local", "jev"])
+    c.add_argument("action", choices=["set", "clear", "show"]); c.add_argument("pairs", nargs="*", help="key=value, e.g. key='D minor' tempo=96 allow_master=false allowed_slots='synth 1,synth 2'; tempo=none lifts one limit")
+    ch = sub.add_parser("channel", help="tell the bridge which MIDI channel the Field is set to (1-16)"); ch.add_argument("channel", type=int, choices=range(1, 17), metavar="1-16")
+    jd = sub.add_parser("judge", help="ranking judge for sound search: auto (Jev when a key is set), local (never call out), jev (require Jev)"); jd.add_argument("mode", choices=JUDGES)
     p = sub.add_parser("probe", help="characterize the connected Field"); p.add_argument("args", nargs="*")
     sub.add_parser("sessions", help="list sessions")
     u = sub.add_parser("use", help="switch session"); u.add_argument("name")
@@ -45,7 +58,10 @@ def main(argv: list[str] | None = None) -> int:
             print(f"op-bridge MCP server on {url}" + (" (file paths confined to OP_BRIDGE_HOME)" if confined else ""), file=sys.stderr)
         run("streamable-http" if a.http else "stdio", a.host, a.port, secret, a.public, confine=a.confine_paths)
         return 0
-    cfg = Config.load()
+    try:
+        cfg = Config.load(repair=a.cmd == "mode" or a.cmd == "constraints" and a.action == "clear")
+    except ValueError as e:
+        print(e, file=sys.stderr); return 2
     if a.cmd == "status":
         from .device import find_midi_output, find_audio_input
         from .judge import active_judge
@@ -64,24 +80,14 @@ def main(argv: list[str] | None = None) -> int:
         if a.action == "set":
             for pair in a.pairs:
                 k, _, v = pair.partition("=")
-                if k not in Constraints.__dataclass_fields__:
-                    print(f"unknown constraint {k}", file=sys.stderr); return 2
-                cur = getattr(cfg.constraints, k)
-                if isinstance(cur, bool) or k.startswith("allow_"):
-                    val: object = v.lower() in ("1", "true", "yes", "on")
-                elif k in ("allowed_slots", "allowed_cc_params"):
-                    val = [x.strip() for x in v.split(",") if x.strip()]
-                elif k == "tempo_range":
-                    val = [float(x) for x in v.split(",")]
-                elif k == "extra_pitch_classes":
-                    val = [int(x) for x in v.split(",")]
-                elif k in ("tempo", "max_take_seconds"):
-                    val = float(v)
-                elif k == "max_polyphony":
-                    val = int(v)
-                else:
-                    val = v
-                setattr(cfg.constraints, k, val)
+                try:
+                    setattr(cfg.constraints, k, Constraints.clean(k, _constraint_value(k, v.strip())))
+                except (ValueError, TypeError) as e:
+                    print(f"{pair}: {e}; nothing was changed", file=sys.stderr); return 2
+            try:
+                cfg.constraints.check_together()
+            except ValueError as e:
+                print(f"{e}; nothing was changed", file=sys.stderr); return 2
             cfg.save()
         print(json.dumps(cfg.constraints.__dict__, indent=1)); return 0
     if a.cmd == "probe":

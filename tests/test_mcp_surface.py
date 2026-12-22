@@ -9,7 +9,7 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from op_bridge import knowledge
-from tests.conftest import field_present
+from tests.conftest import needs_field
 
 
 def _params(home: str) -> StdioServerParameters:
@@ -33,8 +33,8 @@ async def test_tools_and_readonly_calls(home):
             tools = await s.list_tools()
             names = {t.name for t in tools.tools}
             for expected in ("get_status", "get_guide", "play", "record_to_tape", "author_synth_preset", "install_presets", "capture_seed", "set_constraints", "backup_tape",
-                             "author_sampler_preset", "sample_from_take", "song_position", "hold_chord", "list_sequencers",
-                             "job_status", "list_jobs", "cancel_job", "measure_take", "speech_intelligibility", "audition_slots"):
+                             "author_sampler_preset", "sample_from_take", "run_sequencer", "score_from_take", "list_sequencers",
+                             "job_status", "list_jobs", "cancel_job", "measure_take", "speech_intelligibility", "sounds", "describe_sound", "soundcheck"):
                 assert expected in names, expected
             st = await s.call_tool("get_status", {})
             data = st.structured_content or json.loads(_text(st))
@@ -84,8 +84,8 @@ async def test_sampler_and_sequencer_tools_over_stdio(home, tmp_path):
             assert "ARPEGGIO" in _text(h)
             h2 = await s.call_tool("human_steps", {"topic": "sample_from_input"})
             assert "input key" in _text(h2)
-            # hold_chord refuses an impossible chord before it reaches the device
-            hc = await s.call_tool("hold_chord", {"pitches": ["C3", "E3", "G3", "B3", "D4", "F4", "A4", "C5", "E5"], "beats": 2, "tempo": 120})
+            # an impossible chord is refused before it reaches the device
+            hc = await s.call_tool("run_sequencer", {"chords": [["C3", "E3", "G3", "B3", "D4", "F4", "A4", "C5", "E5"]], "beats": 2, "tempo": 120})
             hd = hc.structured_content or json.loads(_text(hc))
             assert hd["played"] is False and hd["problems"]
 
@@ -104,8 +104,6 @@ async def test_guided_mode_blocks_reserved_tools(home):
                 v = await s.call_tool("validate_score", {"score": {"tempo": 100, "notes": [{"start": 0, "duration": 1, "pitch": "C#4"}]}})
                 vd = v.structured_content or json.loads(_text(v))
                 assert vd["ok"] is False and any("D minor" in p for p in vd["problems"])
-                sp = await s.call_tool("song_position", {"beat": 4})
-                assert sp.is_error and "human" in _text(sp).lower(), "the song position pointer is transport, reserved for the human"
                 t = await s.call_tool("set_constraints", {"changes": {"allow_master": True, "max_polyphony": 4}})
                 td = t.structured_content or json.loads(_text(t))
                 assert td["constraints"]["allow_master"] is False, "the model must not be able to loosen constraints"
@@ -115,9 +113,9 @@ async def test_guided_mode_blocks_reserved_tools(home):
 
 
 @pytest.mark.anyio
-@pytest.mark.skipif(not field_present(), reason="OP-1 field not connected")
-async def test_audition_and_play_through_mcp(home):
-    async with stdio_client(_params(home)) as (r, w):
+@needs_field
+async def test_audition_and_play_through_mcp(field_home):
+    async with stdio_client(_params(field_home)) as (r, w):
         async with ClientSession(r, w) as s:
             await s.initialize()
             a = await s.call_tool("audition", {"pitches": ["C4", "G4"], "seconds": 1.0, "kind": "synth", "slot": 1})
@@ -132,12 +130,12 @@ async def test_audition_and_play_through_mcp(home):
 
 
 @pytest.mark.anyio
-@pytest.mark.skipif(not field_present(), reason="OP-1 field not connected")
-async def test_job_round_trip_over_stdio(home):
+@needs_field
+async def test_job_round_trip_over_stdio(field_home):
     """A play longer than the client's patience comes back as a job over the wire, and job_status delivers the take."""
     import asyncio
     score = {"tempo": 120, "notes": [{"start": 0, "duration": 12, "pitch": "C4", "velocity": 80}], "tail_seconds": 0.2}
-    async with stdio_client(_params(home)) as (r, w):
+    async with stdio_client(_params(field_home)) as (r, w):
         async with ClientSession(r, w) as s:
             await s.initialize()
             res = await s.call_tool("play", {"score": score, "record": True, "name": "mcp-job", "wait": False})

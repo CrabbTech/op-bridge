@@ -42,4 +42,5 @@ packages = ["src/op_bridge"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra -s"
+markers = ["field: plays the connected OP-1 field, and is skipped without one"]
 filterwarnings = ["ignore::DeprecationWarning:sounddevice"]

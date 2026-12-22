@@ -28,7 +28,7 @@ def _take(x, tail=1.0):
 def test_sustained_dark_note_tags_as_bass_or_pad():
     audio, on, off = _take(_note(55.0, 1.2, bright=0.3))
     f = SO.measure(audio, SR, on, off, 33)
-    tags = SO.tags_for(f, 33)
+    tags = SO.tags_for(f)
     assert "sustained" in tags["tags"] and ("dark" in tags["tags"] or "sub-heavy" in tags["tags"])
     assert "bass" in tags["roles"]
     assert f.harmonicity_db > 8 and abs(f.pitch_error_cents or 0) < 20
@@ -37,7 +37,7 @@ def test_sustained_dark_note_tags_as_bass_or_pad():
 def test_plucky_bright_note_tags_as_keys_or_pluck():
     audio, on, off = _take(_note(440.0, 1.2, attack_s=0.003, decay_to=0.05, bright=1.5))
     f = SO.measure(audio, SR, on, off, 69)
-    tags = SO.tags_for(f, 69)
+    tags = SO.tags_for(f)
     assert f.attack_ms is not None and f.attack_ms < 25 and f.sustain_ratio_db < -6
     assert "keys" in tags["roles"] or "pluck" in tags["roles"] or "percussive" in tags["roles"]
 
@@ -45,7 +45,7 @@ def test_plucky_bright_note_tags_as_keys_or_pluck():
 def test_noise_tags_as_fx():
     audio, on, off = _take(_note(200.0, 1.0, noise=1.0) * 0.2)
     f = SO.measure(audio, SR, on, off, 55)
-    assert "noisy" in SO.tags_for(f, 55)["tags"]
+    assert "noisy" in SO.tags_for(f)["tags"]
 
 
 def test_local_ranking_prefers_matching_tags():
@@ -53,18 +53,6 @@ def test_local_ranking_prefers_matching_tags():
              {"id": "b", "tags": ["very bright", "short", "harmonic"], "roles": ["pluck"], "engine": "cluster", "name": "sparkle"}]
     r = JU.rank(cands, "dark sustained bass", top=2)
     assert r["judge"] in ("local", "jev") and r["ranked"][0][1]["id"] == "a"
-
-
-@pytest.mark.skipif(not os.path.isdir(BACKUP), reason="no disk backup of the Field on this machine")
-def test_profiles_from_field_files_and_range_guard():
-    p3 = SO.profile_from_file(os.path.join(BACKUP, "3.aif"), "synth", 3)   # suitcase, a sampler rooted at C5
-    assert p3.engine == "sampler" and p3.root_midi == 72 and p3.playable == (60, 84)
-    shift, notes = SO.transpose_into_range([48, 52, 55, 59], p3)
-    assert shift == 12 and notes
-    p2 = SO.profile_from_file(os.path.join(BACKUP, "2.aif"), "synth", 2)   # a synthesis engine
-    assert p2.root_midi is None and p2.playable == (SO.AUDIBLE_LOW, SO.AUDIBLE_HIGH)
-    assert SO.transpose_into_range([48, 52, 55], p2)[0] == 0
-    assert SO.notes_out_of_range([12, 60, 110], p2) == [12, 110]
 
 
 def _saw(freq, seconds):
@@ -94,6 +82,51 @@ def test_hollow_versus_rich_and_pulsing_are_described():
     assert any(s.startswith("pulsing") for s in SO.describe(deep))
 
 
+def test_a_tone_that_stands_still_is_not_called_moving():
+    t = np.arange(int(1.6 * SR)) / SR
+    for midi in (28, 33, 41, 48, 55, 60, 72):
+        f0 = 440.0 * 2 ** ((midi - 69) / 12)
+        for name, x in (("sine", 0.3 * np.sin(2 * np.pi * f0 * t)), ("saw", _saw(f0, 1.6)), ("dying saw", _saw(f0, 1.6) * np.exp(-2.0 * t))):
+            audio, on, off = _take(np.asarray(x, dtype=np.float32))
+            deep = SO.measure_deep(audio, SR, on, off, midi)
+            assert deep["level_mod_hz"] is None and deep["brightness_mod_hz"] is None and not any("Hz" in d for d in SO.describe(deep)), (midi, name, deep)
+    dull = np.minimum(1.0, 0.55 + 0.45 * np.sin(2 * np.pi * 3.0 * t))          # the upper harmonics come and go three times a second
+    wobble = 0.2 * np.sin(2 * np.pi * 130.81 * t) + dull * (_saw(130.81, 1.6) - 0.2 * np.sin(2 * np.pi * 130.81 * t))
+    audio, on, off = _take(wobble.astype(np.float32))
+    deep = SO.measure_deep(audio, SR, on, off, 48)
+    assert 2.0 <= deep["brightness_mod_hz"] <= 4.0 and any(d.startswith("sweeping") for d in SO.describe(deep)), deep
+
+
+@pytest.mark.parametrize("seconds", [0.65, 0.7, 1.0, 1.05, 1.2, 3.0])
+def test_a_sound_that_moves_once_is_not_called_moving(seconds):
+    """A decay stage, a swell, a filter that closes: each is over after one move, whatever the length of the audition."""
+    t = np.arange(int(seconds * SR)) / SR
+    for midi in (28, 36, 45, 57, 72):
+        f0 = 440.0 * 2 ** ((midi - 69) / 12)
+        still, sine = _saw(f0, seconds), 0.2 * np.sin(2 * np.pi * f0 * t)
+        closing = sine + sum(0.2 / h * np.sin(2 * np.pi * f0 * h * t) * np.exp(-t * h / 1.5) for h in range(2, 12))
+        for name, x in (("still", still), ("decay to a level", still * np.where(t < 0.4, 1 - 1.5 * t, 0.4)), ("swell", still * np.minimum(1.0, t / (0.8 * seconds))), ("closing", closing),
+                        ("pluck", still * np.exp(-t / 0.12))):
+            audio, on, off = _take(np.asarray(x, dtype=np.float32))
+            moving = [d for d in SO.describe(SO.measure_deep(audio, SR, on, off, midi)) if "Hz" in d]
+            assert moving == [], (midi, name, moving)
+    t = np.arange(int(1.6 * SR)) / SR
+    for name, level in (("one bump", 0.5 + 0.5 * np.exp(-((t - 0.96) / 0.16) ** 2)), ("falls to a level halfway", np.where(t < 0.8, 1 - 0.875 * t, 0.3))):
+        for midi in (28, 45, 72):
+            audio, on, off = _take((_saw(440.0 * 2 ** ((midi - 69) / 12), 1.6) * level).astype(np.float32))
+            assert SO.measure_deep(audio, SR, on, off, midi)["level_mod_hz"] is None, (midi, name, "with its trend taken out it looks like two turns of a wave")
+
+
+@pytest.mark.parametrize("rate", [2.5, 4.0, 7.0, 11.0])
+def test_a_tremolo_is_named_with_its_rate(rate):
+    t = np.arange(int(1.6 * SR)) / SR
+    for midi in (33, 45, 60):
+        for wave in (np.sin(2 * np.pi * rate * t), np.sign(np.sin(2 * np.pi * rate * t))):          # smooth, and on and off
+            audio, on, off = _take((_saw(440.0 * 2 ** ((midi - 69) / 12), 1.6) * (0.7 + 0.3 * wave) * np.exp(-2 * t)).astype(np.float32))         # while it dies away
+            deep = SO.measure_deep(audio, SR, on, off, midi)
+            assert deep["level_mod_hz"] and abs(deep["level_mod_hz"] - rate) <= 0.1 * rate and deep["level_mod_strength"] > 0.5, (midi, deep["level_mod_hz"])
+
+
 def test_bell_like_inharmonic_partials_are_described():
     t = np.arange(int(1.2 * SR)) / SR
     bell = (0.2 * (np.sin(2 * np.pi * 440 * t) + 0.7 * np.sin(2 * np.pi * 440 * 2.76 * t) + 0.5 * np.sin(2 * np.pi * 440 * 5.4 * t))).astype(np.float32)
@@ -101,10 +134,3 @@ def test_bell_like_inharmonic_partials_are_described():
     deep = SO.measure_deep(audio, SR, on, off, 69)
     d = SO.describe(deep)
     assert deep["inharmonic_share"] > 0.18 and ("bell-like" in d or "metallic" in d), (deep["inharmonic_share"], d)
-
-
-def test_request_implication_and_composite_weights():
-    assert JU.implied("a dark sustained bass") == {"role": "bass", "character": "dark", "envelope": "sustained"}
-    tax = {"role": {"probabilities": {"bass": 0.9, "pad": 0.1}}, "character": {"probabilities": {"dark": 0.8}}, "envelope": {"probabilities": {"sustained": 0.7}}}
-    assert abs(JU.composite(1.0, tax, JU.implied("a dark sustained bass")) - (0.55 * 1 + 0.2 * 0.9 + 0.15 * 0.8 + 0.1 * 0.7)) < 1e-9
-    assert JU.composite(0.5, None, {}) == 0.5

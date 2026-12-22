@@ -14,7 +14,7 @@ from typing import Any, Callable
 
 
 class Cancelled(Exception):
-    """Raised inside a job's work when cancel_job was called."""
+    """Raised inside a job's work when cancel_job was called, with what that leaves behind, if anything."""
 
 
 @dataclass
@@ -30,7 +30,8 @@ class Job:
     result: dict[str, Any] | None = None
     error: str | None = None
     finished: float | None = None
-    cancel: threading.Event = field(default_factory=threading.Event)
+    cancel: threading.Event = field(default_factory=threading.Event)       # asked to stop
+    stopped: bool = False                                                  # did stop because of it
 
     @property
     def status(self) -> str:
@@ -38,7 +39,7 @@ class Job:
             return "cancelling" if self.cancel.is_set() else "running"
         if self.ok:
             return "done"
-        return "cancelled" if self.cancel.is_set() else "failed"
+        return "cancelled" if self.stopped else "failed"
 
     def snapshot(self) -> dict[str, Any]:
         elapsed = (self.finished or time.time()) - self.started
@@ -67,9 +68,9 @@ class Jobs:
             try:
                 job.result = work(job)
                 job.ok = True
-            except Cancelled:
-                job.ok = False
-                job.error = "cancelled"
+            except Cancelled as e:
+                job.ok, job.stopped = False, True
+                job.error = str(e) or "cancelled"
             except Exception as e:  # reported through job_status, never lost
                 job.ok = False
                 job.error = f"{type(e).__name__}: {e}"

@@ -81,10 +81,10 @@ def test_unit_math_matches_the_fields_import_writer():
     assert S.sampler_frame_to_knob(244178, end=True) == 30238
     assert S.sampler_frame_to_knob(264600, end=True) == 32767 and S.sampler_frame_to_knob(0) == 0
     # seconds: 6 s is the top of the range, 3 s the middle
-    assert S.sampler_seconds_to_knob(6.0) == 32767 and S.sampler_seconds_to_knob(3.0) == round(32767 / 2)
+    assert S.sampler_positions(3.0, end_s=6.0) == {"start": round(32767 / 2), "loop_in": round(32767 / 2), "loop_out": 32767, "end": 32767}
     assert abs(S.sampler_knob_to_seconds(32767) - 6.0) < 1e-9
     for k in (0, 1, 546, 5462, 21940, 32767):
-        assert S.sampler_seconds_to_knob(S.sampler_knob_to_seconds(k)) == k
+        assert S.sampler_frame_to_knob(S.sampler_knob_to_frame(k)) == k
         assert abs(S.sampler_knob_to_frame(k) - k * 264600 / 32767) < 1e-6
     r = S.sampler_positions(0.0, frames=88200)
     assert r == {"start": 0, "loop_in": 0, "loop_out": 10923, "end": 10923}
@@ -106,7 +106,6 @@ def test_note_names_and_base_freq():
     for bad in ("128", "-1"):
         with pytest.raises(ValueError):
             S.note_number(bad)
-    assert S.note_name(60) == "C4" and S.note_name(53) == "F3"
     assert S.base_freq_from_note("A4") == 440.0
     assert abs(S.base_freq_from_note("C4") - 261.6256) < 1e-4
     assert abs(S.base_freq_from_note(72) - 523.2511) < 1e-4
@@ -246,17 +245,17 @@ def test_options_limits_and_the_catalog(tmp_path):
     with pytest.raises(ValueError, match="sample_from_take"):
         S.make_sampler_preset(long_wav, "long", "C4", catalog_path=cat)
     pre4, notes4 = S.make_sampler_preset(long_wav, "long", "C4", truncate=True, catalog_path=cat)
-    _, frames, _ = P._comm_fields(pre4)
+    _, frames, _ = P.comm_fields(pre4)
     assert frames == 264600 and pre4.meta["knobs"][:4] == [0, 0, 32767, 32767] and notes4["audio"]["truncated"] is True
     assert S.check_sampler_preset(pre4) == []
     # exactly 6 s at 48 kHz resamples to the full span, no error
     six = _sine_wav(str(tmp_path / "six.wav"), 6.0, 48000)
     pre5, _ = S.make_sampler_preset(six, "six", "C4", catalog_path=cat)
-    assert P._comm_fields(pre5)[1] == 264600
+    assert P.comm_fields(pre5)[1] == 264600
     # a few frames over, like the factory sample "suitcase" (264604 frames), is cut to the span rather than refused
     over = str(tmp_path / "over.wav"); sf.write(over, np.full(264604, 0.1, np.float32), 44100)
     pre6, notes6 = S.make_sampler_preset(over, "over", "C4", catalog_path=cat)
-    assert P._comm_fields(pre6)[1] == 264600 and pre6.meta["knobs"][3] == 32767 and notes6["audio"]["truncated"] is True
+    assert P.comm_fields(pre6)[1] == 264600 and pre6.meta["knobs"][3] == 32767 and notes6["audio"]["truncated"] is True
     with pytest.raises(ValueError):
         sf.write(over, np.full(264700, 0.1, np.float32), 44100)
         S.make_sampler_preset(over, "over", "C4", catalog_path=cat)
@@ -273,10 +272,14 @@ def test_the_validator_catches_what_the_field_would_demote(tmp_path):
     assert any("end" in p for p in S.check_sampler_preset(bad))
     bad.meta["knobs"] = list(pre.meta["knobs"]); bad.meta["stereo"] = True
     assert any("stereo" in p for p in S.check_sampler_preset(bad))
-    bad.meta["stereo"] = False; bad.meta["name"] = "twelve chars"
+    bad.meta["stereo"] = False; bad.meta["name"] = "thirteen char"
     assert any("name" in p for p in S.check_sampler_preset(bad))
     bad.meta["name"] = "ok"; bad.meta["fx_type"] = "reverb"
     assert any("fx_type" in p for p in S.check_sampler_preset(bad))
+    bad.meta["fx_type"] = "delay"; bad.meta["knobs"] = [*pre.meta["knobs"][:6], -1, 8192]
+    assert S.check_sampler_preset(bad) == ["loop fade -1 outside 0..32767"]
+    _, notes = S.make_sampler_preset(wav, "ok", "C4", loop_fade=1.0, octave=3, catalog_path=str(tmp_path / "none.json"))
+    assert ["loop fade 32767" in notes["unverified"][0], "octave 3" in notes["unverified"][1]] == [True, True], "beyond every file the Field wrote"
     assert S.check_sampler_preset(P.silent_template()) == ["type 'cluster' is not sampler"]
 
 
@@ -311,7 +314,7 @@ def test_the_file_length_alternative_is_falsified_by_the_audio():
     if not paths:
         pytest.skip("the factory preset 'pipe dream' is not in the backups")
     pf = P.read_preset(paths[0])
-    ch, frames, _ = P._comm_fields(pf)
+    ch, frames, _ = P.comm_fields(pf)
     e = pf.meta["knobs"][3]
     pcm = S._pcm(pf)
     alt_end = int(e / 32767 * frames)
@@ -355,7 +358,7 @@ def test_import_defaults_are_what_the_field_wrote():
             continue
         assert meta[k] == v, k
     assert meta["knobs"][4:] == S.SAMPLER_IMPORT_META["knobs"][4:] and meta["base_freq"] == 440.0
-    assert meta["knobs"][2] == meta["knobs"][3] == S.sampler_frame_to_knob(P._comm_fields(P.read_preset(src))[1], end=True)
+    assert meta["knobs"][2] == meta["knobs"][3] == S.sampler_frame_to_knob(P.comm_fields(P.read_preset(src))[1], end=True)
     # with no backups the literal stands in, unchanged
     lit, where = S.sampler_template("/nonexistent/op-bridge-home")
     assert lit == S.SAMPLER_IMPORT_META and "SAMPLER_IMPORT_META" in where
@@ -389,7 +392,7 @@ def test_trim_take_cuts_fades_and_normalises(tmp_path):
     # a 1.000 s cut becomes exactly the sampler preset the Field itself writes for a 1 s import: end knob 5462
     pre, notes = S.make_sampler_preset(out, "cut", "A4", catalog_path=str(tmp_path / "none.json"))
     assert pre.meta["knobs"] == [0, 0, 5462, 5462, 12000, 0, 0, 8192] and pre.meta["stereo"] is True
-    assert P._comm_fields(pre) == (2, 44100, 16) and notes["audio"]["resampled"] == "48000 -> 44100 Hz"
+    assert P.comm_fields(pre) == (2, 44100, 16) and notes["audio"]["resampled"] == "48000 -> 44100 Hz"
     # to the end of the take, as float, without normalising
     r2 = S.trim_take(src, str(tmp_path / "tail.wav"), 2.5, subtype="FLOAT")
     assert r2["frames"] == sr // 2 and r2["end_s"] == 3.0 and sf.info(str(tmp_path / "tail.wav")).subtype == "FLOAT"

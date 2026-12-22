@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from op_bridge import listener as L
+from op_bridge import hearing as H, listener as L
 from op_bridge.jobs import Cancelled
 
 
@@ -87,6 +87,14 @@ def test_bad_protocol_is_not_trusted(tmp_path, output):
         L.run_adapter(root, tmp_path / "excerpt.wav", "What sounds?", 128, tmp_path / "log", None, time.monotonic()+5, lambda _: None)
 
 
+@pytest.mark.parametrize("question", ["What sounds?", "x" * 300_000])     # inside the pipe's buffer, and larger than it
+def test_a_runtime_that_dies_before_reading_reports_its_own_words(tmp_path, question):
+    root = fake_runtime(tmp_path, "")
+    (root / "adapter.py").write_text("import sys\nsys.exit('mlx is not installed')\n")
+    with pytest.raises(RuntimeError, match="exit 1.*mlx is not installed"):
+        L.run_adapter(root, tmp_path / "excerpt.wav", question, 128, tmp_path / "log", None, time.monotonic()+5, lambda _: None)
+
+
 @pytest.mark.parametrize("cancelled", [False, True])
 def test_timeout_and_cancellation_reap_the_process(tmp_path, cancelled):
     root = fake_runtime(tmp_path, "Path('child.pid').write_text(str(os.getpid()))\ntime.sleep(30)\n")
@@ -119,6 +127,15 @@ def test_silence_skips_inference_and_saves_evidence(tmp_path, monkeypatch):
     result = L.listen(tmp_path, source, tmp_path / "reviews", seconds=1)
     assert result["model_invoked"] is False and result["evidence"]["silent"]
     assert Path(result["report"]).is_file()
+
+
+def test_the_local_model_is_asked_for_no_fixed_answer(tmp_path):
+    source = tmp_path / "source.wav"
+    write_audio(source)
+    for asked in ({"system": H.KIT.system}, {"schema": H.KIT.schema}):
+        with pytest.raises(ValueError, match="backend='gemini'"):
+            L.listen(tmp_path, source, tmp_path / "reviews", seconds=1, **asked)
+    assert not (tmp_path / "reviews").exists()
 
 
 def test_server_tool_resolves_take_and_runs_as_job(tmp_path, monkeypatch):

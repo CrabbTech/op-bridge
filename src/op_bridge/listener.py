@@ -16,10 +16,10 @@ import uuid
 
 import numpy as np
 import soundfile as sf
-from scipy.signal import resample_poly
 
-from .jobs import check
 from . import gemini
+from .analysis import resample
+from .jobs import check
 
 MODEL_ID = "mlx-community/Qwen2-Audio-7B-Instruct-4bit"
 MODEL_REVISION = "c65570002626f41b4dc08b7b54f42f99f3e82e7f"
@@ -54,26 +54,30 @@ def status(home, backend="local"):
                 "local_only": True, "max_excerpt_seconds": 30, "runtime_root": str(d),
                 "note": "Coarse descriptions only. Calibration found invented instruments in layered audio; not validated for harmony or mix quality."}
     except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
-        return {"available": False, "local_only": True, "runtime_root": str(d), "reason": str(error),
+        return {"available": False, "local_only": True, "runtime_root": str(d), "reason": "not installed" if isinstance(error, FileNotFoundError) else str(error),
                 "setup": "Run python3 adapters/qwen_audio/setup.py explicitly; inference never downloads models."}
 
 
-def validate_options(start_s, seconds, question, max_tokens, timeout_seconds, backend="local", model=None):
+def validate_options(start_s, seconds, question, max_tokens, timeout_seconds, backend="local", model=None, system=None, schema=None):
     if backend not in ("local", "gemini"):
         raise ValueError("backend must be 'local' or 'gemini'")
     if backend == "local" and model is not None:
         raise ValueError("model is only selectable with backend='gemini'")
+    if backend == "local" and (system or schema):
+        raise ValueError("the local model takes a plain question and answers in plain words: a system text or an answer schema needs backend='gemini'")
     if backend == "gemini" and model is not None and model not in gemini.MODELS:
-        raise ValueError("unsupported Gemini model; see listener_status(backend='gemini')")
+        raise ValueError(f"unsupported Gemini model {model!r}; choose one of {', '.join(gemini.MODELS)}")
     low, high = (64, 768) if backend == "local" else (256, 4096)
     if max_tokens is None:
-        max_tokens = 256 if backend == "local" else 2048
+        max_tokens = 256 if backend == "local" else high if schema else 2048        # JSON that is cut short is lost, and only what is used is billed
     if not math.isfinite(start_s) or start_s < 0:
         raise ValueError("start_s must be finite and nonnegative")
     if not math.isfinite(seconds) or not 1 <= seconds <= 30:
         raise ValueError("seconds must be between 1 and 30")
     if not isinstance(question, str) or not 1 <= len(question.strip()) <= 1500:
         raise ValueError("question must contain 1–1500 characters")
+    if system and len(system) > 4000:
+        raise ValueError("what the model is told beforehand must not be longer than 4000 characters")
     if type(max_tokens) is not int or not low <= max_tokens <= high:
         raise ValueError(f"max_tokens must be an integer between {low} and {high} for {backend}")
     if not math.isfinite(timeout_seconds) or not 10 <= timeout_seconds <= 600:
@@ -107,8 +111,7 @@ def prepare_excerpt(source, destination, start_s, seconds, channels=None, *, pcm
         notes.append("Stereo cancellation detected; the louder selected channel was used for model input.")
     peak = float(np.max(np.abs(samples)))
     rms = float(np.sqrt(np.mean(samples ** 2)))
-    factor = math.gcd(sr, 16000)
-    out = resample_poly(mono, 16000 // factor, sr // factor).astype(np.float32)
+    out = resample(mono, sr, 16000).astype(np.float32)
     gain = 1.0
     if pcm16 and np.max(np.abs(out)) > 1 - 1/32768:
         gain = float((1 - 1/32768) / np.max(np.abs(out)))
@@ -179,8 +182,8 @@ def run_process(command, request, cwd, log, cancel, deadline, progress, env):
         reader = threading.Thread(target=drain, daemon=True)
         reader.start()
         try:
-            process.stdin.write(json.dumps(request).encode())
-            process.stdin.close()
+            with contextlib.suppress(BrokenPipeError), process.stdin as pipe:     # it may have ended already: what it said comes out below
+                pipe.write(json.dumps(request).encode())
             result = None
             while process.poll() is None or reader.is_alive() or not messages.empty():
                 check(cancel)
@@ -207,7 +210,8 @@ def run_process(command, request, cwd, log, cancel, deadline, progress, env):
                 else:
                     raise RuntimeError("unexpected or duplicate listener response")
             if overflow.is_set() or process.returncode != 0 or not result:
-                raise RuntimeError(f"listener failed (exit {process.returncode}); see {log}")
+                said = log.read_text(errors="replace").strip().splitlines()
+                raise RuntimeError(f"listener failed (exit {process.returncode}){': ' + said[-1][:300] if said else ''}; see {log}")
             return result
         finally:
             if process.poll() is None:
@@ -221,8 +225,11 @@ def run_process(command, request, cwd, log, cancel, deadline, progress, env):
 
 def listen(home, source, report_dir, *, start_s=0.0, seconds=15.0, question=DEFAULT_QUESTION,
            channels=None, max_tokens=None, timeout_seconds=300.0, cancel=None, progress=lambda s: None,
-           backend="local", model=None):
-    max_tokens, model = validate_options(start_s, seconds, question, max_tokens, timeout_seconds, backend, model)
+           backend="local", model=None, system=None, schema=None):
+    """Have a model describe a stretch of a recording, and keep the excerpt and the review. With a `schema` (and the `system` text
+    that goes with it, both from hearing.py) the review holds the parsed `answer` beside the raw text; it is None, and the review
+    not usable, when the text did not fit, and for silence, about which nobody is asked."""
+    max_tokens, model = validate_options(start_s, seconds, question, max_tokens, timeout_seconds, backend, model, system, schema)
     check(cancel)
     if backend == "local":
         found = status(home)
@@ -240,7 +247,7 @@ def listen(home, source, report_dir, *, start_s=0.0, seconds=15.0, question=DEFA
     if evidence["silent"]:
         result = {"observations": "The selected excerpt is digitally silent or below -120 dBFS.",
                   "assessment": "Measured silence; the audio model was not invoked.", "model_invoked": False,
-                  "usable": True}
+                  "usable": not schema, **({"answer": None} if schema else {})}
     elif backend == "local":
         d = root(home)
         progress("Waiting for the local audio listener")
@@ -250,15 +257,15 @@ def listen(home, source, report_dir, *, start_s=0.0, seconds=15.0, question=DEFA
     else:
         progress(f"Sending the selected excerpt to Google ({model})")
         request = {"home": str(home), "audio_path": str(excerpt), "question": question.strip(),
-                   "model": model, "max_tokens": max_tokens, "timeout_seconds": timeout_seconds}
-        result = run_process([sys.executable, str(Path(gemini.__file__).resolve())], request,
+                   "model": model, "max_tokens": max_tokens, "timeout_seconds": timeout_seconds, "system": system, "schema": schema}
+        result = run_process([sys.executable, "-X", "utf8", "-m", "op_bridge.gemini"], request,
                              directory, directory / "runtime.log", cancel, deadline, progress,
                              dict(os.environ, PYTHONDONTWRITEBYTECODE="1"))
         if result.get("model_id") != model or not isinstance(result.get("observations"), str):
             raise RuntimeError("Gemini adapter returned an invalid result")
         result.update(model_invoked=True, cloud_upload=True)
     check(cancel)
-    result.update(backend=backend, question=question.strip(), max_tokens=max_tokens,
+    result.update(backend=backend, question=question.strip(), **({"system": system} if system else {}), max_tokens=max_tokens,
                   cloud_upload=bool(result.get("cloud_upload", False)),
                   evidence=evidence, elapsed_seconds=round(time.monotonic() - started, 3))
     report = directory / "review.json"

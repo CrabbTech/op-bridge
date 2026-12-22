@@ -1,7 +1,6 @@
 """One way to keep a take, one way to find a session's audio, one CC 80 inverse: the helpers the playing and reading tools
 share, checked on real files against a stand-in Field whose takes carry real audio. No test opens the device."""
 import contextlib
-import inspect
 import os
 
 import numpy as np
@@ -10,8 +9,8 @@ import soundfile as sf
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from op_bridge import sequencers as SQ, server as srv, session, speech as SP, tape as T
-from op_bridge.device import Recording
+from op_bridge import server as srv, session, speech as SP
+from op_bridge.device import Recording, cc_value_to_tempo, tempo_cc_value
 from op_bridge.player import TakeResult
 from op_bridge.session import Config, session_dir
 
@@ -66,14 +65,11 @@ def field_with_audio(monkeypatch):
 
     def play(field, score, **kw):
         rec = Recording(audio=audio.copy(), samplerate=SR, marks=[("beat0", 2205)])
-        return TakeResult(rec, (1, 2), 2205, len(score.notes), 1.0,
+        return TakeResult(rec, 2205, len(score.notes), 1.0,
                           analysis={"notes_heard": 1, "peak_db": -10.5, "notes": [{"pitch": "D4", "heard": True}]})
     monkeypatch.setattr(srv, "play_score", play)
 
-    def synthesize(text, out_path, voice=None, rate=None):
-        _tone(out_path, 0.5, channels=1)
-        return {"path": out_path, "seconds": 0.5, "samplerate": SR, "peak_dbfs": -10.5, "voice": voice or "default"}
-    monkeypatch.setattr(SP, "synthesize", synthesize)
+    monkeypatch.setattr(SP, "speak", lambda text, voice=None, rate=None: (8000 * audio[: SR // 2, 0]).astype(np.int16))
     return log
 
 
@@ -91,8 +87,6 @@ def test_every_playing_tool_keeps_a_take_the_same_way(home, field_with_audio):
         assert out["spectrogram"] == f'view_spectrogram("{tid}")' and out["analysis"]["peak_db"] == -10.5, tool
         j = session.read_json(record)
         assert j["id"] == tid and j["wav"] == wav and "score" in j and j["analysis"]["peak_db"] == -10.5 and j["kind"], tool
-        keys = list(j)
-        assert keys[0] == "id" and keys.index("wav") == keys.index("analysis") + 1, (tool, keys)   # the files' layout is unchanged
         x, sr = sf.read(wav, always_2d=True)
         assert x.shape == (SR, 2) and sr == SR, "the live pair only"
         assert srv.get_take(tid) == j and srv.measure_take(tid)["seconds"] == 1.0 and srv.view_spectrogram(tid).path.name == tid + ".png", tool
@@ -101,7 +95,7 @@ def test_every_playing_tool_keeps_a_take_the_same_way(home, field_with_audio):
     arr = session.read_json(os.path.join(d, "takes", results["play_arrangement_part"]["take_id"] + ".json"))
     assert arr["part"] == "keys" and arr["kind"] == "take" and arr["tape_track"] is None
     voc = session.read_json(os.path.join(d, "takes", results["speak_through_vocoder"]["take_id"] + ".json"))
-    assert voc["text"] == "hello there" and voc["kind"] == "vocoder" and os.path.isfile(voc["speech_wav"]) and "hint" in results["speak_through_vocoder"]
+    assert voc["text"] == "hello there" and voc["kind"] == "vocoder" and os.path.isfile(voc["speech_wav"])
     assert {t["id"] for t in srv.list_takes()} == {out["take_id"] for out in results.values()}
     assert not hasattr(srv, "_session_wav"), "one lookup for a session's audio"
 
@@ -116,8 +110,9 @@ def test_any_audio_of_the_session_is_reachable_by_id(home, monkeypatch):
     assert srv._take_wav(cfg, "tape-20261015-120000-track1") == stem and srv._take_wav(cfg, "bell") == cut == srv._take_wav(cfg, "bell.wav")
     assert srv._take_wav(cfg, "take-moved") == moved, "a record's own wav field wins"
     assert srv.measure_take("tape-20261015-120000-track1")["wav"] == stem, "a backed-up stem, from measure_take"
-    assert os.path.isfile(os.path.join(d, "backups", "tape-20261015-120000-track1-log8000.png")), "its derived image sits beside it"
-    assert srv.view_spectrogram("bell", log_frequency=True).path.name == "bell-log8000.png"
+    assert os.listdir(os.path.join(d, "backups")) == ["tape-20261015-120000-track1.wav"], "measuring leaves no file beside it"
+    for id in ("bell", "bell.wav", cut, "tape-20261015-120000-track1"):
+        assert srv.view_spectrogram(id).data[:4] == b"\x89PNG" and srv.view_spectrogram(id, log_frequency=True).data, id
     heard = []
     monkeypatch.setattr(srv.LI, "listen", lambda home_, source, report_dir, **kw: heard.append(source) or {"model_invoked": False})
     out = srv.listen_to_take("tape-20261015-120000-track1", seconds=1)
@@ -134,9 +129,10 @@ def test_any_audio_of_the_session_is_reachable_by_id(home, monkeypatch):
 
 
 def test_the_cc80_inverse_is_one_function():
+    reachable = [cc_value_to_tempo(v) for v in range(128)]
+    for bpm in np.arange(40.0, 180.01, 0.1):
+        got = cc_value_to_tempo(tempo_cc_value(float(bpm)))
+        assert abs(got - bpm) <= min(abs(r - bpm) for r in reachable) + 1e-9, f"{bpm:.1f} BPM became {got}, and the Field has a nearer tempo"
     for v in range(128):
-        assert SQ.field_bpm_for_cc(v) == T.cc_value_to_tempo(v) == int(T.cc_value_to_tempo(v)), v
-    assert SQ.field_bpm_for_cc(T.tempo_cc_value(97.5)) == 98 and T.cc_value_to_tempo(200) == 180.0 and T.cc_value_to_tempo(-3) == 40.0
-    with pytest.raises(ValueError):
-        SQ.field_bpm_for_cc(128)
-    assert "cc_value_to_tempo" in inspect.getsource(SQ.field_bpm_for_cc), "sequencers defers to tape rather than repeating the table"
+        assert cc_value_to_tempo(v) == int(cc_value_to_tempo(v)), v
+    assert cc_value_to_tempo(tempo_cc_value(97.5)) == 98 and cc_value_to_tempo(200) == 180.0 and cc_value_to_tempo(-3) == 40.0

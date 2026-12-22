@@ -22,6 +22,7 @@ from op_bridge import presets as P, server as srv, session
 from op_bridge.player import TakeResult
 from op_bridge.score import Automation, Note, Score, validate
 from op_bridge.session import Config, read_state, session_dir
+from tests.test_preset_authoring import field_file
 
 
 @pytest.fixture
@@ -31,7 +32,6 @@ def home(tmp_path, monkeypatch):
     d.mkdir()
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
-    monkeypatch.setattr(session, "STATE_PATH", str(d / "device-state.json"))
     monkeypatch.setattr(srv, "HOME", str(d))
     monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
     return str(d)
@@ -50,7 +50,7 @@ class _SentLog:
 def field_log(monkeypatch):
     log = _SentLog()
     monkeypatch.setattr(srv, "_field", lambda cfg: contextlib.nullcontext(log))
-    monkeypatch.setattr(srv, "play_score", lambda field, score, **kw: TakeResult(None, None, None, 0, 0.0))
+    monkeypatch.setattr(srv, "play_score", lambda field, score, **kw: TakeResult(None, None, 0, 0.0))
     return log
 
 
@@ -94,24 +94,26 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
     async with Client(srv._server) as c:
         res = await c.list_tools()
         tools = {t.name: t for t in res.tools}
-        assert len(tools) == 73 and "hear_take" in tools
+        assert len(tools) == 64 and "hear_take" in tools
         assert res.ttl_ms == 3_600_000 and res.cache_scope == "public", "the tool list never changes while the server runs"
         assert all(t.title for t in res.tools) and tools["record_to_tape"].title == "Record to tape"
         play = tools["play"].input_schema
         assert "Score" in play["$defs"] and {"tempo", "notes", "cc", "bends", "sustain", "swing"} <= set(play["$defs"]["Score"]["properties"])
         assert play["$defs"]["Note"]["properties"]["pitch"]["description"].startswith("MIDI number")
-        assert "armed" not in tools["record_to_tape"].input_schema["properties"], "the form fills it, not the model"
+        assert "ready" not in tools["record_to_tape"].input_schema["properties"], "the form fills it, not the model"
         sel = tools["select_sound"].input_schema["properties"]
         assert sel["kind"]["enum"] == ["synth", "drum"] and (sel["slot"]["minimum"], sel["slot"]["maximum"]) == (1, 8)
         assert set(tools["human_steps"].input_schema["properties"]["topic"]["enum"]) == set(srv.HUMAN_STEPS)
-        assert {"play", "stop", "loop_in", "midi_start"} <= set(tools["tape"].input_schema["properties"]["action"]["enum"])
+        assert {"play", "stop", "loop_in", "next_bar"} <= set(tools["tape"].input_schema["properties"]["action"]["enum"])
         assert tools["set_effect"].input_schema["properties"]["knobs"]["additionalProperties"]["type"] == "number", "the fazer takes a rate in Hz"
         assert tools["play"].output_schema["type"] == "object"
+        assert '"title"' not in json.dumps([(t.input_schema, t.output_schema) for t in res.tools]), "titles generated from parameter names are left out"
         a = {n: t.annotations for n, t in tools.items()}
         assert a["get_status"].read_only_hint is True and a["play"].destructive_hint is False
         assert a["randomize_sound"].destructive_hint and a["install_presets"].destructive_hint and a["record_to_tape"].destructive_hint
         assert a["set_tempo"].idempotent_hint and a["select_sound"].idempotent_hint
-        assert a["find_sounds"].open_world_hint and a["listen_to_take"].open_world_hint and not a["play"].open_world_hint
+        assert a["sound_search"].open_world_hint and a["soundcheck"].open_world_hint and a["listen_to_take"].open_world_hint and not a["play"].open_world_hint
+        assert a["sounds"].read_only_hint and not a["sounds"].open_world_hint and not a["describe_sound"].read_only_hint
         assert [p.name for p in (await c.list_prompts()).prompts] == ["make_a_track"]
 
 
@@ -122,6 +124,9 @@ async def test_schema_refuses_bad_arguments_before_the_device_is_touched(home, f
         assert r.is_error and "slot" in _text(r) and "less than or equal to 8" in _text(r)
         r = await c.call_tool("select_sound", {"kind": "piano", "slot": 1})
         assert r.is_error and "'synth' or 'drum'" in _text(r)
+        r = await c.call_tool("set_device_state", {"slot": 3})
+        assert r.is_error and "no argument 'slot'; it takes mode, synth_slot" in _text(r), "a misspelt argument would leave the default in force"
+        assert not (await c.call_tool("get_status", {"random_string": "x"})).is_error, "what a client adds to a tool without arguments"
         r = await c.call_tool("human_steps", {"topic": "make_coffee"})
         assert r.is_error and "Input should be" in _text(r)
         assert field_log.sent == [], "nothing reached the Field"
@@ -134,6 +139,12 @@ async def test_schema_refuses_bad_arguments_before_the_device_is_touched(home, f
         # remote clients often send the score as JSON text; it is parsed
         v = _data(await c.call_tool("validate_score", {"score": json.dumps(SCORE)}))
         assert v["ok"] is True and v["events"] > 0
+        # a score of the wrong shape comes back as problems too, and every one of them; play and record_to_tape refuse it outright
+        wrong = {**SCORE, "tempo": 900, "notes": [{"start": 0, "pitch": "C4"}, {"start": -1, "duration": 1, "pitch": "C4"}]}
+        v = _data(await c.call_tool("validate_score", {"score": wrong}))
+        assert v["ok"] is False and [p.split(":")[0] for p in v["problems"]] == ["tempo", "notes.0.duration", "notes.1.start"], v
+        r = await c.call_tool("play", {"score": wrong})
+        assert r.is_error and "notes.0.duration" in _text(r)
         # ids stay inside the session folder
         r = await c.call_tool("get_take", {"take_id": "../../config"})
         assert r.is_error and "not a take id" in _text(r)
@@ -176,7 +187,7 @@ async def test_take_resources_and_the_audio_block(home):
 @pytest.mark.anyio
 async def test_forms_ask_the_human_when_the_client_can_show_them(home, field_log):
     asked: list[str] = []
-    async with Client(srv._server, elicitation_callback=_answer(asked, {"track": "T2", "armed": True})) as c:
+    async with Client(srv._server, elicitation_callback=_answer(asked, {"track": "T2", "ready": True})) as c:
         d = _data(await c.call_tool("record_to_tape", {"score": SCORE, "name": "form"}))
         assert d["recorded"] is True and d["tape_track"] == 2
         assert len(asked) == 1 and "hold shift and press record" in asked[0]
@@ -189,13 +200,13 @@ async def test_forms_ask_the_human_when_the_client_can_show_them(home, field_log
         d = _data(await c.call_tool("play_drums", {"pattern": BEAT, "to_tape": True, "record": False}))
         assert d["played"] is False and "declined" in d["aborted"] and "grid" in d
         d = _data(await c.call_tool("play_drums", {"pattern": BEAT, "record": False}))
-        assert d["played"] is True and d["clock_sent"] is True, "off the tape there is nothing to ask"
+        assert d["played"] is True and d["to_tape"] is False, "off the tape there is nothing to ask"
         d = _data(await c.call_tool("stream_to_tape", {"wav_path": _take("take-dry"), "start": "now"}))
         assert d["streamed"] is False and "declined" in d["aborted"] and "usb audio" in asked[-1] and "press play" in asked[-1]
         assert len(asked) == 4
-    async with Client(srv._server, elicitation_callback=_answer(asked, {"armed": False})) as c:
+    async with Client(srv._server, elicitation_callback=_answer(asked, {"ready": False})) as c:
         d = _data(await c.call_tool("play_drums", {"pattern": BEAT, "to_tape": True, "record": False}))
-        assert d["played"] is False and "armed = false" in d["aborted"]
+        assert d["played"] is False and "ready = false" in d["aborted"]
     async with Client(srv._server) as c:   # a client without forms: the tool runs as before and the model relays human_steps
         d = _data(await c.call_tool("record_to_tape", {"score": SCORE}))
         assert d["recorded"] is True and d["tape_track"] is None
@@ -232,10 +243,12 @@ async def test_install_presets_asks_for_disk_mode_or_runs_as_a_job(home, tmp_pat
 async def test_master_effect_form_remembers_the_answer(home, field_log):
     asked: list[str] = []
     async with Client(srv._server) as c:
-        r = await c.call_tool("set_master_effect", {"knobs": {"1": 64}})
+        r = await c.call_tool("set_master_effect", {"knobs": {"range": 64}})
         assert r.is_error and "unknown" in _text(r)
     async with Client(srv._server, elicitation_callback=_answer(asked, {"fx_type": "delay"})) as c:
-        d = _data(await c.call_tool("set_master_effect", {"knobs": {"1": 64}}))
+        d = _data(await c.call_tool("set_master_effect", {"knobs": {"2": 30}}))
+        assert d["set"] == {"2": 30} and ("cc", "master_fx2", 30) in field_log.sent and asked == [], "a position is the same knob on every effect: no need to ask"
+        d = _data(await c.call_tool("set_master_effect", {"knobs": {"range": 64}}))
         assert d["master_effect"] == "delay" and d["set"] == {"range": 64} and ("cc", "master_fx1", 64) in field_log.sent
         assert len(asked) == 1 and "T3" in asked[0] and read_state()["master_fx"] == "delay"
     async with Client(srv._server) as c:   # remembered: no form is needed any more
@@ -257,24 +270,19 @@ def test_guided_mode_gaps_are_closed(home):
     assert out["problems"] == [] and out["score"]["send_clock"] is False, "transport is the human's: the clock is dropped and the beat still plays"
     with pytest.raises(ToolError, match="list of strings"):
         srv.set_constraints({"allowed_slots": "synth 1"})
-    with pytest.raises(ToolError, match="could not convert"):
+    with pytest.raises(ToolError, match="takes numbers"):
         srv.set_constraints({"tempo": "fast"})
     with pytest.raises(ToolError, match="true or false"):
         srv.set_constraints({"allow_master": "no"})
     assert Config.load().constraints.tempo is None and Config.load().constraints.allowed_slots is None
 
 
-def test_endless_steps_follow_the_naming_of_their_context(home, field_log):
-    assert srv.endless_program(["C4", "E4", "G4"], gap_ms=1)["notes"] == [60, 64, 67], "a melodic line uses standard names"
-    assert srv.endless_program(["F2", "E4", 55], kit_slot=1, gap_ms=1)["notes"] == [53, 76, 55], "a drum kit uses the Field's key names"
-
-
 def test_backups_restores_and_ids_stay_where_they_belong(home):
     root = os.path.join(home, "field-backup")
     for d in ("2026-10-01-100000-disk", "2026-10-01-110000-replaced", "2026-10-01-110000-installed"):
         os.makedirs(os.path.join(root, d))
-    assert P.latest_backup_dir(home).endswith("-disk"), "engines are learned from a whole disk copy, not from the slots one install touched"
-    with pytest.raises(ToolError, match="no backup folder"):
+    assert [os.path.basename(d) for d in P.backup_dirs(home)] == ["2026-10-01-100000-disk", "2026-10-01-110000-replaced"], "what the bridge installed is not what the Field wrote"
+    with pytest.raises(ToolError, match="no backup of synth 1 in ../elsewhere"):
         srv.restore_slot("synth", 1, backup="../elsewhere")
     with pytest.raises(ToolError, match="no backup of synth 1 in 2026-10-01-100000-disk"):
         srv.restore_slot("synth", 1, backup="2026-10-01-100000-disk")
@@ -296,10 +304,12 @@ def test_describe_kit_key_reports_what_the_file_holds(home):
                    keys={53: KT.KitKey(midi=53, field_name="F2", label="kick", source="audio", confidence=0.8),
                          55: KT.KitKey(midi=55, field_name="G2", label="snare", notes="by ear", source="human", confidence=1.0)})
     KT.save_kit_map(home, 2, km)
+    field_file(home, "2026-10-01-100000-disk/drum/user/2", "drum", "proto")
     # a model's label never displaces the owner's, and the response says what was kept; the role binding survives the merge
     out = srv.describe_kit_key(2, "G2", label="rim", role="RS")
     assert out["key"]["label"] == "snare" and out["key"]["source"] == "human" and "outranks" in out["note"]
-    assert out["roles"]["RS"] == 55 and srv.get_kit_map(2)["roles"]["RS"] == 55 and srv.get_kit_map(2)["roles"]["BD"] == 53
+    kept = srv.sounds("drum", 2)["kit"]
+    assert out["roles"]["RS"] == kept["roles"]["RS"] == 55 and kept["roles"]["BD"] == 53 and kept["keys"]["55"]["notes"] == "by ear"
     # the owner's own word replaces it
     out = srv.describe_kit_key(2, 55, label="rim", by_human=True)
-    assert out["key"]["label"] == "rim" and "note" not in out and srv.get_kit_map(2)["keys"]["55"]["label"] == "rim"
+    assert out["key"]["label"] == "rim" and "note" not in out and srv.sounds("drum", 2)["kit"]["keys"]["55"]["label"] == "rim"

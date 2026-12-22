@@ -113,6 +113,13 @@ def test_the_long_capture_and_duplex_recorders_count_the_same_way(portaudio, tmp
     assert portaudio == [], "no re-scan ran at any point: a stream was always counted when one was asked for"
 
 
+def test_a_re_scan_that_fails_says_so(portaudio, monkeypatch):
+    def broken():
+        raise D.sd.PortAudioError("no CoreAudio")
+    monkeypatch.setattr(D.sd, "_initialize", broken)
+    assert D.refresh_audio_devices() is False
+
+
 def test_the_device_query_re_scans_only_at_a_count_of_zero(portaudio, monkeypatch):
     monkeypatch.setattr(D.sd, "query_devices", lambda: [{"name": "OP-1 (Field)", "max_input_channels": 10, "max_output_channels": 2, "default_samplerate": 44100.0}])
     assert D.audio_devices()[0]["inputs"] == 10 and portaudio == [("terminate", 0), "initialize"]
