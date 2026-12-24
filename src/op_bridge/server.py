@@ -2199,16 +2199,19 @@ def view_spectrogram(id: str, log_frequency: bool = False, max_hz: float = 8000.
 # the audio and to what the protocol wraps around both.
 RESULT_CHARS = 150_000
 HEAR_CHARS = 140_000
-_MP3_RATES = (8000, 11025, 12000, 16000, 22050, 24000, 32000, 44100, 48000)       # the only sample rates an MP3 has
+_MP3_RATES = (32000, 44100, 48000)       # the sample rates at which an MP3 has 64 kbit/s; below them it has less, and no treble
 
 
 def _mp3(x: np.ndarray, sr: int) -> bytes:
-    """Mono audio as an MP3 at a constant bit rate (64 kbit/s at 44.1 and 48 kHz, less at a lower rate), so its size follows
-    from its length alone. A file at a rate MP3 does not have is brought to 48 kHz first."""
+    """Mono audio as an MP3 at a constant 64 kbit/s, so its size follows from its length alone. Audio at any other rate than
+    the three that have that bit rate is brought to 48 kHz first. A sample that is no number is refused here: the encoder
+    does not raise on one, it ends the process, and the server with it."""
     import io
     import soundfile as sf
     if "MP3" not in sf.available_formats():
         raise ValueError(f"the libsndfile on this computer ({sf.__libsndfile_version__}) writes no MP3; format=\"wav\" sends the excerpt uncompressed")
+    if not np.isfinite(x).all():
+        raise ValueError("the excerpt holds samples that are no numbers (NaN or infinity), which no MP3 can be made of; format=\"wav\" sends it as it is")
     if sr not in _MP3_RATES:
         x, sr = an.resample(x, sr, 48000), 48000
     buf = io.BytesIO()
@@ -2232,7 +2235,7 @@ def _fits(x: np.ndarray, sr: int, chars: int = HEAR_CHARS) -> tuple[bytes, int]:
 @mcp.tool(annotations=RO)
 def hear_take(id: str, start_s: float = 0.0, seconds: Annotated[float, Param(gt=0, le=30)] = 10.0, channels: list[int] | None = None,
               format: Annotated[Literal["mp3", "wav"], Param(description="mp3: mono, sized to fit one answer; wav: 16-bit, every channel asked for, any size")] = "mp3") -> list[AudioContent | str]:
-    """The sound of a take, audition, seed, sample cut or backup stem (by id) as an MCP audio block, for clients and models that take audio input, with a line of text saying which part of the file it is. A text-only model sees only that audio arrived: for words about the sound use listen_to_take, for numbers measure_take, for a picture view_spectrogram. start_s and seconds cut the excerpt; channels are 1-based (default: the first two, the live pair of a saved take). It is a mono MP3 of at most about 13 s, what one answer in Claude holds: a longer excerpt is cut, and the text says where to go on. format="wav" sends 16-bit WAV with the channels apart, up to 30 s and about 25 times the size. The whole file is also the resource opbridge://takes/{id}.wav."""
+    """The sound of a take, audition, seed, sample cut or backup stem (by id) as an MCP audio block, for clients and models that take audio input, with a line of text saying which part of the file it is. A text-only model sees only that audio arrived: for words about the sound use listen_to_take, for numbers measure_take, for a picture view_spectrogram. start_s and seconds cut the excerpt; channels are 1-based (default: the first two, the live pair of a saved take). It is a mono MP3 of at most about 13 s, what one answer in Claude holds: a longer excerpt is cut, and the text gives the call that goes on. format="wav" sends 16-bit WAV with the channels apart, up to 30 s and about 25 times the size. The whole file is also the resource opbridge://takes/{id}.wav."""
     import base64
     import io
     import soundfile as sf
@@ -2254,13 +2257,16 @@ def hear_take(id: str, start_s: float = 0.0, seconds: Annotated[float, Param(gt=
         data, mime, kept = buf.getvalue(), "audio/wav", len(x)
         what = f"16-bit WAV, channel{'s' if len(picked) > 1 else ''} {names}"
     else:
-        (data, kept), mime = _fits(x.mean(axis=1), sr), "audio/mpeg"
-        what = f"MP3, {'channels ' + names + ' mixed to mono' if len(picked) > 1 else 'channel ' + names}"
+        mono, what = x.mean(axis=1), f"MP3, {'channels ' + names + ' mixed to mono' if len(picked) > 1 else 'channel ' + names}"
+        if len(picked) > 1 and np.isfinite(x).all() and np.mean(mono ** 2) < 0.05 * np.mean(x ** 2):      # as listen_to_take does
+            loudest = int(np.argmax(np.mean(x ** 2, axis=0)))
+            mono, what = x[:, loudest], f"MP3, channel {picked[loudest]} alone, the loudest: channels {names} cancel each other when mixed to mono"
+        (data, kept), mime = _fits(mono, sr), "audio/mpeg"
     a, b = first / sr, (first + kept) / sr
     text = f"{a:.2f} to {b:.2f} s {of}, {what}."
     if kept < len(x):
         text += (f" That is {kept / sr:.2f} of the {len(x) / sr:.2f} s asked for: more does not fit in one answer ({RESULT_CHARS:,} characters). "
-                 f"hear_take(\"{id}\", start_s={b:.2f}) goes on from there.")
+                 f"hear_take(\"{id}\", start_s={b:.2f}, seconds={(len(x) - kept) / sr:.2f}{f', channels={channels}' if channels else ''}) goes on from there.")
     return [AudioContent(type="audio", data=base64.b64encode(data).decode(), mime_type=mime), text]
 
 

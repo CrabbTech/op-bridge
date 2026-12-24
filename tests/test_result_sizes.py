@@ -40,6 +40,13 @@ def _take(tid: str, seconds: float = 0.1, sr: int = 48000, channels: int = 2, ki
     return wav
 
 
+def _go_on(text: str):
+    """What the call gives that a cut answer names, run as it is written."""
+    call = text.split("answer (150,000 characters). ")[1].removesuffix(" goes on from there.")
+    assert call.startswith('hear_take("'), text
+    return eval(call, {"hear_take": srv.hear_take})
+
+
 def _mp3(block) -> tuple[np.ndarray, int]:
     assert block.type == "audio" and block.mime_type == "audio/mpeg"
     x, sr = sf.read(io.BytesIO(base64.b64decode(block.data)), always_2d=True)
@@ -88,6 +95,8 @@ def test_the_longest_list_of_takes_fits_in_one_answer(home):
     out = srv.list_takes(limit=200)
     assert out["total"] == 210 and len(out["takes"]) == 200
     assert len(json.dumps(out, indent=2)) < srv.RESULT_CHARS / 3, "200 rows, as the SDK writes them out"
+    assert len(srv._server._tool_manager.get_tool("list_takes").fn_metadata.convert_result(out).model_dump_json(by_alias=True)) < srv.RESULT_CHARS * 2 / 3, \
+        "and as they go out, which is twice: as text and as structured content"
     assert len(json.dumps(srv.list_takes(), indent=2)) < 8000, "and what comes unasked is small"
 
 
@@ -114,9 +123,24 @@ def test_hear_take_cuts_what_does_not_fit_and_says_where_to_go_on(home):
     end = float(text.split(" s of")[0].split(" to ")[1])
     assert abs(end - 2.0 - kept) < 0.1 and text.startswith("2.00 to ")
     assert f"That is {end - 2.0:.2f} of the 28.00 s asked for" in text and "150,000 characters" in text
-    assert text.endswith(f'hear_take("take-long", start_s={end:.2f}) goes on from there.')
-    more, more_text = srv.hear_take("take-long", start_s=end, seconds=5.0)
-    assert more_text == f"{end:.2f} to {end + 5:.2f} s of the 30.00 s of take-long, MP3, channels 1 and 2 mixed to mono.", "and the next call takes up where this one stopped"
+    assert text.endswith(f'hear_take("take-long", start_s={end:.2f}, seconds={30.0 - end:.2f}) goes on from there.')
+    more, more_text = _go_on(text)
+    assert more_text.startswith(f"{end:.2f} to ") and "of the 28.00 s" not in more_text, "the call it names takes up where this one stopped"
+    last, last_text = _go_on(more_text)
+    assert last_text == f"{float(more_text.split(' s of')[0].split(' to ')[1]):.2f} to 30.00 s of the 30.00 s of take-long, MP3, channels 1 and 2 mixed to mono.", "and going on brings all that was asked for"
+
+
+def test_the_call_that_goes_on_is_for_the_same_channels(home):
+    wav = _take("stems", seconds=30.0, channels=4)
+    whole, _ = sf.read(wav, always_2d=True)
+    audio, text = srv.hear_take("stems", seconds=30.0, channels=[3, 4])
+    assert "channels 3 and 4 mixed to mono" in text and ", channels=[3, 4]) goes on from there." in text
+    more, more_text = _go_on(text)
+    assert "channels 3 and 4 mixed to mono" in more_text, "not the first two, which is other audio"
+    x, sr = _mp3(more)
+    start = round(float(more_text.split(" to ")[0]) * sr)
+    meant, other = whole[start:start + len(x), 2:4].mean(axis=1), whole[start:start + len(x), 0:2].mean(axis=1)
+    assert abs(np.corrcoef(x[:len(meant), 0], meant)[0, 1]) > 5 * abs(np.corrcoef(x[:len(other), 0], other)[0, 1])
 
 
 def test_hear_take_as_wav_keeps_every_sample_and_channel_asked_for(home):
@@ -141,6 +165,47 @@ def test_hear_take_of_one_channel_and_of_a_rate_an_mp3_does_not_have(home):
         srv.hear_take("stem", channels=[1, 5])
 
 
+def test_hear_take_has_the_full_bit_rate_and_the_treble_at_a_low_sample_rate_too(home):
+    """An MP3 at 22.05 kHz gets 24 kbit/s and nothing above 6 kHz, so such a file goes to 48 kHz like one at 96."""
+    d = os.path.join(session_dir(Config.load().current_session), "takes")
+    t = np.arange(30 * 22050) / 22050
+    sf.write(os.path.join(d, "low.wav"), (0.3 * np.sin(2 * np.pi * 9000 * t)).astype("float32"), 22050, subtype="FLOAT")
+    audio, text = srv.hear_take("low", seconds=30.0)
+    x, sr = _mp3(audio)
+    assert sr == 48000 and 12.5 < len(x) / sr < 13.2 and "goes on from there" in text, "64 kbit/s, and so the same 13 s"
+    spectrum = np.abs(np.fft.rfft(x[sr:2 * sr, 0]))
+    assert int(np.argmax(spectrum)) == 9000 and spectrum[9000] > 0.25 * sr / 2, "the 9 kHz tone is still there"
+
+
+def test_two_channels_that_cancel_each_other_are_not_sent_as_silence(home):
+    d = os.path.join(session_dir(Config.load().current_session), "takes")
+    t = np.arange(2 * 48000) / 48000
+    tone = (0.3 * np.sin(2 * np.pi * 440 * t)).astype("float32")
+    sf.write(os.path.join(d, "wide.wav"), np.stack([0.8 * tone, -tone], axis=1), 48000, subtype="FLOAT")
+    audio, text = srv.hear_take("wide")
+    x, _ = _mp3(audio)
+    assert text == "0.00 to 2.00 s of the 2.00 s of wide, MP3, channel 2 alone, the loudest: channels 1 and 2 cancel each other when mixed to mono."
+    assert 0.25 < np.max(np.abs(x)) < 0.35, "the louder of the two, as it is"
+    sf.write(os.path.join(d, "narrow.wav"), np.stack([tone, 0.2 * tone], axis=1), 48000, subtype="FLOAT")
+    assert srv.hear_take("narrow")[1].endswith("MP3, channels 1 and 2 mixed to mono.")
+    sf.write(os.path.join(d, "silent.wav"), np.zeros((48000, 2), dtype="float32"), 48000, subtype="FLOAT")
+    assert srv.hear_take("silent")[1].endswith("MP3, channels 1 and 2 mixed to mono."), "silence cancels nothing"
+
+
+def test_a_sample_that_is_no_number_is_refused_and_the_server_lives(home):
+    """The MP3 encoder ends the process on a NaN, which no tool error could report."""
+    d = os.path.join(session_dir(Config.load().current_session), "takes")
+    for name, bad in (("nan", np.nan), ("inf", np.inf)):
+        x = np.zeros((48000, 2), dtype="float32"); x[100, 0] = bad
+        sf.write(os.path.join(d, name + ".wav"), x, 48000, subtype="FLOAT")
+        with pytest.raises(ToolError, match='no numbers.*format="wav" sends it as it is'):
+            srv.hear_take(name)
+        assert srv.hear_take(name, channels=[2])[1].endswith("MP3, channel 2."), "the channel that is whole can be heard"
+        assert srv.hear_take(name, format="wav")[0].mime_type == "audio/wav"
+    with pytest.raises(ValueError, match="no numbers"):
+        srv._mp3(np.array([0.0, np.nan], dtype="float32"), 48000)
+
+
 def test_hear_take_says_what_to_do_where_no_mp3_can_be_written(home, monkeypatch):
     _take("take-short", seconds=1.0)
     monkeypatch.setattr(sf, "available_formats", lambda: {"WAV": "WAV (Microsoft)"})
@@ -149,8 +214,13 @@ def test_hear_take_says_what_to_do_where_no_mp3_can_be_written(home, monkeypatch
     assert srv.hear_take("take-short", format="wav")[0].mime_type == "audio/wav"
 
 
-def test_whatever_fits_is_measured_not_reckoned(home):
+def test_whatever_fits_is_measured_not_reckoned(home, monkeypatch):
     """The cut goes by the size of what was encoded, so a bit rate other than the one meant still fits."""
+    twice = lambda x, sr, _mp3=srv._mp3: _mp3(x, sr) * 2                     # an encoder at 128 kbit/s, as far as size goes
+    monkeypatch.setattr(srv, "_mp3", twice)
+    data, frames = srv._fits((0.25 * np.random.default_rng(3).standard_normal(20 * 48000)).astype("float32"), 48000)
+    assert 4 * -(-len(data) // 3) <= srv.HEAR_CHARS and 6.0 < frames / 48000 < 6.6, "half the seconds, then"
+    monkeypatch.undo()
     x = (0.25 * np.random.default_rng(2).standard_normal(20 * 48000)).astype("float32")
     data, frames = srv._fits(x, 48000, chars=20_000)
     assert 4 * -(-len(data) // 3) <= 20_000 and 1.6 < frames / 48000 < 1.9
