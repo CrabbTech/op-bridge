@@ -7,7 +7,7 @@ its own instructions, so a new session needs no preamble: the model starts with
 `get_guide("quickstart")` and `get_status`.
 
 The schemas carry the limits (slot 1-8, kind `synth` or `drum`, the score format with every field
-described, the tape actions, the effect names), so a wrong value is refused with the allowed ones
+described, once, in `play`: the other tools that take a score check it the same way and say what is wrong; the tape actions, the effect names), so a wrong value is refused with the allowed ones
 before anything reaches the device, and so is an argument or a score field that does not exist (a tool that takes no
 arguments ignores what it is given). The tool list never changes while the server runs and says so
 with an hour-long cache hint; resource reads carry a five-minute private one.
@@ -16,7 +16,7 @@ The authoritative descriptions are the docstrings in [`src/op_bridge/server.py`]
 this page summarises them.
 
 Many clients send the whole tool list to the model with every request, so its size is kept under a budget
-(77,500 characters, about 19,000 tokens; `tests/test_mcp_protocol.py` fails when the list outgrows it). A
+(74,500 characters, about 18,500 tokens; `tests/test_mcp_protocol.py` fails when the list outgrows it). A
 description says what a tool does, what it takes and what comes back, in 1,200 characters at most. How to use it
 well and what was measured on the way are in the guide the description names. A tool publishes an output schema
 only when the schema names a field of the result; the results themselves are structured either way.

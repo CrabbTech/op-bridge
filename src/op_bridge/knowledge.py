@@ -248,8 +248,8 @@ USB input while the tape records: dry, with no vocoder, and in stereo when the f
   heard. Then it winds the tape, records on the selected track like record_to_tape, sends the audio so much earlier that its
   first sample is on the tape at `bar`, and stops. On bar 1, where the tape only begins to run, the audio lands 0.3 s after the
   bar: starts_on_tape_at_s says where. on_tape says whether it is there. That takes firmware 1.7.6 and the Field's clock.
-- start="now", and every start without that firmware or clock: the human starts the recording (record held, play pressed)
-  right before the call, and the audio streams at once.
+- start="now", and start="record" without that firmware or clock: the human starts the recording (record held, play
+  pressed) right before the call, and the audio streams at once.
 - start="play" rehearses it against what is on the tape: the bridge sends tape play, waits count_in_beats at `tempo`
   (default: the Field's) and streams.
 - A song goes on as up to four stems of one length that together are the mix: set the song's tempo (set_tempo), then one call
@@ -398,8 +398,8 @@ stereo or treble above 8 kHz; channels (1-based) picks others than the first pai
 Field's main mix. It plays, records and changes nothing and does not touch the Field. It saves the excerpt and a review with the
 source's timestamps, measured levels and the model's observations, which can be wrong: it cannot verify exact chords, notes,
 BPM or whether something is good, so compare stems and variants and put what it says beside the measurements. A request is
-never sent twice by itself. max_tokens is 256 locally and 2048 for Gemini when not given (4096 with intent), thinking
-included, and 4096 at most.
+never sent twice by itself. max_tokens is 64 to 768 locally (256 when not given) and 256 to 4096 for Gemini, thinking
+included (2048 when not given, 4096 with intent).
 
 GOOGLE (backend="gemini", and soundcheck)
 Sends the recording and the question to Google with the human's own key; usually one to two cents, ten at most. listen_to_take
