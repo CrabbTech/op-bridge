@@ -325,8 +325,8 @@ levels, a buried part and a main mix at full scale, and turn what the model says
 thing, record again, and let them compare.
 
 ANY OTHER QUESTION: listen_to_take(id, question="...")
-A take, audition, seed, sample cut or backup stem by its id, or the path of a WAV (under OP_BRIDGE_HOME only when the server is
-confined; get_status says). 1 to 30 seconds, one concrete question. Name no instruments it could tick off: that made models
+A take, audition, seed, sample cut or backup stem by its id, or the path of a WAV.
+1 to 30 seconds, one concrete question. Name no instruments it could tick off: that made models
 invent them. A job by default: poll job_status. The model hears 16 kHz mono, so nothing about stereo or treble above 8 kHz;
 channels picks others than the first pair.
 

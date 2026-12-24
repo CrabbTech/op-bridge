@@ -1,7 +1,7 @@
 """The server as a client starts it, on a software Field that plays in real time. Every message the Field gets is
 written to a file at once, so that a test can read what it was left with when the server is gone.
 
-    python -m tests.virtual_server FILE [stuck] [PORT, to serve over HTTP]"""
+    python -m tests.virtual_server FILE [stuck]"""
 import sys
 import time
 
@@ -38,6 +38,5 @@ if __name__ == "__main__":
     if "stuck" in sys.argv:             # a call into the system that never comes back, and takes no notice of anything
         field.recorder = lambda **kw: time.sleep(1000)
         srv.GRACE = 1.0
-    port = next((int(a) for a in sys.argv[2:] if a.isdigit()), None)
-    srv.end_well(stdio=port is None)
-    srv.run("streamable-http" if port else "stdio", port=port or 0)
+    srv.end_well()
+    srv.run()

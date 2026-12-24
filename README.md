@@ -21,11 +21,10 @@
   <a href="docs/device.md">What was verified on the device</a>
 </p>
 
-op-bridge connects any MCP client (Claude Desktop, Claude Code, Codex, or claude.ai and ChatGPT
-through a tunnel) to an OP-1 field plugged into a Mac. The model picks and designs sounds, plays
-scores with velocity, automation and pitch bend, runs the tape and mixer, writes presets, and
-programs drums and sequencers. The Field is the instrument and the studio; the computer only sends
-MIDI and listens.
+op-bridge connects an MCP client on a Mac (Claude Desktop, Claude Code, Codex) to an OP-1 field
+plugged into it. The model picks and designs sounds, plays scores with velocity, automation and
+pitch bend, runs the tape and mixer, writes presets, and programs drums and sequencers. The Field
+is the instrument and the studio; the computer only sends MIDI and listens.
 
 The listening is the point. Every take is recorded from the Field's USB audio and measured, so the
 model works from what came out of the device, not from what it meant to send.
@@ -109,8 +108,8 @@ flowchart LR
 ```
 
 The server is one Python process ([`src/op_bridge/server.py`](src/op_bridge/server.py)) speaking
-MCP over stdio, or Streamable HTTP for remote connectors. One lock guards the device, so two tool
-calls never drive it at once.
+MCP over stdio to the client that started it; it opens no network port. One lock guards the
+device, so two tool calls never drive it at once.
 
 ## What it can do
 
@@ -168,9 +167,8 @@ your client, for example Claude Code:
 claude mcp add op-bridge -- uv --directory /ABSOLUTE/PATH/op-bridge run op-bridge serve
 ```
 
-Claude Desktop, Codex CLI, and claude.ai or ChatGPT over a tunnel are in
-[docs/setup.md](docs/setup.md). Ask for something ("play a slow four-bar progression on synth 3
-and tell me what you heard"); the model takes it from there.
+Claude Desktop and Codex CLI are in [docs/setup.md](docs/setup.md). Ask for something ("play a
+slow four-bar progression on synth 3 and tell me what you heard"); the model takes it from there.
 
 ## Files
 

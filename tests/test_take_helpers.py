@@ -32,7 +32,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
-    monkeypatch.setattr(srv, "CONFINED", False)
     return str(d)
 
 
@@ -95,7 +94,7 @@ def test_every_playing_tool_keeps_a_take_the_same_way(home, field_with_audio):
     assert arr["part"] == "keys" and arr["kind"] == "take" and arr["tape_track"] is None
     voc = session.read_json(os.path.join(d, "takes", results["speak_through_vocoder"]["take_id"] + ".json"))
     assert voc["text"] == "hello there" and voc["kind"] == "vocoder" and os.path.isfile(voc["speech_wav"])
-    assert {t["id"] for t in srv.list_takes()} == {out["take_id"] for out in results.values()}
+    assert {t["id"] for t in srv.list_takes()["takes"]} == {out["take_id"] for out in results.values()}
     assert not hasattr(srv, "_session_wav"), "one lookup for a session's audio"
 
 
@@ -116,7 +115,7 @@ def test_any_audio_of_the_session_is_reachable_by_id(home, monkeypatch):
     monkeypatch.setattr(srv.LI, "listen", lambda home_, source, report_dir, **kw: heard.append(source) or {"model_invoked": False})
     out = srv.listen_to_take("tape-20261015-120000-track1", seconds=1)
     assert srv.cancel_job(out["job_id"])["status"] == "done" and heard == [stem], "a backed-up stem, from listen_to_take"
-    assert srv.hear_take("bell", seconds=0.5).to_audio_content().mime_type == "audio/wav"
+    assert srv.hear_take("bell", seconds=0.5)[0].mime_type == "audio/mpeg" and srv.hear_take("bell", seconds=0.5, format="wav")[0].mime_type == "audio/wav"
     assert srv.sample_from_take("tape-20261015-120000-track1", 0.0, 0.5)["source"] == stem
     assert srv.sample_from_take(cut, 0.0, 0.5)["source"] == cut, "a path still works for sample_from_take"
     with pytest.raises(ToolError, match="no WAV for 'nope'"):
@@ -125,6 +124,21 @@ def test_any_audio_of_the_session_is_reachable_by_id(home, monkeypatch):
         srv.measure_take("../config")
     with pytest.raises(ToolError, match="no WAV at"):
         srv.sample_from_take(os.path.join(d, "takes", "missing.wav"), 0.0, 0.5)
+
+
+def test_a_wav_anywhere_on_this_computer_is_read_by_its_path(home, tmp_path):
+    """The only client is the program that started the server on this Mac, so a file outside the bridge's home is as good as one in it."""
+    outside = _tone(tmp_path / "outside.wav")
+    assert srv.sample_from_take(outside, 0.0, 0.5)["source"] == outside
+    assert srv.author_sampler_preset(outside, "free")["sound"] == "free"
+    with pytest.raises(ToolError, match="FileNotFoundError"):
+        srv.author_sampler_preset(str(tmp_path / "missing.wav"), "x")
+    # a take streamed from a file elsewhere keeps that file's path in its record
+    d = session_dir(Config.load().current_session)
+    inside = _tone(os.path.join(d, "takes", "take-in.wav"))
+    session.write_json(os.path.join(d, "takes", "take-in.json"), {"id": "take-in", "kind": "input", "score": {}, "analysis": {}, "wav": inside, "speech_wav": outside})
+    session.write_json(os.path.join(d, "takes", "take-out.json"), {"id": "take-out", "kind": "take", "score": {}, "analysis": {}, "wav": outside})
+    assert srv.measure_take("take-out")["wav"] == outside and srv.speech_intelligibility("take-in")["speech_wav"] == outside
 
 
 def test_the_cc80_inverse_is_one_function():

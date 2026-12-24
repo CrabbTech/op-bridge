@@ -233,7 +233,7 @@ def test_nothing_is_kept_of_a_recording_the_field_has_left(home, monkeypatch, af
     field.plug_in(); srv.select_sound("synth", 1); field.pull_after = 1
     with pytest.raises(ToolError, match="the Field is gone"):
         srv.audition(["C4"], seconds=1.0)
-    assert srv.list_takes() == []
+    assert srv.list_takes() == {"takes": [], "total": 0}
 
 
 def test_a_field_that_usb_does_not_tell_of_is_played_all_the_same(home, monkeypatch):

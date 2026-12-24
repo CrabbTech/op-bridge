@@ -166,17 +166,28 @@ async def test_take_resources_and_the_audio_block(home):
         assert p.contents[0].mime_type == "image/png" and base64.b64decode(p.contents[0].blob)[:4] == b"\x89PNG"
         with pytest.raises(MCPError):
             await c.read_resource("opbridge://takes/nope.wav")
-        h = await c.call_tool("hear_take", {"id": "take-proto", "start_s": 0.5, "seconds": 1.0})
+        h = await c.call_tool("hear_take", {"id": "take-proto", "start_s": 0.5, "seconds": 1.0, "format": "wav"})
         assert not h.is_error and h.content[0].type == "audio" and h.content[0].mime_type == "audio/wav"
+        assert _text(h) == "0.50 to 1.50 s of the 2.00 s of take-proto, 16-bit WAV, channels 1 and 2."
         raw = io.BytesIO(base64.b64decode(h.content[0].data))
         assert sf.info(raw).subtype == "PCM_16"
         raw.seek(0)
         x, sr = sf.read(raw, always_2d=True)
         assert sr == 44100 and x.shape == (44100, 2)
+        m = await c.call_tool("hear_take", {"id": "take-proto", "start_s": 0.5, "seconds": 1.0})
+        assert not m.is_error and m.content[0].type == "audio" and m.content[0].mime_type == "audio/mpeg" and m.structured_content is None
+        assert _text(m) == "0.50 to 1.50 s of the 2.00 s of take-proto, MP3, channels 1 and 2 mixed to mono."
+        heard = sf.info(io.BytesIO(base64.b64decode(m.content[0].data)))
+        assert heard.format == "MP3" and heard.channels == 1 and heard.samplerate == 44100 and len(m.content[0].data) < len(h.content[0].data) / 10
         r = await c.call_tool("hear_take", {"id": "take-proto", "start_s": 5.0})
         assert r.is_error and "past the end" in _text(r)
-        listed = _data(await c.call_tool("list_takes", {}))["result"]
-        assert listed == [{"id": "take-proto", "kind": "take", "seconds": 2.0, "notes_heard": 1, "peak_db": -8.0, "tape_track": None}]
+        r = await c.call_tool("hear_take", {"id": "take-proto", "format": "flac"})
+        assert r.is_error and "'mp3' or 'wav'" in _text(r)
+        listed = _data(await c.call_tool("list_takes", {}))
+        assert listed == {"takes": [{"id": "take-proto", "kind": "take", "seconds": 2.0, "notes_heard": 1, "peak_db": -8.0, "tape_track": None}], "total": 1}
+        assert _data(await c.call_tool("list_takes", {"kind": "tape", "limit": 5})) == {"takes": [], "total": 0}
+        for wrong in ({"kind": "seed"}, {"limit": 0}, {"limit": 201}):
+            assert (await c.call_tool("list_takes", wrong)).is_error, wrong
         assert _data(await c.call_tool("get_status", {}))["takes"] == ["take-proto"]
 
 
