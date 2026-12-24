@@ -219,7 +219,7 @@ def test_a_recording_is_reported_also_when_the_tape_cannot_be_played_back(home, 
     f = _field(monkeypatch)
     monkeypatch.setattr(srv.T, "check_take", lambda *a: (_ for _ in ()).throw(RuntimeError("the tape did not start")))
     out = srv.record_to_tape(LINE)
-    assert out["recorded"] and out["on_tape"]["found"] is None and "The part was recorded" in out["on_tape"]["hint"] and len(f.tape.clips) == 1 and len(srv.list_takes()) == 1
+    assert out["recorded"] and out["on_tape"]["found"] is None and "The part was recorded" in out["on_tape"]["hint"] and len(f.tape.clips) == 1 and srv.list_takes()["total"] == 1
 
 
 def test_a_field_that_is_busy_is_not_taken_for_an_old_one(home, monkeypatch):

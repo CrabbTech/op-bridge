@@ -36,7 +36,7 @@ def test_what_a_sequencer_makes_of_a_chord_comes_back_as_a_score(home, monkeypat
     assert out["score"]["tempo"] == 120 and out["caught"]["notes"] == 16 and out["take_id"] in out["caught"]["next"]
     a = out["analysis"]
     assert a["notes_heard"] == a["notes_checked"] == 16 and a["played_by_the_field"]["notes"] == 16, "the take is judged by the notes that came back"
-    assert srv.list_takes()[-1]["kind"] == "sequencer"
+    assert srv.list_takes()["takes"][-1]["kind"] == "sequencer"
     f.sequencer = None                                      # the human switches it off
     again = srv.play(out["score"])["analysis"]
     assert again["notes_heard"] == 16 and "played_by_the_field" not in again, "the score plays the same notes without it"
