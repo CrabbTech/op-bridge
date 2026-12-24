@@ -98,7 +98,7 @@ def test_a_soft_note_under_a_louder_neighbour_is_left_open(home, monkeypatch):
     assert [n["pitch"] for n in a["notes"] if n["heard"] is False] == ["C4"] and a["notes_checked"] == 4, "nothing at all at its pitch is a miss"
     connect(monkeypatch, srv, VirtualField(track=1, takes={1: (59, 2.0)}))
     out = srv.audition(["C4", "F4"], 1.0)
-    assert out["notes_heard"]["C4"] is None and out["notes_heard"]["F4"] > 8 and srv.list_takes()[-1]["notes_heard"] == 1
+    assert out["notes_heard"]["C4"] is None and out["notes_heard"]["F4"] > 8 and srv.list_takes()["takes"][-1]["notes_heard"] == 1
 
 
 def test_short_low_notes_are_heard(home, monkeypatch):
@@ -216,7 +216,7 @@ def test_a_take_keeps_the_main_mix_beside_the_track(home, monkeypatch):
     assert srv.measure_take(out["main_mix_id"])["peak_db"] > srv.measure_take(out["take_id"])["peak_db"] + 3
     kept = srv.get_take(out["take_id"])
     assert kept["wav"] == out["wav"] and kept["mix_wav"] == out["mix_wav"] and kept["analysis"]["main_mix"]["peak_db"] == out["analysis"]["main_mix"]["peak_db"]
-    assert [t["id"] for t in srv.list_takes()] == [out["take_id"]], "the mix is a second file of the take, not a take of its own"
+    assert [t["id"] for t in srv.list_takes()["takes"]] == [out["take_id"]], "the mix is a second file of the take, not a take of its own"
 
 
 def test_a_silent_take_says_so_and_is_still_listed(home, monkeypatch):
@@ -225,7 +225,7 @@ def test_a_silent_take_says_so_and_is_still_listed(home, monkeypatch):
     assert out["analysis"] == {"silent": True, "hint": PL.SILENT} and "spectrogram" not in out
     assert srv.audition(["C4"], 0.2) == {"heard": False, "hint": PL.SILENT}
     assert srv.soundcheck(["synth 1", "drum 1"], wait=True)["checked"] == {place: {"hint": PL.SILENT} for place in ("synth 1", "drum 1")}
-    assert [(t["id"], t["notes_heard"]) for t in srv.list_takes()] == [(out["take_id"], None)]
+    assert [(t["id"], t["notes_heard"]) for t in srv.list_takes()["takes"]] == [(out["take_id"], None)]
 
 
 def test_cancelling_a_take_releases_the_notes(home, monkeypatch):
@@ -266,7 +266,7 @@ def test_an_audition_names_keys_as_the_kit_does(home, monkeypatch):
     KT.save_kit_map(home, 3, KT.KitMap(slot=3, keys={70: KT.KitKey(midi=70, field_name="A#3", label="snare", source="human", confidence=1.0)}, roles={"SN": 70}))
     out = srv.audition(["SN"], 0.2, kind="drum", slot=3)
     assert [m.note for m in f.sent("note_on")] == [70] and srv.get_take(out["id"])["pitches"] == ["A#3 (MIDI 70)"]
-    assert out["heard"] and out["notes_heard"] is None and srv.list_takes()[-1]["notes_heard"] is None, "a drum has no pitch to look for"
+    assert out["heard"] and out["notes_heard"] is None and srv.list_takes()["takes"][-1]["notes_heard"] is None, "a drum has no pitch to look for"
     kick = srv.audition(["F2"], 0.4, kind="drum", slot=1)
     assert f.sent("note_on")[-1].note == 53 and kick["brightness_hz"]["median"] < 300, "the silence after a short kick is not counted as brightness"
     synth = srv.audition(["F2"], 0.2, kind="synth", slot=1)

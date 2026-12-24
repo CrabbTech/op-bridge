@@ -153,9 +153,9 @@ before and the model relays `human_steps`.
 
 | Tool | What it does |
 |---|---|
-| `list_takes` / `get_take` | The session's takes, auditions included, with their audio length; the full record (score and analysis) of one. |
+| `list_takes` / `get_take` | The session's newest takes, auditions included, with their audio length: 30 unless `limit` says otherwise (200 at most), one `kind` only when asked, and `total` counts the rest; the full record (score and analysis) of one. |
 | `view_spectrogram` | The spectrogram image of a take, audition or seed; `log_frequency=true` draws it from 30 Hz. A sample cut, a backup stem or a main mix, named by its file stem, is drawn when asked for. |
-| `hear_take` | An excerpt of a take's audio as an MCP audio block (16-bit WAV, 30 s at most) for clients and models that take audio input; the whole file, up to 100 MB or almost five minutes, is the resource `opbridge://takes/{id}.wav`. |
+| `hear_take` | An excerpt of a take's audio as an MCP audio block for clients and models that take audio input: a mono MP3 at 64 kbit/s, about 13 s at most, which is what fits in one answer in Claude (150,000 characters), with a line of text that says which part it is and where to go on. `format="wav"` sends 16-bit WAV with the channels apart, 30 s at most and about 25 times the size; the whole file, up to 100 MB or almost five minutes, is the resource `opbridge://takes/{id}.wav`. |
 | `measure_take` | Band levels, pitch track from E1 up with the vibrato of the longest note, harmonic levels, periodic movement, onsets, for a take, audition, seed, sample cut or backup stem by id. |
 | `speech_intelligibility` | STOI (0-1) of a vocoder or vocal take against the speech that was sent. |
 | `listen_to_take` | Job. Ask an audio model about 1-30 s of a saved take, seed, sample cut or backup stem, or with `intent` whether a mix does what it should. Local by default; Google only with `backend="gemini"`. |

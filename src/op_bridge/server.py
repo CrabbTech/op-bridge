@@ -24,9 +24,9 @@ from typing import Annotated, Any, Literal
 import numpy as np
 from mcp import MCPError
 from mcp.server import CacheHint, MCPServer
-from mcp.server.mcpserver import AcceptedElicitation, Audio, CancelledElicitation, Context, DeclinedElicitation, Elicit, Image, Resolve
+from mcp.server.mcpserver import AcceptedElicitation, CancelledElicitation, Context, DeclinedElicitation, Elicit, Image, Resolve
 from mcp.server.mcpserver.exceptions import ResourceError, ToolError
-from mcp.types import ToolAnnotations
+from mcp.types import AudioContent, ToolAnnotations
 from pydantic import BaseModel, Field as Param, ValidationError   # Field is the OP-1 class here
 
 from . import analysis as an, arrangement as AR, authoring as AU, drums as DR, effects as FX, gemini as GE, hearing as HE, kits as KT, knowledge, library as LB, listener as LI
@@ -1979,14 +1979,23 @@ def record_to_tape(score: Score, name: str | None = None, kind: OnKind = None, s
     return _run_or_job("record_to_tape", name or "tape-take", _expected(s, tape=True), wait, work)
 
 
+TakeKind = Literal["take", "sequencer", "tape", "vocoder", "input", "audition"]
+
+
 @mcp.tool(annotations=RO)
-def list_takes() -> list[dict[str, Any]]:
-    """The takes of the current session, oldest first, with their kind (take, sequencer, tape, vocoder, input, audition), length in seconds, notes or drum hits heard, peak level and, when it is known, the tape track."""
+def list_takes(kind: Annotated[TakeKind | None, Param(description="only the takes of this kind")] = None,
+               limit: Annotated[int, Param(ge=1, le=200, description="how many of the newest to show")] = 30) -> dict[str, Any]:
+    """The newest takes of the current session, 30 unless limit says otherwise, the oldest of them first: each with its kind (take, sequencer, tape, vocoder, input, audition), length in seconds, notes or drum hits heard, peak level and, when it is known, the tape track. kind shows one kind only. total counts all there are of that kind, shown or not, so a total above the number of takes shown means older ones were left out."""
     import soundfile as sf
     d = os.path.join(_sess_dir(_cfg()), "takes")
+    ids = _recent_ids(d)
+    # a session grows to hundreds of takes, and each row costs a record and a WAV header: only a kind asks for every record
+    records = [(tid, read_json(os.path.join(d, tid + ".json"))) for tid in (ids if kind else ids[-limit:])]
+    if kind:
+        records = [r for r in records if r[1].get("kind") == kind]
     out = []
-    for tid in _recent_ids(d):
-        j = read_json(os.path.join(d, tid + ".json")); a = j.get("analysis") or {}
+    for tid, j in records[-limit:]:
+        a = j.get("analysis") or {}
         wav = j.get("wav"); secs = None
         if wav and os.path.exists(wav):
             try:
@@ -1998,7 +2007,7 @@ def list_takes() -> list[dict[str, Any]]:
             heard = sum(1 for v in heard.values() if v is not None and v >= an.HEARD_DB)
         out.append({"id": j.get("id", tid), "kind": j.get("kind"), "seconds": secs, "notes_heard": heard, "peak_db": a.get("peak_db"),
                     "tape_track": j.get("tape_track")})
-    return out
+    return {"takes": out, "total": len(records) if kind else len(ids)}
 
 
 @mcp.tool(annotations=RO)
@@ -2167,9 +2176,50 @@ def view_spectrogram(id: str, log_frequency: bool = False, max_hz: float = 8000.
     return Image(data=png.getvalue(), format="png")
 
 
+# One tool result may hold about 150,000 characters in claude.ai and Claude Desktop, and an audio block is base64 text. Ten
+# seconds of 16-bit stereo WAV are 2.5 million of them. So hear_take sends MP3 unless asked: mono at a constant 64 kbit/s,
+# about 10,700 characters a second, and no more seconds than fit. The rest of the limit is left to the line of text beside
+# the audio and to what the protocol wraps around both.
+RESULT_CHARS = 150_000
+HEAR_CHARS = 140_000
+_MP3_RATES = (32000, 44100, 48000)       # the sample rates at which an MP3 has 64 kbit/s; below them it has less, and no treble
+
+
+def _mp3(x: np.ndarray, sr: int) -> bytes:
+    """Mono audio as an MP3 at a constant 64 kbit/s, so its size follows from its length alone. Audio at any other rate than
+    the three that have that bit rate is brought to 48 kHz first. A sample that is no number is refused here: the encoder
+    does not raise on one, it ends the process, and the server with it."""
+    import io
+    import soundfile as sf
+    if "MP3" not in sf.available_formats():
+        raise ValueError(f"the libsndfile on this computer ({sf.__libsndfile_version__}) writes no MP3; format=\"wav\" sends the excerpt uncompressed")
+    if not np.isfinite(x).all():
+        raise ValueError("the excerpt holds samples that are no numbers (NaN or infinity), which no MP3 can be made of; format=\"wav\" sends it as it is")
+    if sr not in _MP3_RATES:
+        x, sr = an.resample(x, sr, 48000), 48000
+    buf = io.BytesIO()
+    # libsndfile takes the bit rate as a level from 0 (320 kbit/s) to 1 (32): 0.88 is the 64 step
+    sf.write(buf, np.clip(x, -1.0, 1.0).astype(np.float32), sr, format="MP3", subtype="MPEG_LAYER_III", bitrate_mode="CONSTANT", compression_level=0.88)
+    return buf.getvalue()
+
+
+def _fits(x: np.ndarray, sr: int, chars: int = HEAR_CHARS) -> tuple[bytes, int]:
+    """Mono audio as an MP3 whose base64 text has `chars` characters at most, and how many of its frames that holds: all of
+    them when they fit, otherwise as many from the start as do."""
+    frames = len(x)
+    while True:
+        data = _mp3(x[:frames], sr)
+        size = 4 * math.ceil(len(data) / 3)                  # what base64 makes of it
+        if size <= chars or frames <= 1:
+            return data, frames
+        frames = int(frames * chars / size * 0.98)           # a little under, so that one more pass is rarely needed
+
+
 @mcp.tool(annotations=RO)
-def hear_take(id: str, start_s: float = 0.0, seconds: Annotated[float, Param(gt=0, le=30)] = 10.0, channels: list[int] | None = None) -> Audio:
-    """The sound of a take, audition, seed, sample cut or backup stem (by id) as an MCP audio block (16-bit WAV), for clients and models that take audio input. A text-only model sees only that audio arrived: for words about the sound use listen_to_take, for numbers measure_take, for a picture view_spectrogram. start_s and seconds (30 at most) cut the excerpt; channels are 1-based (default: the first two, the live pair of a saved take). The whole file is also the resource opbridge://takes/{id}.wav."""
+def hear_take(id: str, start_s: float = 0.0, seconds: Annotated[float, Param(gt=0, le=30)] = 10.0, channels: list[int] | None = None,
+              format: Annotated[Literal["mp3", "wav"], Param(description="mp3: mono, sized to fit one answer; wav: 16-bit, every channel asked for, any size")] = "mp3") -> list[AudioContent | str]:
+    """The sound of a take, audition, seed, sample cut or backup stem (by id) as an MCP audio block, for clients and models that take audio input, with a line of text saying which part of the file it is. A text-only model sees only that audio arrived: for words about the sound use listen_to_take, for numbers measure_take, for a picture view_spectrogram. start_s and seconds cut the excerpt; channels are 1-based (default: the first two, the live pair of a saved take). It is a mono MP3 of at most about 13 s, what one answer in Claude holds: a longer excerpt is cut, and the text gives the call that goes on. format="wav" sends 16-bit WAV with the channels apart, up to 30 s and about 25 times the size. The whole file is also the resource opbridge://takes/{id}.wav."""
+    import base64
     import io
     import soundfile as sf
     cfg = _cfg(); wav = _take_wav(cfg, id)
@@ -2177,14 +2227,30 @@ def hear_take(id: str, start_s: float = 0.0, seconds: Annotated[float, Param(gt=
     first = int(max(0.0, start_s) * info.samplerate)
     if first >= info.frames:
         raise ValueError(f"start_s {start_s} is past the end of {id} ({info.frames / info.samplerate:.2f} s)")
-    x, sr = sf.read(wav, start=first, frames=int(seconds * info.samplerate), dtype="float32", always_2d=True)
+    x, sr = sf.read(wav, start=first, frames=max(1, int(seconds * info.samplerate)), dtype="float32", always_2d=True)
     picked = channels or list(range(1, min(2, x.shape[1]) + 1))
     bad = [c for c in picked if not 1 <= c <= x.shape[1]]
     if bad:
         raise ValueError(f"channels {bad} do not exist; the file has {x.shape[1]}")
-    buf = io.BytesIO()
-    sf.write(buf, np.clip(x[:, [c - 1 for c in picked]], -1.0, 1.0), sr, format="WAV", subtype="PCM_16")
-    return Audio(data=buf.getvalue(), format="wav")
+    x = x[:, [c - 1 for c in picked]]
+    of, names = f"of the {info.frames / info.samplerate:.2f} s of {id}", " and ".join(map(str, picked))
+    if format == "wav":
+        buf = io.BytesIO()
+        sf.write(buf, np.clip(x, -1.0, 1.0), sr, format="WAV", subtype="PCM_16")
+        data, mime, kept = buf.getvalue(), "audio/wav", len(x)
+        what = f"16-bit WAV, channel{'s' if len(picked) > 1 else ''} {names}"
+    else:
+        mono, what = x.mean(axis=1), f"MP3, {'channels ' + names + ' mixed to mono' if len(picked) > 1 else 'channel ' + names}"
+        if len(picked) > 1 and np.isfinite(x).all() and np.mean(mono ** 2) < 0.05 * np.mean(x ** 2):      # as listen_to_take does
+            loudest = int(np.argmax(np.mean(x ** 2, axis=0)))
+            mono, what = x[:, loudest], f"MP3, channel {picked[loudest]} alone, the loudest: channels {names} cancel each other when mixed to mono"
+        (data, kept), mime = _fits(mono, sr), "audio/mpeg"
+    a, b = first / sr, (first + kept) / sr
+    text = f"{a:.2f} to {b:.2f} s {of}, {what}."
+    if kept < len(x):
+        text += (f" That is {kept / sr:.2f} of the {len(x) / sr:.2f} s asked for: more does not fit in one answer ({RESULT_CHARS:,} characters). "
+                 f"hear_take(\"{id}\", start_s={b:.2f}, seconds={(len(x) - kept) / sr:.2f}{f', channels={channels}' if channels else ''}) goes on from there.")
+    return [AudioContent(type="audio", data=base64.b64encode(data).decode(), mime_type=mime), text]
 
 
 @mcp.tool(annotations=RO)
