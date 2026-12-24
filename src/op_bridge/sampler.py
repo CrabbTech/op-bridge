@@ -39,7 +39,7 @@ from .presets import PresetFile, RAW_MAX
 
 SAMPLER_SAMPLERATE = 44100
 SAMPLER_MAX_SECONDS = 6.0
-SAMPLER_SPAN_FRAMES = int(SAMPLER_MAX_SECONDS * SAMPLER_SAMPLERATE)   # 264600: the frame that knob value 32767 addresses
+SAMPLER_SPAN_FRAMES = int(SAMPLER_MAX_SECONDS * SAMPLER_SAMPLERATE)   # 264600: the frame that knob value 32767 addresses, and of a longer sample the Field keeps no more
 SAMPLER_POSITION_MAX = RAW_MAX                                         # 32767
 SAMPLER_UNIT_FRAMES = SAMPLER_SPAN_FRAMES / SAMPLER_POSITION_MAX       # 8.0752 frames per knob unit
 SAMPLER_UNIT_SECONDS = SAMPLER_MAX_SECONDS / SAMPLER_POSITION_MAX      # 0.1831 ms per knob unit
@@ -80,10 +80,6 @@ SAMPLER_IMPORT_META: dict[str, Any] = {
     "synth_version": 3,
     "type": "sampler",
 }
-
-
-def _default_home(home: str | None) -> str:
-    return home or os.environ.get("OP_BRIDGE_HOME", os.path.expanduser("~/Music/op-bridge"))
 
 
 # --------------------------------------------------------------------------- position math
@@ -225,7 +221,7 @@ def check_sampler_preset(preset: PresetFile) -> list[str]:
     """Problems that would make a sampler preset unlike anything the Field writes; empty when it matches the spec.
 
     The Field validates values per engine and demotes a preset to a plain sample when something is out of range
-    (docs/device.md round five), so this is the guard to run before a file is staged."""
+    (docs/device.md round five), so this is the guard to run before a file goes onto it."""
     m = preset.meta
     problems: list[str] = []
     if m.get("type") != "sampler":
@@ -259,39 +255,6 @@ def check_sampler_preset(preset: PresetFile) -> list[str]:
             if v < 0:
                 problems.append(f"{label} {v} outside 0..32767")
     return problems
-
-
-# --------------------------------------------------------------------------- templates
-
-def _is_field_import(meta: dict[str, Any]) -> bool:
-    """True for a file the Field's own import writer produced (audio dropped into a slot, no key held)."""
-    k = meta.get("knobs") or []
-    return (meta.get("type") == "sampler" and len(k) == 8 and k[4:8] == [SAMPLER_DIRECTION_FORWARD, SAMPLER_FINE_TUNE_CENTRE, SAMPLER_LOOP_FADE_OFF, SAMPLER_GAIN_UNITY]
-            and k[0] == k[1] == 0 and k[2] == k[3] and meta.get("adsr") == SAMPLER_IMPORT_ADSR and meta.get("fx_type") == "delay"
-            and meta.get("lfo_type") == "tremolo" and not meta.get("fx_active") and not meta.get("lfo_active"))
-
-
-def sampler_template(home: str | None = None) -> tuple[dict[str, Any], str]:
-    """Metadata of a sampler preset the Field wrote, and where it came from, to start authoring from.
-
-    Prefers a file the Field's own import writer produced (shift page [12000, 0, 0, 8192], delay off, tremolo off,
-    adsr [64, 10746, 32767, 10000, ...]): that is what the Field itself writes when it turns audio into a sampler
-    slot, so it is the neutral starting point. Otherwise any Field-written sampler preset (presets.factory_example),
-    whose shift page, FX and LFO then carry that preset's own settings. Otherwise the same import values as a literal
-    (SAMPLER_IMPORT_META), which the tests hold equal to a Field-written file."""
-    home = _default_home(home)
-    for folder in reversed(P.backup_dirs(home)):
-        for path in P.preset_paths(folder, ("synth",)):
-            try:
-                pf = P.read_preset(path)
-            except (ValueError, OSError):
-                continue
-            if _is_field_import(pf.meta):
-                return dict(pf.meta), path
-    src = P.factory_example(home, "sampler")
-    if src:
-        return dict(P.read_preset(src).meta), src
-    return {k: (list(v) if isinstance(v, list) else v) for k, v in SAMPLER_IMPORT_META.items()}, "SAMPLER_IMPORT_META (the Field's import defaults; no Field-written sampler file in the backups)"
 
 
 # --------------------------------------------------------------------------- audio
@@ -335,18 +298,17 @@ def _aifc_chunks(pcm, samplerate: int = SAMPLER_SAMPLERATE) -> list[tuple[bytes,
 
 def make_sampler_preset(wav_path: str, name: str, root_note: int | str = "C4", start_s: float | None = None, loop_in_s: float | None = None,
                         loop_out_s: float | None = None, end_s: float | None = None, loop: bool = True, direction: str = "forward",
-                        gain: float | None = None, fine_tune: float = 0.0, loop_fade: float | None = None, octave: int = 0,
+                        gain: float | None = None, fine_tune: float = 0.0, loop_fade: float | None = None,
                         fx: str | None = None, lfo: str | None = None, fx_active: bool | None = None, lfo_active: bool | None = None,
-                        adsr: list[float | None] | None = None, root_hz: float | None = None, truncate: bool = False,
-                        catalog_path: str | None = None, home: str | None = None, voice: P.Voice | None = None,
+                        adsr: list[float | None] | None = None, root_hz: float | None = None, truncate: bool = False, voice: P.Voice | None = None,
                         fx_knobs: list[float | None] | None = None, lfo_knobs: list[float | None] | None = None) -> tuple[PresetFile, dict[str, Any]]:
     """Build a synth sampler preset from an audio file on this computer. Returns (preset, what was derived).
 
     The audio is resampled to 44.1 kHz and stored as 16-bit; mono stays mono, stereo stays stereo. The synth
     sampler holds 6 s at most (264,600 frames): longer audio raises ValueError unless `truncate` is set (cut
     the take first with the sample_from_take tool, trim_take here). Every value that is not the region, the name
-    or the root comes from a file the Field wrote (sampler_template), because the Field demotes presets with
-    out-of-range values to samples. The Field plays the sample at its recorded level: a quiet cut (peak below
+    or the root is what the Field's own import writer puts (SAMPLER_IMPORT_META), because the Field demotes
+    presets with out-of-range values to samples. The Field plays the sample at its recorded level: a quiet cut (peak below
     about -6 dBFS) is reported under notes["level"], since an authored preset once came out 16 dB quiet that way.
 
     root_note: the key (name like C4, or MIDI number) that plays the sample at its recorded speed; base_freq is
@@ -359,12 +321,10 @@ def make_sampler_preset(wav_path: str, name: str, root_note: int | str = "C4", s
       scale unknown).  loop_fade: 0..1 of the encoder (None keeps the template's, 0 for the import default).
     gain: linear multiplier, 1.0 = unity = 8192 (None keeps the template's; curve above unity unverified).
     fx, fx_knobs, fx_active and the lfo ones: presets.set_block (a type is on when named; the import default is off).
-    adsr: attack, decay, sustain, release as 0..1 fractions within the ranges the Field has written; voice: the page behind
+    adsr: attack, decay, sustain, release as 0..1 fractions of their encoders; voice: the page behind
       it (presets.set_envelope).
     """
     import numpy as np
-    home = _default_home(home)
-    catalog_path = catalog_path or os.path.join(home, "engine-catalog.json")
     if direction not in ("forward", "reverse"):
         raise ValueError(f"direction must be 'forward' or 'reverse', not {direction!r}")
     if not loop and (loop_in_s is not None or loop_out_s is not None):
@@ -398,10 +358,7 @@ def make_sampler_preset(wav_path: str, name: str, root_note: int | str = "C4", s
                           f"preset recorded at -22 dBFS came out about 16 dB quiet): normalize the cut (sample_from_take normalize_db=-1.0) "
                           f"or pass gain above 1.0")
 
-    # template: a file the Field wrote
-    meta, template_from = sampler_template(home)
-    notes["template_from"] = template_from
-    meta.pop("original_folder", None)
+    meta: dict[str, Any] = {k: (list(v) if isinstance(v, list) else v) for k, v in SAMPLER_IMPORT_META.items()}
     meta["type"] = "sampler"
     meta["synth_version"] = 3
     name, name_note = P.normalize_preset_name(name)
@@ -461,11 +418,10 @@ def make_sampler_preset(wav_path: str, name: str, root_note: int | str = "C4", s
 
     if unverified:
         notes["unverified"] = unverified
-    P.set_octave(meta, octave, notes)
     meta.setdefault("adsr", list(SAMPLER_IMPORT_ADSR))
-    P.set_envelope(meta, catalog_path, adsr, voice, notes)
-    P.set_block(meta, catalog_path, "fx", fx, fx_active, fx_knobs, notes)
-    P.set_block(meta, catalog_path, "lfo", lfo, lfo_active, lfo_knobs, notes)
+    P.set_envelope(meta, adsr, voice, notes)
+    P.set_block(meta, "fx", fx, fx_active, fx_knobs, notes)
+    P.set_block(meta, "lfo", lfo, lfo_active, lfo_knobs, notes)
     meta["mtime"] = float(int(time.time()))
 
     preset = PresetFile(form_type=b"AIFC", chunks=_aifc_chunks(pcm), meta=meta)

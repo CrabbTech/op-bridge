@@ -5,11 +5,12 @@ import os
 
 import numpy as np
 import pytest
+import uvicorn
 import soundfile as sf
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from op_bridge import cli, listener as L, presets as P, server as srv, session
+from op_bridge import cli, listener as L, server as srv, session
 from op_bridge.session import Config, session_dir
 
 
@@ -20,7 +21,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
-    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
     monkeypatch.setattr(srv, "CONFINED", False)
     return str(d)
 
@@ -39,7 +39,7 @@ def test_confined_tools_refuse_files_outside_home_and_still_read_the_sessions(ho
     session.write_json(os.path.join(d, "takes", "take-in.json"), {"id": "take-in", "kind": "take", "score": {}, "analysis": {}, "wav": inside})
     monkeypatch.setattr(srv, "CONFINED", True)
     assert srv.get_status()["file_access"].startswith("confined")
-    refused = [lambda: srv.author_sampler_preset(1, outside, "x"),
+    refused = [lambda: srv.author_sampler_preset(outside, "x"),
                lambda: srv.sample_from_take(outside, 0.0, 0.5),
                lambda: srv.listen_to_take(outside, seconds=1),
                lambda: srv.speech_intelligibility("take-in", speech_wav=outside),
@@ -48,12 +48,12 @@ def test_confined_tools_refuse_files_outside_home_and_still_read_the_sessions(ho
                lambda: srv.view_spectrogram(outside),
                lambda: srv.view_spectrogram(outside, log_frequency=True),
                lambda: srv.hear_take(outside),
-               lambda: srv.author_sampler_preset(1, "/etc/does-not-exist.wav", "x"),          # no probing for files either
+               lambda: srv.author_sampler_preset("/etc/does-not-exist.wav", "x"),          # no probing for files either
                lambda: srv.sample_from_take(os.path.join(home, "..", "outside.wav"), 0.0, 0.5)]   # nor walking up out of home
     for call in refused:
         with pytest.raises(ToolError, match="outside OP_BRIDGE_HOME"):
             call()
-    assert srv.JOBS.running() == [] and P.staged_presets(home) == [], "nothing was started or staged"
+    assert srv.JOBS.running() == [] and "library" not in srv.sounds(), "nothing was started or made"
     # a symlink inside home that points outside is refused as well: the real path counts
     link = os.path.join(d, "samples", "link.wav")
     os.symlink(outside, link)
@@ -62,7 +62,7 @@ def test_confined_tools_refuse_files_outside_home_and_still_read_the_sessions(ho
     # inside home everything still works, by id and by path
     assert srv.sample_from_take("take-in", 0.0, 0.5)["seconds"] == 0.5
     assert srv.sample_from_take(inside, 0.0, 0.5)["source"] == os.path.realpath(inside)
-    assert srv.author_sampler_preset(1, inside, "ok")["slot"] == 1
+    assert srv.author_sampler_preset(inside, "ok")["sound"] == "ok"
     assert srv.measure_take("take-in")["seconds"] == 1.0 and srv.measure_take(inside)["wav"] == os.path.realpath(inside)
     heard = []
     monkeypatch.setattr(L, "listen", lambda home_, source, report_dir, **kw: heard.append(source) or {"model_invoked": False})
@@ -76,19 +76,22 @@ def test_unconfined_stdio_behaviour_is_unchanged(home, tmp_path):
     outside = _wav(tmp_path / "outside.wav")
     assert srv.get_status()["file_access"].startswith("unconfined")
     assert srv.sample_from_take(outside, 0.0, 0.5)["source"] == outside
-    assert srv.author_sampler_preset(2, outside, "free")["slot"] == 2
+    assert srv.author_sampler_preset(outside, "free")["sound"] == "free"
     with pytest.raises(ToolError, match="FileNotFoundError"):
-        srv.author_sampler_preset(2, str(tmp_path / "missing.wav"), "x")
+        srv.author_sampler_preset(str(tmp_path / "missing.wav"), "x")
 
 
 def test_the_switch_follows_public_unless_set_on_the_command_line(monkeypatch):
     served = []
     monkeypatch.setattr(srv._server, "run", lambda **kw: served.append(kw))
+    monkeypatch.setattr(srv._server, "streamable_http_app", lambda **kw: served.append(kw))
+    monkeypatch.setattr(uvicorn, "run", lambda app, **kw: served[-1].update(kw))
+    monkeypatch.setattr(srv, "end_well", lambda **kw: None)         # it is for a process that is nothing but the server
     monkeypatch.setattr(srv, "CONFINED", False)
     srv.run("stdio")
     assert srv.CONFINED is False
     srv.run("streamable-http", path_secret="s", public=True)
-    assert srv.CONFINED is True and served[-1]["transport_security"] is not None
+    assert srv.CONFINED is True and served[-1]["transport_security"] is not None and served[-1]["streamable_http_path"] == "/s/mcp" and served[-1]["timeout_graceful_shutdown"] == 1
     srv.run("streamable-http", path_secret="s", public=True, confine=False)
     assert srv.CONFINED is False
     srv.run("stdio", confine=True)

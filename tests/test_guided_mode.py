@@ -12,10 +12,10 @@ from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ElicitResult
 
-from op_bridge import presets as P, server as srv, session
+from op_bridge import server as srv, session
 from op_bridge.device import CC
 from op_bridge.session import Config, Constraints
-from tests.virtual_field import VirtualField, connect
+from tests.virtual_field import VirtualField, connect, preset, shelve
 
 SCORE = {"tempo": 100, "send_clock": False, "tail_seconds": 0.3, "notes": [{"start": 0, "duration": 1, "pitch": "C4"}]}
 BEAT = {"tempo": 100, "steps_per_bar": 8, "patterns": {"A": {"BD": "x...x...", "SN": "..x...x."}}}
@@ -34,8 +34,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
-    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
-    monkeypatch.setattr(P, "find_field_volume", lambda *a, **k: None)
     return str(d)
 
 
@@ -64,10 +62,10 @@ def _set_on_the_field(field):
 # Every tool that changes something, with arguments it takes in freeform mode, and whether guided mode refuses it here.
 REFUSED = {
     "select_sound": {"kind": "synth", "slot": 1}, "set_parameters": {"values": {"engine1": 10}}, "randomize_sound": {}, "revert_sound": {},
-    "soundcheck": {"slots": ["drum 2"]}, "author_synth_preset": {"slot": 1, "engine": "cluster", "name": "x"},
-    "author_sampler_preset": {"slot": 1, "wav_path": "tone.wav", "name": "x"}, "install_presets": {}, "restore_slot": {"kind": "synth", "slot": 1},
+    "soundcheck": {"slots": ["drum 2"]}, "author_synth_preset": {"slot": "synth 1", "engine": "cluster", "name": "x"},
+    "author_sampler_preset": {"slot": "synth 1", "wav_path": "tone.wav", "name": "x"}, "load_sounds": {"sounds": {"synth 1": "x"}}, "keep_sound": {"slot": "synth 1", "name": "x"}, "remove_sound": {"name": "x"},
     "tape": {"action": "play"}, "set_tempo": {"bpm": 100}, "set_mixer": {"track": 1, "volume": 10}, "set_master": {"values": {"drive": 10}}, "backup_tape": {"seconds": 1},
-    "sound_search": {"slot": 1, "want": "bass"},
+    "sound_search": {"slot": "synth 1", "want": "bass", "name": "x"},
     "set_effect": {"knobs": {"1": 50}, "fx_type": "delay"}, "set_master_effect": {"knobs": {"1": 50}, "fx_type": "delay"},
 }
 PLAYED = {
@@ -76,8 +74,8 @@ PLAYED = {
     "play_arrangement_part": {"arrangement": _song({"kind": "drum"}, pattern=BEAT), "part": "p"}, "detect_mode": {}, "panic": {},
     "speak_through_vocoder": {"text": "hi", "chords": [["C3", "G3"]], "tempo": 100}, "stream_to_tape": {"wav_path": "tone.wav", "start": "now"}, "probe_usb_input": {"seconds": 0.3},
 }
-NOT_THE_FIELD = {        # they write the bridge's own files, listen, or read the disk
-    "use_session", "set_constraints", "describe_sound", "sample_from_take", "discard_staged", "learn_engines", "backup_disk", "listen_to_take", "cancel_job", "capture_seed",
+NOT_THE_FIELD = {        # they write the bridge's own files, or listen
+    "use_session", "set_constraints", "describe_sound", "sample_from_take", "listen_to_take", "cancel_job", "capture_seed",
     "describe_kit_key", "set_device_state",
 }
 
@@ -95,7 +93,7 @@ def test_with_every_permission_taken_away_these_tools_refuse(field, home, tool):
     args = {k: _wav(home) if k == "wav_path" else v for k, v in REFUSED[tool].items()}
     with pytest.raises(ToolError, match="guided mode|reserved for the human"):
         getattr(srv, tool)(**args)
-    assert field.log == [] and P.staged_presets(home) == []
+    assert field.log == [] and not field.traffic and "library" not in srv.sounds()
 
 
 @pytest.mark.parametrize("tool", sorted(PLAYED))
@@ -193,7 +191,7 @@ def test_a_dry_run_names_what_playing_would_be_refused_for(field, home):
 def test_a_sound_search_changes_the_slot_so_it_needs_sound_select(field, home):
     _guided(allow_sound_select=False)
     with pytest.raises(ToolError, match="sound select is reserved"):
-        srv.sound_search(3, "bass", iterations=1)
+        srv.sound_search("synth 3", "bass", "x", iterations=2)
     assert field.log == []
 
 
@@ -204,17 +202,13 @@ def test_the_pedal_is_part_of_a_score_and_not_a_parameter(field, home):
     assert field.log == [], "a pedal pressed here would stay down"
 
 
-def test_a_slot_the_human_keeps_is_not_written_from_files_either(field, home):
+def test_a_slot_the_human_keeps_gets_no_other_sound(field, home):
+    srv.author_sampler_preset(_wav(home), "mine")
     _guided(allowed_slots=["synth 1"])
-    for call in (lambda: srv.restore_slot("synth", 5), lambda: srv.author_sampler_preset(5, _wav(home), "x")):
+    for call in (lambda: srv.load_sounds({"synth 1": "mine", "synth 5": "mine"}), lambda: srv.author_sampler_preset(_wav(home), "x", slot="synth 5"), lambda: srv.sound_search("synth 5", "bass", "x"), lambda: srv.keep_sound("synth 5", "x")):
         with pytest.raises(ToolError, match="synth 5 is not in allowed_slots"):
             call()
-    Config().save()
-    srv.author_sampler_preset(5, _wav(home), "early")
-    srv.author_sampler_preset(1, _wav(home), "mine")
-    _guided(allowed_slots=["synth 1"])
-    out = srv.install_presets(wait=True)
-    assert out["installed"] == [] and [(b["slot"], "allowed_slots" in b["problems"][0]) for b in out["failed"]] == [(5, True)], "staged before the human set the list"
+    assert not field.traffic and srv.load_sounds({"synth 1": "mine"}, wait=True)["loaded"]["synth 1"]["now"] == "mine"
 
 
 # --------------------------------------------------------------------------- a part for the tape
@@ -259,10 +253,8 @@ async def _asked(tool, args, answer=None):
     ("stream_to_tape", {"wav_path": "words.wav", "start": "now"}),
     ("stream_to_tape", {"wav_path": "long.wav", "start": "now"}),
     ("set_master_effect", {"knobs": {"feedback": 50}}),
-    ("install_presets", {}),
 ])
 async def test_nobody_is_asked_to_prepare_the_field_for_a_call_that_is_refused(field, home, tool, args):
-    srv.author_sampler_preset(5, _wav(home), "early")
     _guided(key="C major", allowed_slots=["synth 1", "drum 1"], allow_transport=False, allow_master=False, max_take_seconds=4)
     sf.write(os.path.join(home, "long.wav"), np.zeros(5 * 8000), 8000)
     with open(os.path.join(home, "words.wav"), "w") as f:
@@ -292,16 +284,17 @@ async def test_a_call_that_can_go_ahead_asks_once_and_waits_for_the_answer(field
 
 @pytest.mark.anyio
 async def test_settings_changed_by_parallel_calls_are_all_kept(field, home):
+    names = shelve(home, *(preset("fm", f"sound {n}", knobs=[2000 * n] * 4 + [0] * 4) for n in range(1, 9)))
     _guided()
     async with Client(srv._server) as c:
         async with anyio.create_task_group() as calls:
-            for slot in range(1, 9):
-                calls.start_soon(c.call_tool, "describe_sound", {"kind": "synth", "slot": slot, "words": f"words {slot}", "is_now": f"sound {slot}"})
+            for name in names:
+                calls.start_soon(c.call_tool, "describe_sound", {"sound": name, "words": f"words of {name}"})
             calls.start_soon(c.call_tool, "set_constraints", {"changes": {"allow_master": False}})
             calls.start_soon(c.call_tool, "use_session", {"name": "together"})
             for state in ({"mode": "synth"}, {"note": "a new tape"}, {"master_fx": "delay"}, {"tempo_bpm": 96}):
                 calls.start_soon(c.call_tool, "set_device_state", state)
     cfg, state = Config.load(), session.read_state()
-    assert [srv.sounds("synth", slot)["human"][0]["text"] for slot in range(1, 9)] == [f"words {slot}" for slot in range(1, 9)]
+    assert [srv.sounds(name)["human"][0]["text"] for name in names] == [f"words of {name}" for name in names]
     assert cfg.constraints.allow_master is False and cfg.current_session == "together"
     assert (state["mode"], state["note"], state["master_fx"], state["tempo_bpm"]) == ("synth", "a new tape", "delay", 96)

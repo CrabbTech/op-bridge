@@ -27,7 +27,7 @@ import numpy as np
 import soundfile as sf
 from scipy import signal
 
-from op_bridge import analysis as an, cards, gemini, hearing, kits, listener, session
+from op_bridge import analysis as an, gemini, hearing, kits, library, listener, session
 from op_bridge.device import usb_layout
 from op_bridge.notes import DRUM_FIRST_NOTE
 
@@ -78,7 +78,7 @@ def labelled() -> list[tuple[kits.KitMap, str]]:
     found = {}
     for path in sorted(glob.glob(os.path.join(kits.kits_dir(session.HOME), "drum-slot-*.json")), key=os.path.getmtime):
         km = kits.load_kit_map_file(path)
-        if any(key.human for key in km.keys.values()) and os.path.exists(wav := cards.audio(session.HOME, km.stem)):
+        if any(key.human for key in km.keys.values()) and os.path.exists(wav := library.audio(session.HOME, km.stem)):
             found[km.kit_name] = km, wav
     if not found:
         raise RuntimeError('no kit with labels of yours has had a soundcheck: run soundcheck(["drum 1"]) and correct the names of its keys first')
@@ -108,12 +108,12 @@ def alike(yours: str, other: str) -> bool:
 
 def checked() -> dict[str, tuple[str, dict[str, Any], str]]:
     """The sounds in the synth slots that had a soundcheck, by key: the slot with the sound's name, the card and the recording."""
-    known, out = cards.load(session.HOME), {}
-    for place in cards.places(known, "synth"):
-        card = cards.card_in(known, place)[0]
-        wav = os.path.join(session.HOME, "sounds", "checks", f"{card['key']}.wav") if card else ""
+    known, out = library.load(session.HOME), {}
+    for place in library.places("synth"):
+        card = library.card_in(known, place)[0]
+        wav = library.audio(session.HOME, card["key"]) if card else ""
         if card and card.get("check") and os.path.exists(wav):
-            out[card["key"]] = (f"{place} {cards.name_of(card)}", card, wav)
+            out[card["key"]] = (f"{place} {library.called(card)}", card, wav)
     if not out:
         raise RuntimeError('no synth slot had a soundcheck yet: run soundcheck() first')
     return out
@@ -134,7 +134,7 @@ def sound(purse: Purse, model: str) -> Found:
 def describe(slot: str, card: dict[str, Any], answer: dict[str, Any] | None) -> str:
     """What a model says about a sound, under what you have said about it."""
     controls = hearing.sound_controls(answer, card["check"]) if answer else {"right": 0, "scored": 0}
-    return (f"  {slot}\n    you:   {cards.newest(card, 'said') or '(nothing yet)'}\n    model: "
+    return (f"  {slot}\n    you:   {library.newest(card, 'said') or '(nothing yet)'}\n    model: "
             + (f"{answer['family']}; {answer['resembles']}; {', '.join(answer['character'])}" if answer else "no usable answer")
             + f"\n    {controls['right']} of {controls['scored']} questions right that were measured too")
 

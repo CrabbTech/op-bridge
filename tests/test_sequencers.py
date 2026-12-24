@@ -11,7 +11,7 @@ from op_bridge.device import tempo_cc_value
 from op_bridge.score import Score, max_polyphony, validate
 from op_bridge.session import Config
 from tests.conftest import needs_field
-from tests.virtual_field import VirtualField, arpeggio, connect, loop
+from tests.virtual_field import VirtualField, arpeggio, connect, loop, preset
 
 SEVEN = ("arpeggio", "endless", "finger", "hold", "pattern", "sketch", "tombola")
 UP = ["C4", "E4", "G4"]
@@ -75,16 +75,17 @@ def test_a_part_for_the_tape_and_a_plain_play_catch_a_sequencer_too(home, monkey
 
 
 def test_a_running_sequencer_spoils_single_notes_and_the_tools_say_so(home, monkeypatch):
-    f = connect(monkeypatch, srv, VirtualField(sequencer=arpeggio(0.1)))
+    f = connect(monkeypatch, srv, VirtualField({"synth 1": preset("fm", "big bottom"), "drum 1": preset("drum", "cherry")}, sequencer=arpeggio(0.1)))
+    srv._read_slots(srv._cfg(), None, ["synth 1", "drum 1"])
     assert "sequencer key" in srv.audition(["C4"], seconds=0.5)["warning"]
-    known, places = srv.sounds(), ["synth 1", "drum 1"]
-    assert srv.soundcheck(["synth 1"])["checked"] == {"synth 1": {"hint": srv.SEQUENCER_ON}}
+    known, places = srv.sounds()["library"], ["synth 1", "drum 1"]
+    assert srv.soundcheck(["synth 1"], wait=True)["checked"] == {"synth 1": {"hint": srv.SEQUENCER_ON}}
     assert srv.soundcheck(places, wait=True)["checked"] == {place: {"hint": srv.SEQUENCER_ON} for place in places}
-    assert srv.sounds() == known, "nothing is learned from what the sequencer played"
+    assert srv.sounds()["library"] == known and "measured" not in srv.sounds("synth 1") and "kit" not in srv.sounds("drum 1"), "nothing is learned from what the sequencer played"
     f.sequencer = None
     assert "warning" not in srv.audition(["C4"], seconds=0.5)
     checked = srv.soundcheck(places, wait=True)["checked"]
-    assert "measured" in checked["synth 1"] and "roles" in checked["drum 1"] and srv.sounds() != known
+    assert "measured" in checked["synth 1"] and "roles" in checked["drum 1"]
 
 
 def test_a_sequencer_that_answers_one_strike_only_is_noticed_by_audition(home, monkeypatch):

@@ -63,10 +63,9 @@ vocoder or vocal take with STOI against the speech that was sent. The analysis c
 
 ## The soundcheck
 
-Every song starts with `soundcheck()`. The names say little about the sounds, their files nothing about how they sound, and you
-load others between two songs. So the bridge auditions all sixteen slots and tells the model what each holds now. A sound it has
-met is known again by one note, a kit by six keys, and what was learnt about it comes back; that takes a minute and a half for
-the whole Field. A sound that is new plays the same test as every other, once:
+Every song starts with `soundcheck()`. You load other sounds between two songs and turn knobs, so the bridge first reads off the
+Field what all sixteen slots hold now. That takes ten seconds and tells for certain which sound it is, but not what it sounds like: the
+names say little, and the files hold numbers. So every sound that nobody has listened to plays the same test, once:
 
 - **A synth sound, 20 s**: a short note, a long one, five notes from low to high, one soft and one hard, a chord, and one key
   over another. Measured are how fast it speaks and how long it rings, whether it holds or fades, whether it plays chords or one
@@ -77,16 +76,15 @@ the whole Field. A sound that is new plays the same test as every other, once:
 Then, with a Google key saved, Gemini listens to the recording and says what cannot be measured: what the sound resembles, its
 character, what it is good for, which drum each key is ([below](#googles-models)). `hear=false` leaves it out.
 
-The result goes onto the sound's card (`sounds/cards.json`, the recordings are in `sounds/checks/`). The card belongs to the
-sound and not to the slot: move the sound, and everything known about it moves along. `sounds` shows all sixteen slots
-in one table, `sounds("synth", 3)` one sound with sentences on how to write for it, and every score is checked against the sound it
+The result goes onto the sound's card (`library/cards.json`, the recordings are in `library/checks/`). The card belongs to the
+sound and not to the slot: move the sound, and everything known about it moves along. `sounds` shows the sixteen slots and the
+library, `sounds("synth 3")` one sound with sentences on how to write for it, and every score is checked against the sound it
 is for (`fit`), the parts of an arrangement against each other (`together`).
 
-One note is enough because two soundchecks of one sound were at most 0.2 apart on the owner's Field, a single note at most 0.41
-from its soundcheck, and the two most alike of eight sounds 1.03. A second key over the note shows whether the sound still
-plays chords, and its end how long it rings. When anything is different, the whole test follows. The six keys of a kit agreed
-every time between recordings of one kit, and in one at most between two kits. The code is
-[`soundcheck.py`](../src/op_bridge/soundcheck.py) and [`cards.py`](../src/op_bridge/cards.py).
+A sound whose knobs you have turned is tested as it is now, and what was found is kept while the slot holds it. When it still sounds
+the same, what Gemini said of the original counts for it, too: two soundchecks of one sound were at most 0.2 apart on the owner's
+Field, and the two most alike of eight sounds 1.03. The code is [`soundcheck.py`](../src/op_bridge/soundcheck.py) and
+[`library.py`](../src/op_bridge/library.py).
 
 ## A mix, track by track
 
@@ -127,6 +125,9 @@ listen_to_take(id, backend="gemini", question="What happens in the last four sec
   a fixed form: what kind of sound it is, what it resembles, its character, what it would be good for, how to write for it. The
   words go onto the card, apart from the measurements.
 - **A kit**: it names each of the 24 keys and describes it in a few words.
+- **Random sounds**: `sound_search` sends its rolls one after the other in one recording, with what you asked for, and gets for each
+  a few words and how near it comes. Asked in this way to find the owner's eight sounds by the owner's own words, Gemini had the
+  right one among its first two seven times, and first three times. So two rolls are kept, and you compare them.
 - **A mix**: it gets the main mix, what the mix is meant to do and what plays on each track, and names at most three problems, each
   with its time and one change. The measured levels stand beside its answer; it is not told them, because it would repeat them.
 - **Any question** about 1 to 30 seconds of a recording.
@@ -197,5 +198,5 @@ only, so it takes neither `hear` nor `intent`.
 ## What the listeners are not
 
 Every model hears one channel up to 8 kHz: nothing about stereo or air. Exact notes, chords and tempo are for the measurements.
-Measurements and the text-only Jev judge are not listening either, and a fluent description is not a good track: compare a take
+Measurements are not listening either, and a fluent description is not a good track: compare a take
 before and after one change, and let a human listen.

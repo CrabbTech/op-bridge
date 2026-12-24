@@ -4,7 +4,7 @@ import os
 import numpy as np
 import pytest
 
-from op_bridge import sounds as SO, judge as JU
+from op_bridge import sounds as SO
 
 BACKUP = os.path.expanduser("~/Music/op-bridge/field-backup/2026-09-26-disk/synth/user")
 SR = 44100
@@ -51,8 +51,7 @@ def test_noise_tags_as_fx():
 def test_local_ranking_prefers_matching_tags():
     cands = [{"id": "a", "tags": ["dark", "sustained", "harmonic"], "roles": ["bass", "pad"], "engine": "dsynth", "name": "back bass"},
              {"id": "b", "tags": ["very bright", "short", "harmonic"], "roles": ["pluck"], "engine": "cluster", "name": "sparkle"}]
-    r = JU.rank(cands, "dark sustained bass", top=2)
-    assert r["judge"] in ("local", "jev") and r["ranked"][0][1]["id"] == "a"
+    assert SO.local_rank(cands, "dark sustained bass")[0][1]["id"] == "a"
 
 
 def _saw(freq, seconds):
@@ -134,3 +133,38 @@ def test_bell_like_inharmonic_partials_are_described():
     deep = SO.measure_deep(audio, SR, on, off, 69)
     d = SO.describe(deep)
     assert deep["inharmonic_share"] > 0.18 and ("bell-like" in d or "metallic" in d), (deep["inharmonic_share"], d)
+
+
+# --------------------------------------------------------------------------- what somebody asks for, in words
+
+SOUNDS = {
+    "murk": {"tags": ["dark", "sustained", "sub-heavy"], "roles": ["bass", "drone"], "descriptors": ["pure"]},
+    "sheen": {"tags": ["bright", "instant attack", "decaying", "harmonic"], "roles": ["lead", "keys"], "descriptors": ["bell-like"]},
+    "cloud": {"tags": ["slow attack", "sustained", "wide stereo", "moving"], "roles": ["pad"], "descriptors": ["warm", "detuned -45 cents"]},
+    "hiss": {"tags": ["noisy", "very bright", "short"], "roles": ["fx"], "descriptors": ["breathy"]},
+    "slab": {"tags": ["dark", "slow attack", "sustained", "static"], "roles": ["pad"], "descriptors": ["hollow"]},
+    "felt": {"tags": ["warm", "instant attack", "decaying", "harmonic"], "roles": ["keys"], "descriptors": ["plucky"]},
+}
+
+
+@pytest.mark.parametrize("request_, best, not_first", [
+    ("dark sustained bass", "murk", ()), ("not dark, bright lead", "sheen", ("murk",)), ("anything but dark", None, ("murk",)),
+    ("a wide pad with a slow attack", "cloud", ()), ("pad without movement", "slab", ()), ("very bright and short", "hiss", ()),
+    ("less bright keys", "felt", ()), ("not-so-bright keys", "felt", ()), ("keys - not bright - warm", "felt", ()), ("non-noisy lead", "sheen", ()),
+    ("a not too dark pad", "cloud", ()), ("a wide, never dark pad", "cloud", ()), ("no-nonsense bass", "murk", ()), ("not too much bass", None, ("murk",)),
+    ("not a pad", None, ("cloud", "slab")), ("keys, no bright lead", "felt", ()), ("without a dark pad or bass", None, ("murk", "cloud", "slab")),
+    ("bright, no noise", "sheen", ("hiss",)), ("darker, with sub", "murk", ()), ("a bell", "sheen", ()), ("detuned", "cloud", ()),
+    ("a subtle white texture", None, ("murk", "sheen")),
+    ("less bright synth keys", "felt", ()), ("not too bright a pad", "cloud", ()), ("not that dark a pad", "cloud", ()), ("not like a pad", None, ("cloud", "slab")),
+    ("not quite a pad", None, ("cloud", "slab")), ("not one of the pads", None, ("cloud", "slab")), ("not bass or a lead", None, ("murk", "sheen"))])
+def test_the_rules_read_phrases_and_refusals(request_, best, not_first):
+    ranked = [sound["name"] for _, sound in SO.local_rank([{"engine": "dna", "name": name, **sound} for name, sound in SOUNDS.items()], request_)]
+    assert (best is None or ranked[0] == best) and ranked[0] not in not_first, ranked
+
+
+def test_a_refusal_takes_the_instrument_with_it_only_when_it_is_about_it():
+    for request_, asks, refuses in (("less boomy kick", "kick", "boomy"), ("not too harsh synth lead", "synth lead", "too harsh"), ("not as bright a brass pad", "brass pad", "as bright a"),
+                                    ("not bell like keys", "keys", "bell like"), ("not a dark choir", "choir", "a dark"), ("less noisy hi-hats", "hi-hats", "noisy"), ("not too dark or thin strings", "strings", "too dark or thin"),
+                                    ("not kick drum", "", "kick drum"), ("less kick", "", "kick"), ("not like pads", "", "like pads"), ("not really a pad", "", "really a pad"),
+                                    ("not so much a pad", "", "so much a pad"), ("not synth brass", "", "synth brass"), ("no harsh lead", "", "harsh lead")):
+        assert (SO.split_request(request_)[0].strip(), SO.split_request(request_)[1]) == (asks, refuses), request_

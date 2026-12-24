@@ -68,9 +68,9 @@ def test_long_guides_come_as_contents_then_by_section(manual):
     brief = srv.get_guide("device")
     assert len(brief) < 3000 and "3. What the Field obeys over MIDI" in brief and 'get_guide("device", section=n)' in brief
     whole = knowledge.guide("device")
-    sections = [srv.get_guide("device", n) for n in range(1, 22)]
+    sections = [srv.get_guide("device", n) for n in range(1, 25)]
     assert all(s in whole and s.startswith(f"## {n}. ") for n, s in enumerate(sections, 1)) and sum(map(len, sections)) > 0.95 * len(whole), "nothing is left out"
-    with pytest.raises(ToolError, match="sections 1 to 21, not 40"):
+    with pytest.raises(ToolError, match="sections 1 to 24, not 40"):
         srv.get_guide("device", 40)
     assert srv.get_guide("score", 2) == srv.get_guide("score") == knowledge.guide("score"), "a short guide has no sections"
 

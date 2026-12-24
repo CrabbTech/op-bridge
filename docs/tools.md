@@ -21,12 +21,14 @@ this page summarises them.
 
 ## What the model can do
 
-- **Shaping sounds**: load any of the 16 slots, turn every encoder on the engine, envelope, FX and LFO
-  pages, randomize or revert a patch, and *author presets* (engine type, FX type, LFO type, octave,
-  envelope, and the play mode, portamento, bend range and volume that MIDI cannot reach; no play mode
-  has been heard on the device yet) from Field-written values, installed when the Field is in disk mode. The Field validates preset values
-  per engine, so an authored file starts from a preset the Field wrote and stays within the values
-  `learn_engines` has collected; an encoder known at one value only is shaped live over CC instead.
+- **Any sound in any slot**: a library holds every sound the bridge has met on the Field, every one it has made, and the preset files
+  you put into its folder. `load_sounds` puts up to sixteen of them into slots in one go, in seconds and with nobody at the device,
+  over the file mode that TE's Field Kit uses. What a slot held is in the library before anything replaces it, with every knob you had
+  turned, so it can be undone.
+- **Making sounds**: turn every encoder of a loaded sound (engine, envelope, FX, LFO) and `keep_sound` the result; let the Field
+  randomize while Gemini listens for what you asked for (`sound_search`); or choose the engine, effect, LFO, play mode and glide,
+  which no MIDI message reaches, with `author_synth_preset`. How far each encoder goes was measured on a real Field, because it plays
+  a preset with a value beyond as a plain sample.
 - **Playing**: scores with velocity, timing feel, CC automation, pitch bend and sustain, sent with
   MIDI clock. Every take is recorded from the Field's USB audio and analysed: which notes were
   heard, timing, level, clipping, spectral movement, plus a spectrogram image the model can view.
@@ -42,8 +44,8 @@ this page summarises them.
   measurements, and only once the model has passed a test on your own sounds. A local Qwen2-Audio answers questions
   offline. See [listening.md](listening.md).
 - **Sampler**: turn any WAV, or a region cut from a recorded take (`sample_from_take`), into a
-  synth sampler preset (`author_sampler_preset`, 6 s, positions on the Field's fixed 6 s timeline)
-  installed in the same disk-mode round: play a sound, record it, cut it, author it.
+  synth sampler preset (`author_sampler_preset`, 6 s, positions on the Field's fixed 6 s timeline):
+  play a sound, record it, cut it, load it as an instrument.
   Sampling from the Field's inputs stays a human action with exact key presses in `human_steps`.
 - **Sequencers**: the human switches one on and fills it; `run_sequencer` plays chords or keys into it, or
   only listens to one that runs by itself, and catches every note it makes, because the Field sends them back.
@@ -53,17 +55,17 @@ this page summarises them.
 - **Drums**: a grid notation the model writes from any step diagram (accents, ghosts, ratchets, swing,
   chained sections), kit maps that label all 24 keys of a kit from their audio with human corrections and
   follow the kit when the human picks it for another slot, and beats played on the Field or recorded to tape.
-- **Sounds**: every sound has a card, kept with the sound and not with its slot: what you said about it, what a
-  soundcheck measured, what Gemini heard, and what its preset file says. A song starts with `soundcheck`: it goes through the slots,
-  knows a sound it has met by one note, and plays the same 20 s test on each new one, which measures
-  whether it plays chords, how fast it speaks, how long it rings, and where on the keyboard it is good and how bright
-  it is there. `sounds` has it all in one table. A score is checked against the sound it is for, and the parts of
-  an arrangement against each other. Words you once gave by slot wait beside the slot until you say whether they
-  still fit. `sound_search` randomizes a slot and scores each roll against a request, by local rules or by TypeSafe's
-  Jev when `TYPESAFE_API_KEY` is set in `~/Music/op-bridge/secrets.env` (owner-only file, read when it is used) and
-  the judge mode allows it: `uv run op-bridge judge auto|local|jev`. Everything works without Jev.
+- **Knowing the sounds**: every sound has a card, kept with the sound and not with its slot: what you said about it, what a
+  soundcheck measured, what Gemini heard, and what its preset file says. A song starts with `soundcheck`: it reads off the Field what
+  the sixteen slots hold now, every knob as it stands, in about ten seconds. Only a sound that nobody has listened to plays, the
+  same 20 s test for each, which measures whether it plays chords, how fast it speaks, how long it rings, and where on the keyboard
+  it is good and how bright it is there. `sounds` lists the slots and the library and searches it by words. A score is checked against
+  the sound it is for, and the parts of an arrangement against each other.
 - **Arrangement**: a node graph of sections, parts (a clip per section: score, drum pattern, chords,
   reuse, rest), automation and edges; compiled to one score per part and recorded track by track.
+- **A finished song on the tape**: `stream_to_tape` puts a mix, or up to four stems that together are the mix, onto the tape in
+  stereo. One call for each stem, all from the same bar; the human presses T1 to T4 in between, and the stems lie within a
+  millisecond of each other. Nothing is recorded when the Field does not hear the Mac.
 - **Voices, when wanted**: `speak_through_vocoder` places spoken lines on the beat grid, holds carrier
   chords, can send clock and record straight to tape, and scores the result with STOI
   (`speech_intelligibility` does the same for any take against its speech). Nothing assumes a vocal:
@@ -78,7 +80,7 @@ this page summarises them.
   tape backup or seed capture longer than about 25 s returns a `job_id` at once (chat clients cut a
   tool call off near a minute); `job_status` reports progress and then the same result a direct call
   gives, `cancel_job` stops it and releases the notes, and other device calls are refused as busy
-  meanwhile. `wait=false` forces a job, `wait=true` insists on waiting. The threshold is
+  meanwhile. A call the client waits for stops the same way when the client cancels it. `wait=false` forces a job, `wait=true` insists on waiting. The threshold is
   `OP_BRIDGE_SYNC_LIMIT` (seconds, default 25).
 - **Two modes**: `freeform` (every tool) and `guided` (the human owns settings and sets
   constraints: key, tempo, polyphony, allowed slots, which parameter groups the model may touch).
@@ -97,11 +99,11 @@ before and the model relays `human_steps`.
 
 | Tool | What it does |
 |---|---|
-| `get_status` | Connection state, the Field's firmware and, while it sends clock, its tempo, USB audio layout, mode and constraints, what the bridge last set, running jobs, session contents, staged presets, how much is known about the sounds, judge and listener status. Called first. |
+| `get_status` | Connection state, the Field's firmware and, while it sends clock, its tempo, USB audio layout, mode and constraints, what the bridge last set, running jobs, session contents, how much is known about the sounds, and listener status. Called first. |
 | `get_guide` | Reference text by topic (see [below](#guides-the-model-reads)); the two long ones come as contents, then by section. |
 | `search_manual` | Searches TE's user guide for a phrase, or for pages with all its words, with page numbers, if you added a local copy ([docs/reference](reference/README.md)); otherwise says how to add it. |
-| `human_steps` | Exact key presses for what only the human can do: select a tape track, disk mode, USB audio mode, MIDI settings, sampling, sequencer setup, effect toggle, revert a preset, snapshots that teach the bridge an engine's range, and more. |
-| `list_engines` | Synth engines, FX and LFOs with what each of the four encoders does, and what this Field's own files hold: the presets known per engine, the effect and LFO types. |
+| `human_steps` | Exact key presses for what only the human can do: select a tape track, USB audio mode, MIDI settings, sampling, sequencer setup, effect toggle, load a factory preset, and more. |
+| `list_engines` | Synth engines, FX and LFOs with what each of the four encoders does, the sounds of the library by engine, and the effects and LFOs a new sound can have. |
 | `list_sessions` / `use_session` | List sessions on disk; switch to or create one. |
 | `set_constraints` | Tighten the guided-mode constraints. Never loosens them. |
 | `set_device_state` | Tell the bridge what the human changed by hand: mode, slot, master effect type, or the tempo when `get_status` could not read it. |
@@ -110,37 +112,27 @@ before and the model relays `human_steps`.
 </details>
 
 <details>
-<summary><b>Sounds and effects</b> (11)</summary>
+<summary><b>Sounds and effects</b> (17)</summary>
 
 | Tool | What it does |
 |---|---|
-| `sounds` | The table of all sixteen slots to choose from, or everything about one sound: what the human said, how to write for it, its measurements, effect and, for a kit, every key. |
-| `soundcheck` | Device, job. The start of every song: audition what the slots hold now. A sound the bridge has met is known by one note, a kit by six keys; a new one gets the whole test of 20 s, or its 24 keys, and with a Google key saved Gemini describes it. `slots` names some, `again=true` repeats the whole test, `hear=false` sends nothing to Google. |
-| `describe_sound` | Keep words about the sound in a slot; they go with the sound. `is_now` names the sound the human has loaded. |
-| `select_sound` | Device. Load synth or drum slot 1-8 (program change). |
+| `sounds` | What each slot holds and every sound of the library in one line; with `find`, the ones that fit your words; with `name`, everything about one: what the human said, how to write for it, its measurements, effect and, for a kit, every key. |
+| `soundcheck` | Device, job. The start of every song: read off the Field what the slots hold now, and listen to the sounds nobody has listened to, with a test of 20 s each or a kit's 24 keys; with a Google key saved Gemini describes them. `slots` names some, `sounds` listens to sounds of the library that are in no slot, `again=true` repeats the test, `hear=false` sends nothing to Google, `play=false` only reads the slots. |
+| `load_sounds` | Device, job. Put sounds of the library into slots, up to all sixteen, without anybody at the device, and read them back. What was there is kept in the library first. |
+| `keep_sound` | Device. Save the sound in a slot as it is right now, every knob, into the library under a name. |
+| `sound_search` | Device, job. Randomize a slot again and again, have Gemini say how near each roll comes to what was asked for, and keep the best in the library; the slot gets its own sound back. |
+| `author_synth_preset` | Make a synth sound with an engine, effect or LFO of your choice, starting from a factory preset or any sound of the library: knobs, envelope and `voice` (play mode, portamento, bend range, volume). With `slot` (like "synth 3") it is loaded at once. |
+| `author_sampler_preset` | Make a synth sampler sound from any WAV of up to 6 s, with root note and region; FX, LFO, envelope and `voice` as above. |
+| `remove_sound` | Take a sound the bridge has made or set aside out of the library; its file goes into `library/removed/`. |
+| `describe_sound` | Keep words about a sound; they stay with it, whatever slot it is in. |
+| `select_sound` | Device. Select synth or drum slot 1-8 (program change). |
 | `set_parameters` | Device. Turn encoders of the loaded sound by name (engine, envelope, FX, LFO), 0-127. `octave` is a step: below 64 one down, 64 or more one up. |
-| `randomize_sound` | Device. CC 62, like shift + drop; `revert_sound` brings the saved preset back. |
+| `randomize_sound` | Device. CC 62, like shift + drop; `keep_sound` saves the roll, `revert_sound` brings the saved preset back. |
 | `revert_sound` | Device. Bring the loaded sound back to its saved preset, also after `randomize_sound` (CC 63, firmware 1.7.6). |
 | `audition` | Device. Play a note, a chord or, on a kit, keys by role or name while recording; returns level, brightness, attack, release, latency, notes heard and a spectrogram id. |
-| `sound_search` | Device, job. Randomize a slot repeatedly and score each roll against a request; the last roll is what stays loaded. |
-| `set_effect` | Device. Turn the loaded patch's effect by knob name, or by position `"1"` to `"4"` when the type is unknown; the fazer also takes a rate in Hz. |
+| `set_effect` | Device. Turn the effect of the loaded sound by knob name, or by position `"1"` to `"4"` when the type is unknown; the fazer also takes a rate in Hz. With `kind` and `slot` that sound is loaded first. |
 | `set_master_effect` | Device, asks. Turn the master effect by knob name; when the type is unknown it asks the human which effect the mixer's T3 page shows and remembers the answer. |
-
-</details>
-
-<details>
-<summary><b>Presets, samples and the Field's disk</b> (9)</summary>
-
-| Tool | What it does |
-|---|---|
-| `author_synth_preset` | Stage a synth preset that starts from one the Field wrote (`based_on`, or a factory preset of the engine): engine knobs, FX, LFO, octave, envelope and `voice` (play mode, portamento, bend range, volume), all within the values the Field's files show. What goes beyond them, or has not been heard yet (the play modes), is listed as unverified. |
-| `author_sampler_preset` | Stage a synth sampler preset from any WAV of up to 6 s, with root note and region; FX, LFO, envelope and `voice` as above. |
 | `sample_from_take` | Cut a faded, optionally normalised region of a take into the session's `samples/`. |
-| `list_staged_presets` / `discard_staged` | See or drop presets waiting for disk mode. |
-| `install_presets` | Disk mode, job, asks. Check every staged file against what the Field writes (nothing is copied if one fails, or if a slot is reserved for the human), back up the slots being replaced, copy each file and compare it byte for byte, eject, wait for the Field to return. |
-| `restore_slot` | Stage an earlier sound of a slot for the next install: what the last install overwrote, or what was saved there since. It lists the slot's other sounds, and any of them can be named instead. |
-| `learn_engines` | Collect every distinct set of values the Field has written, per engine, FX and LFO type, from the mounted disk and all backups; authoring stays within them. |
-| `backup_disk` | Copy all of the Field's preset files to a dated backup folder. |
 
 </details>
 
@@ -152,7 +144,7 @@ before and the model relays `human_steps`.
 | `validate_score` | Check a score's format, then the Field's limits and the session constraints, without playing it. |
 | `play` | Device, job. Play a score on the loaded sound; with `record=true` capture, analyse and save the take. |
 | `record_to_tape` | Device, job, asks. Record a part on the selected tape track from a given bar, in time with the tape, and check that it is there. |
-| `panic` | Device. All notes off, pedal up and pitch bend centred on every channel. |
+| `panic` | Device. Stops whatever plays, a take or a background job too, then all notes off, pedal up and pitch bend centred on every channel. |
 
 </details>
 
@@ -163,7 +155,7 @@ before and the model relays `human_steps`.
 |---|---|
 | `list_takes` / `get_take` | The session's takes, auditions included, with their audio length; the full record (score and analysis) of one. |
 | `view_spectrogram` | The spectrogram image of a take, audition or seed; `log_frequency=true` draws it from 30 Hz. A sample cut, a backup stem or a main mix, named by its file stem, is drawn when asked for. |
-| `hear_take` | An excerpt of a take's audio as an MCP audio block (16-bit WAV, 30 s at most) for clients and models that take audio input; the whole file is the resource `opbridge://takes/{id}.wav`. |
+| `hear_take` | An excerpt of a take's audio as an MCP audio block (16-bit WAV, 30 s at most) for clients and models that take audio input; the whole file, up to 100 MB or almost five minutes, is the resource `opbridge://takes/{id}.wav`. |
 | `measure_take` | Band levels, pitch track from E1 up with the vibrato of the longest note, harmonic levels, periodic movement, onsets, for a take, audition, seed, sample cut or backup stem by id. |
 | `speech_intelligibility` | STOI (0-1) of a vocoder or vocal take against the speech that was sent. |
 | `listen_to_take` | Job. Ask an audio model about 1-30 s of a saved take, seed, sample cut or backup stem, or with `intent` whether a mix does what it should. Local by default; Google only with `backend="gemini"`. |
@@ -216,7 +208,7 @@ before and the model relays `human_steps`.
 |---|---|
 | `list_voices` | Voices the Mac's built-in speech engine offers (offline), all or those of one language. |
 | `speak_through_vocoder` | Device, job, asks when `to_tape`. Stream synthesised speech into the Field's USB input while holding carrier chords; reports STOI and on-beat error. |
-| `stream_to_tape` | Device, job, asks. Stream a WAV or spoken text into the Field's USB input, dry, and record it on the tape from a given bar; `start="play"` rehearses it against what is there. |
+| `stream_to_tape` | Device, job, asks. Stream a WAV (a song, its stems, a voice) or spoken text into the Field's USB input, dry and in stereo, and record it on the tape exactly from a given bar; `start="play"` rehearses it against what is there. |
 | `probe_usb_input` | Device. Send a test tone into the USB input and check it comes back. |
 
 </details>

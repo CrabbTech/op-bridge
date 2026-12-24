@@ -11,7 +11,7 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from op_bridge import analysis as an, cards, gemini, hearing as H, kits, listener, server as srv, session, soundcheck
+from op_bridge import analysis as an, gemini, hearing as H, kits, library, listener, server as srv, session, soundcheck
 from op_bridge.device import usb_layout
 from op_bridge.player import play_score
 from op_bridge.score import Score
@@ -138,16 +138,16 @@ def model(monkeypatch):
 @pytest.fixture
 def slots(checks):
     """The checked sounds as the bridge keeps them."""
-    folder = os.path.join(session.HOME, "sounds", "checks")
+    folder = os.path.join(session.HOME, "library", "checks")
     os.makedirs(folder)
-    known = {"version": 1, "adopted": {"copies": {}, "settled": []}, "notes_by_slot": {}, "slots": {}, "cards": {}}
+    known = {**library.EMPTY, "slots": {}, "cards": {}}
     for place, (audio, check) in checks.items():
         key = f"key{place[-1]}"
         sf.write(os.path.join(folder, f"{key}.wav"), audio, SR, subtype="FLOAT")
-        known["slots"][place] = {"key": key, "by": "told", "at": "2026-12-22 12:00:00"}
-        known["cards"][key] = {"key": key, "kind": "synth", "engine": "fm", "seen": [{"at": "2026-12-22 12:00:00", "where": place, "name": f"sound {place[-1]}"}],
+        known["slots"][place] = {"key": key, "at": "2026-12-22 12:00:00"}
+        known["cards"][key] = {"key": key, "kind": "synth", "engine": "fm", "head": key, "name": f"sound {place[-1]}", "id": None, "path": None, "file": {},
                                "check": check, "said": [{"at": "2026-12-22 12:00:00", "text": "a mellow bass"}]}
-    session.write_json(os.path.join(session.HOME, "sounds", "cards.json"), known)
+    session.write_json(os.path.join(session.HOME, "library", "cards.json"), known)
     return known
 
 
@@ -184,8 +184,7 @@ def test_a_kit_is_judged_by_the_labels_a_human_gave(ev, model, monkeypatch):
     keys = {midi: kits.KitKey(midi=midi, label=human.get(midi, measured[midi]), source="human" if midi in human else "audio",
                               audio_label=measured[midi] if midi in human else None, features={"centroid_hz": H.USUAL_HZ.get(kits.label_class(human.get(midi, measured[midi])), 2400)}) for midi in range(53, 77)}
     km = kits.load_kit_map_file(kits.save_kit_map(session.HOME, 1, kits.KitMap(kit_name="made up", keys=keys)))
-    os.makedirs(os.path.dirname(cards.audio(session.HOME, "")))
-    take.recording.save(cards.audio(session.HOME, km.stem))
+    take.recording.save(library.audio(session.HOME, km.stem))
 
     def hears(called):
         def listen(x, sr, n):

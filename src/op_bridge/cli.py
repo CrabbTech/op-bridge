@@ -6,7 +6,7 @@ import json
 import secrets
 import sys
 
-from .session import HOME, JUDGES, MODES, Config, Constraints
+from .session import HOME, MODES, Config, Constraints
 
 
 def _constraint_value(key: str, text: str) -> object:
@@ -41,14 +41,13 @@ def main(argv: list[str] | None = None) -> int:
     c = sub.add_parser("constraints", help="set or clear constraints (human side; the model can only tighten)")
     c.add_argument("action", choices=["set", "clear", "show"]); c.add_argument("pairs", nargs="*", help="key=value, e.g. key='D minor' tempo=96 allow_master=false allowed_slots='synth 1,synth 2'; tempo=none lifts one limit")
     ch = sub.add_parser("channel", help="tell the bridge which MIDI channel the Field is set to (1-16)"); ch.add_argument("channel", type=int, choices=range(1, 17), metavar="1-16")
-    jd = sub.add_parser("judge", help="ranking judge for sound search: auto (Jev when a key is set), local (never call out), jev (require Jev)"); jd.add_argument("mode", choices=JUDGES)
     p = sub.add_parser("probe", help="characterize the connected Field"); p.add_argument("args", nargs="*")
     sub.add_parser("sessions", help="list sessions")
     u = sub.add_parser("use", help="switch session"); u.add_argument("name")
 
     a = ap.parse_args(argv)
     if a.cmd == "serve":
-        from .server import run
+        from .server import end_well, run
         secret = secrets.token_urlsafe(18) if a.path_secret == "auto" else a.path_secret
         if a.http and a.public and not secret:
             ap.error("--public needs --path-secret (use 'auto'): without it anyone who finds the tunnel URL can drive the Field")
@@ -56,6 +55,7 @@ def main(argv: list[str] | None = None) -> int:
         if a.http:
             url = f"http://{a.host}:{a.port}/{secret + '/' if secret else ''}mcp"
             print(f"op-bridge MCP server on {url}" + (" (file paths confined to OP_BRIDGE_HOME)" if confined else ""), file=sys.stderr)
+        end_well(stdio=not a.http)
         run("streamable-http" if a.http else "stdio", a.host, a.port, secret, a.public, confine=a.confine_paths)
         return 0
     try:
@@ -64,16 +64,13 @@ def main(argv: list[str] | None = None) -> int:
         print(e, file=sys.stderr); return 2
     if a.cmd == "status":
         from .device import find_midi_output, find_audio_input
-        from .judge import active_judge
-        print(json.dumps({"home": HOME, "mode": cfg.mode, "judge": cfg.judge, "active_judge": active_judge(), "midi_channel": cfg.midi_channel, "session": cfg.current_session, "constraints": cfg.constraints.__dict__,
+        print(json.dumps({"home": HOME, "mode": cfg.mode, "midi_channel": cfg.midi_channel, "session": cfg.current_session, "constraints": cfg.constraints.__dict__,
                           "field_midi": find_midi_output(), "field_audio": find_audio_input()}, indent=1))
         return 0
     if a.cmd == "mode":
         cfg.mode = a.mode; cfg.save(); print(f"mode: {a.mode}"); return 0
     if a.cmd == "channel":
         cfg.midi_channel = a.channel; cfg.save(); print(f"midi channel: {a.channel}"); return 0
-    if a.cmd == "judge":
-        cfg.judge = a.mode; cfg.save(); print(f"judge mode: {a.mode}"); return 0
     if a.cmd == "constraints":
         if a.action == "clear":
             cfg.constraints = Constraints(); cfg.save(); print("constraints cleared"); return 0

@@ -16,8 +16,7 @@ from op_bridge import analysis as an, kits as KT, player as PL, server as srv, s
 from op_bridge.device import cc_value_to_tempo
 from op_bridge.notes import midi_to_name
 from op_bridge.score import Score, compile_events, played_notes
-from tests.test_preset_authoring import field_file
-from tests.virtual_field import VirtualField, connect
+from tests.virtual_field import VirtualField, connect, preset
 
 BEAT = {"tempo": 170, "steps_per_bar": 8, "patterns": {"A": {"BD": "x...x...", "SN": "..x...x."}}}
 
@@ -29,7 +28,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
-    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
     return str(d)
 
 
@@ -222,7 +220,7 @@ def test_a_take_keeps_the_main_mix_beside_the_track(home, monkeypatch):
 
 
 def test_a_silent_take_says_so_and_is_still_listed(home, monkeypatch):
-    connect(monkeypatch, srv, VirtualField(silent=True))
+    connect(monkeypatch, srv, VirtualField({"synth 1": preset("fm", "big bottom"), "drum 1": preset("drum", "cherry")}, silent=True))
     out = srv.play({"tempo": 120, "tail_seconds": 0.1, "notes": _line([60])})
     assert out["analysis"] == {"silent": True, "hint": PL.SILENT} and "spectrogram" not in out
     assert srv.audition(["C4"], 0.2) == {"heard": False, "hint": PL.SILENT}
@@ -279,7 +277,7 @@ def test_an_audition_names_keys_as_the_kit_does(home, monkeypatch):
 
 
 def test_one_slot_that_fails_does_not_lose_the_others(home, monkeypatch):
-    f = connect(monkeypatch, srv, VirtualField())
+    f = connect(monkeypatch, srv, VirtualField({"synth 1": preset("fm", "big bottom"), "synth 2": preset("dna", "murk"), "drum 1": preset("drum", "cherry")}))
     f.fail_on_program = 1
     checked = srv.soundcheck(["synth 1", "synth 2", "drum 1"], wait=True)["checked"]
     assert list(checked) == ["synth 1", "synth 2", "drum 1"] and "recording" in checked["synth 1"] and "roles" in checked["drum 1"]
@@ -287,7 +285,7 @@ def test_one_slot_that_fails_does_not_lose_the_others(home, monkeypatch):
 
 
 def test_a_soundcheck_of_several_slots_is_a_job_and_ends_on_the_sound_that_was_loaded(home, monkeypatch):
-    f = connect(monkeypatch, srv, VirtualField())
+    f = connect(monkeypatch, srv, VirtualField({"synth 1": preset("fm", "big bottom"), "drum 2": preset("drum", "cherry")}))
     srv.select_sound("synth", 5)
     job = srv.soundcheck(["synth 1", "drum 2"])
     assert job["status"] == "running" and job["kind"] == "soundcheck"
@@ -298,28 +296,6 @@ def test_a_soundcheck_of_several_slots_is_a_job_and_ends_on_the_sound_that_was_l
     done = srv.job_status(job["job_id"])
     assert done["status"] == "done" and ["recording" in told for told in done["result"]["checked"].values()] == [True, True]
     assert [m.program for m in f.sent("program_change")] == [4, 0, 9, 4] and session.read_state()["synth_slot"] == 5
-
-
-def test_a_soundcheck_goes_with_its_sound_to_another_slot(home, monkeypatch):
-    """The human moves sounds around between soundchecks; a copy of the disk shows where each is by now."""
-    connect(monkeypatch, srv, VirtualField())
-    field_file(home, "2026-10-01-100000-disk/synth/user/1", "dna", "murk", knobs=[1] * 8)
-    assert srv.soundcheck(["synth 1"])["checked"]["synth 1"]["sound"] == "murk (dna)"
-    measured = srv.sounds("synth", 1)["measured"]
-    field_file(home, "2030-01-01-100000-disk/synth/user/1", "dna", "felt", knobs=[2] * 8)
-    field_file(home, "2030-01-01-100000-disk/synth/user/3", "dna", "3", knobs=[1] * 8)          # the same file, which the Field calls by its slot
-    here, there = srv.sounds("synth", 1), srv.sounds("synth", 3)
-    assert there["sound"] == "murk" and there["measured"] == measured and here["sound"] == "felt" and "measured" not in here
-    here, there = (srv.audition(["C4"], 1.0, kind="synth", slot=slot) for slot in (1, 3))
-    assert there["slot_holds"] == "still murk, known by one note" and "slot_holds" not in here, "what was measured of another sound is not said of this one"
-
-
-def test_a_soundcheck_from_before_the_first_copy_of_the_disk_is_found_again(home, monkeypatch):
-    connect(monkeypatch, srv, VirtualField())
-    srv.soundcheck(["synth 3"]); srv.describe_sound("synth", 3, "airy")
-    field_file(home, "2030-01-01-100000-disk/synth/user/3", "dimension", "glass pad")
-    again = srv.soundcheck(["synth 3"])["checked"]["synth 3"]
-    assert again["sound"] == "glass pad (dimension)" and "heard before" in again["slot_holds"] and srv.sounds()["slots"]["synth 3"]["human"] == "airy"
 
 
 # --------------------------------------------------------------------------- the tape, the endless sequencer, the input
@@ -353,7 +329,7 @@ def test_streaming_starts_at_once_and_converts_the_rate(home, monkeypatch):
     assert fit["envelope_match"] > 0.85 and abs(fit["lag_ms"] - 200) <= 20, "at the speed it was made, 200 ms after it left"
     f.track, f.takes = 4, {1: (48, 2.0), 2: (60, 1.0)}
     dub = srv.stream_to_tape(wav_path=wav)["analysis"]
-    assert dub["live_usb_channels"] == [9, 10] and abs(dub["alignment"]["lag_ms"] - 200) <= 20, "beside louder takes on the tape"
+    assert dub["live_usb_channels"] == [1, 2] and abs(dub["alignment"]["lag_ms"] - 200) <= 20, "the input is on the main mix alone, there beside louder takes on the tape"
     assert "hint" not in dub
     f.input_on = False
     lost = srv.stream_to_tape(wav_path=wav)["analysis"]

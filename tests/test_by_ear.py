@@ -8,11 +8,10 @@ import pytest
 import soundfile as sf
 from mcp.server.mcpserver.exceptions import ToolError
 
-from op_bridge import drums as DR, gemini, hearing as HE, kits as KT, listener as LI, server as srv, session
-from tests.test_preset_authoring import field_file
+from op_bridge import drums as DR, gemini, hearing as HE, kits as KT, listener as LI, presets as P, server as srv, session
 from tests.test_soundcheck import EIGHT
 from tests.test_tape import LINE, _field as tape_field
-from tests.virtual_field import Patch, VirtualField, connect
+from tests.virtual_field import VirtualField, connect, preset
 
 FLASH = "gemini-3.8-flash"
 HEARD_RIGHT = {"chord": "several_notes", "onset": "immediate", "held_note": "steady", "soft_vs_hard": "hard_is_louder"}     # what the software Field plays
@@ -25,7 +24,6 @@ def home(tmp_path, monkeypatch):
     (d / "secrets.env").write_text("GEMINI_API_KEY=made-up\n")
     for module in (session, srv):
         monkeypatch.setattr(module, "HOME", str(d))
-    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
     return str(d)
 
 
@@ -69,7 +67,7 @@ def _right(sure, **labels):
 
 
 def _proven(home, question, *models):
-    os.makedirs(os.path.join(home, "sounds"), exist_ok=True)
+    os.makedirs(os.path.join(home, "library"), exist_ok=True)
     session.write_json(HE.results_path(home), {"passed": {question.name: list(models)}})
 
 
@@ -77,50 +75,90 @@ def _soundcheck(place, **kw):
     return srv.soundcheck([place], wait=True, **kw)["checked"][place]
 
 
+BOTTOM = preset("fm", "big bottom")
+
+
+def _playing(monkeypatch, **more):
+    return connect(monkeypatch, srv, VirtualField({"synth 1": preset("voltage", "organ"), "synth 3": BOTTOM, "drum 2": preset("drum", "cherry"), "drum 4": preset("drum", "vinyl")}, **more))
+
+
 def test_a_model_hears_the_sound_and_nothing_else(home, monkeypatch, google):
     """Told a name or a number, a model repeats it, so the recording has to speak for itself."""
-    connect(monkeypatch, srv, VirtualField())
-    field_file(home, "2026-10-01-100000-disk/synth/user/3", "fm", "big bottom")
-    srv.describe_sound("synth", 3, "mellow bass")
+    _playing(monkeypatch)
+    srv._read_slots(srv._cfg(), None, ["synth 3"])
+    srv.describe_sound("synth 3", "mellow bass")
     asked = google(lambda request: _filled(HE.SOUND.schema, resembles="a reed organ", character=["warm", "soft"]))
     heard = _soundcheck("synth 3", hear=True)["a_model_heard"]
     told = json.dumps({k: v for k, v in asked[0].items() if k not in ("home", "audio_path")})
     assert not any(word in told for word in ("big bottom", "mellow", "fm", "synth 3")) and asked[0]["model"] == gemini.DEFAULT_MODEL and asked[0]["seconds"] > 19
     assert heard["resembles"] == "a reed organ" and "has not passed our test" in heard["believe_it"] and "controls" not in heard
-    assert "a_model" not in srv.sounds()["slots"]["synth 3"] and srv.sounds("synth", 3)["a_model_heard"]["resembles"] == "a reed organ", "it is on the page, but not in the table"
+    assert "a_model_heard" not in srv.sounds()["slots"]["synth 3"] and srv.sounds("synth 3")["a_model_heard"]["resembles"] == "a reed organ", "it is on the page, but not in the table"
 
 
 def test_the_words_of_a_proven_model_stand_beside_the_humans_in_the_table(home, monkeypatch, google):
-    connect(monkeypatch, srv, VirtualField())
-    field_file(home, "2026-10-01-100000-disk/synth/user/3", "fm", "big bottom")
+    field = _playing(monkeypatch)
     _proven(home, HE.SOUND, FLASH)
     organ = _filled(HE.SOUND.schema, family="organ", resembles="a reed organ", character=["warm", "soft"], controls=HEARD_RIGHT)
     google(lambda request: organ)
-    srv.describe_sound("synth", 3, "mellow bass")
     assert _soundcheck("synth 3", hear=True, model=FLASH)["a_model_heard"]["believe_it"] == "as one opinion"
+    srv.describe_sound("synth 3", "mellow bass")
     row = srv.sounds()["slots"]["synth 3"]
-    assert row["human"] == "mellow bass" and row["a_model"] == "organ, warm, soft, like a reed organ; for bass"
+    assert row["human"] == "mellow bass" and row["a_model_heard"] == "organ, warm, soft, like a reed organ; for bass" and list(srv.sounds(find="reed organ")["found"]["synth"]) == ["big bottom"]
     organ["controls"] = {**HEARD_RIGHT, "chord": "one_note", "onset": "gradual", "held_note": "wobbles"}
     assert "control questions" in _soundcheck("synth 3", hear=True, model=FLASH)["a_model_heard"]["believe_it"]
-    assert "a_model" not in srv.sounds()["slots"]["synth 3"], "it missed what was plainly there, so its other words are not shown either"
+    assert "a_model_heard" not in srv.sounds()["slots"]["synth 3"], "it missed what was plainly there, so its other words are not shown either"
     organ["controls"] = HEARD_RIGHT
     _soundcheck("synth 3", hear=True, model=FLASH)
-    field_file(home, "2030-10-02-100000-disk/synth/user/3", "dimension", "glass"); field_file(home, "2030-10-02-100000-disk/synth/user/7", "fm", "7")
+    field.take("synth 7", "big bottom", P.preset_bytes(BOTTOM)); field.take("synth 3", "glass", P.preset_bytes(preset("dimension", "glass")))
+    srv._read_slots(srv._cfg(), None, ["synth 3", "synth 7"])
     table = srv.sounds()["slots"]
-    assert "a_model" not in table["synth 3"] and table["synth 7"]["a_model"].startswith("organ"), "the words go with the sound, not with the slot"
+    assert "a_model_heard" not in table["synth 3"] and table["synth 7"]["a_model_heard"].startswith("organ"), "the words go with the sound, not with the slot"
 
 
 def test_a_soundcheck_is_kept_when_google_fails(home, monkeypatch, google):
-    connect(monkeypatch, srv, VirtualField())
+    _playing(monkeypatch)
     google(lambda request: RuntimeError("Google is busy (503)"))
     checked = _soundcheck("synth 1")
-    assert "busy" in checked["a_model_heard"]["error"] and checked["measured"] and srv.sounds("synth", 1)["measured"]
+    assert "busy" in checked["a_model_heard"]["error"] and checked["measured"] and srv.sounds("synth 1")["measured"]
     google(lambda request: {"family": "pad"})
     heard = _soundcheck("synth 1")["a_model_heard"]
     assert heard["answer"] is None and "shape that was asked for" in heard["why"] and heard["usd"] > 0, "a useless answer costs as much"
     silent = google(lambda request: _filled(HE.SOUND.schema, family="unsure", resembles=" ", controls=HEARD_RIGHT))
     _proven(home, HE.SOUND, gemini.DEFAULT_MODEL)
-    assert "did not say what the sound is" in _soundcheck("synth 1")["a_model_heard"]["believe_it"] and len(silent) == 1 and "a_model" not in srv.sounds()["slots"]["synth 1"]
+    assert "did not say what the sound is" in _soundcheck("synth 1")["a_model_heard"]["believe_it"] and len(silent) == 1 and "a_model_heard" not in srv.sounds()["slots"]["synth 1"]
+
+
+def test_the_rolls_of_a_search_are_heard_and_the_best_go_into_the_library(home, monkeypatch, google):
+    """The slot has its own sound back afterwards, also with a knob turned that nobody has saved."""
+    field = _playing(monkeypatch, firmware="1.7.6")
+    srv._read_slots(srv._cfg(), None, ["synth 3"])
+    srv.select_sound("synth", 3); srv.set_parameters({"engine1": 99})
+    before = {k: v for k, v in field.slots["synth 3"].now.items() if k != "name"}
+    fits = [2, 9, 0, 4, 9, 1, 3, 5, 10, 6]
+    asked = google(lambda request: {"sounds": [{"heard": f"sound {n}", "fit": fits[n]} for n in (range(8) if "8 synth" in request["system"] else range(8, 10))]})
+    out = srv.sound_search("synth 3", "a round bass for dub", "dub", iterations=10, keep=3, wait=True)
+    assert sorted(a["seconds"] for a in asked) == [7.0, 25.0] and all("a round bass for dub" in a["system"] and "big bottom" not in a["system"] for a in asked)
+    assert [(k["sound"], k["roll"], k["fit"]) for k in out["kept"]] == [("dub", 9, "10 of 10"), ("dub 2", 2, "9 of 10"), ("dub 3", 5, "9 of 10")] and out["picked_by"] == gemini.DEFAULT_MODEL
+    assert {k: v for k, v in field.slots["synth 3"].now.items() if k != "name"} == before and field.slots["synth 3"].name == "big bottom"
+    assert list(srv.sounds()["set_aside"]) == [out["slot_holds_again"]] and out["slot_holds_again"].startswith("big bottom "), "no roll is taken for something the human has turned"
+    page = srv.sounds("dub")
+    assert page["agents_noted"][0]["text"].endswith("chosen for: a round bass for dub. Heard as: sound 8") and page["engine"] == "fm" and "how_to_write" not in page
+    srv.load_sounds({"synth 1": "dub 2"}, wait=True)
+    assert field.slots["synth 1"].name == "dub 2" and field.slots["synth 1"].now["knobs"] != before["knobs"]
+
+
+def test_without_a_key_or_an_answer_rules_pick_the_roll(home, monkeypatch, google):
+    field = _playing(monkeypatch)
+    google(lambda request: RuntimeError("Google is busy (503)"))
+    out = srv.sound_search("synth 3", "dark bass", "x", iterations=2, keep=1, wait=True)
+    assert out["picked_by"].startswith("rules") and "busy" in out["fallback"] and out["kept"][0]["sound"] == "x"
+    asked = google(lambda request: RuntimeError("nobody was to be asked"))
+    assert "fallback" not in srv.sound_search("synth 3", "dark bass", "y", iterations=2, keep=1, hear=False, wait=True) and not asked
+    field.stalls_at = {f"synth/slots/3/{field.slots['synth 3'].name}.aif"}
+    with pytest.raises(ToolError, match="stopped answering"):
+        srv.sound_search("synth 3", "dark bass", "z", iterations=2, wait=True)
+    job = srv.sound_search("synth 3", "dark bass", "z", iterations=16)
+    assert job["status"] == "running" and job["expected_seconds"] > 100 and srv.cancel_job(job["job_id"])
 
 
 def test_with_a_key_saved_every_sound_is_described_once(home, monkeypatch, google):
@@ -132,18 +170,20 @@ def test_with_a_key_saved_every_sound_is_described_once(home, monkeypatch, googl
     checked = srv.soundcheck(three, wait=True)["checked"]
     assert len(asked) == 3 and all(row["a_model_heard"]["resembles"] == "a reed organ" and row["a_model_heard"]["usd"] > 0 for row in checked.values())
     again = srv.soundcheck(three, wait=True)["checked"]
-    assert len(asked) == 3 and again["synth 1"]["a_model_heard"]["believe_it"] == "as one opinion", "known by one note, with what it said before"
-    field.patches[4] = Patch(attack=0.3, octave=1)
+    assert len(asked) == 3 and again["synth 1"]["a_model_heard"]["believe_it"] == "as one opinion", "with what it said before"
+    new = preset("dna", "new")
+    field.take("synth 4", "new", P.preset_bytes(new))
     assert srv.soundcheck(three, hear=False, wait=True)["checked"]["synth 4"].get("a_model_heard") is None and len(asked) == 3
     srv.soundcheck(three, wait=True)
     assert len(asked) == 4, "only the new one"
     srv.soundcheck(["synth 1"], hear=True, wait=True)
     assert len(asked) == 5, "asked for by name it is described anew"
-    field.patches[7] = field.patches[8] = Patch(width=0.9, dull=0.3)
-    srv.describe_sound("synth", 1, "muddy under C2", by_human=False)
+    for place in ("synth 7", "synth 8"):
+        field.take(place, "twin", P.preset_bytes(preset("dna", "twin", knobs=[5000] * 4 + [0] * 4)))
+    srv.describe_sound("synth 1", "muddy under C2", by_human=False)
     both = srv.soundcheck(["synth 1", "synth 7", "synth 8"], wait=True)["checked"]
-    assert len(asked) == 6 and both["synth 7"]["a_model_heard"] == both["synth 8"]["a_model_heard"], "one sound in two slots is one question"
-    assert both["synth 1"]["pilot"] == "muddy under C2", "it says all that the table says"
+    assert len(asked) == 6 and both["synth 7"]["a_model_heard"]["resembles"] == both["synth 8"]["a_model_heard"]["resembles"], "one sound in two slots is one question"
+    assert both["synth 1"]["agents_noted"] == "muddy under C2", "it says all that the table says"
     os.remove(os.path.join(home, "secrets.env"))
     without = srv.soundcheck(["synth 4", "synth 5"], wait=True)
     assert len(asked) == 6 and "synth 5 sound like" in without["no_model"] and without["checked"]["synth 5"]["measured"]
@@ -152,9 +192,9 @@ def test_with_a_key_saved_every_sound_is_described_once(home, monkeypatch, googl
 
 
 def test_a_proven_model_names_the_keys_and_the_human_has_the_last_word(home, monkeypatch, google):
-    connect(monkeypatch, srv, VirtualField())
-    _soundcheck("drum 2", kit_name="cherry", hear=False)
-    kit = lambda: srv.sounds("drum", 2)["kit"]["keys"]
+    _playing(monkeypatch)
+    _soundcheck("drum 2", hear=False)
+    kit = lambda: srv.sounds("drum 2")["kit"]["keys"]
     said = lambda key: kit()[str(DR.key_to_midi(key))]
     names = _right({key["field_name"]: key["label"] for key in kit().values()}, B2="perc", C4="shaker", B3="cowbell")
     google(lambda request: names)
@@ -164,7 +204,7 @@ def test_a_proven_model_names_the_keys_and_the_human_has_the_last_word(home, mon
     srv.describe_kit_key(2, "G2", label="side drum", by_human=True)
     heard = _soundcheck("drum 2", hear=True)
     assert heard["roles"]["SH"] == "C4" and heard["roles"]["CB"] == "B3" and said("C4")["label"] == "shaker" and said("G2")["label"] == "side drum", "the human's label stays"
-    assert heard["a_model_heard"]["kit"] == "a small dry kit" == srv.sounds()["slots"]["drum 2"]["a_model"]
+    assert heard["a_model_heard"]["kit"] == "a small dry kit" == srv.sounds()["slots"]["drum 2"]["a_model_heard"]
     assert _soundcheck("drum 2", again=True)["roles"]["SH"] == "C4", "listening again without a model does not lose the names"
     srv.describe_kit_key(2, "B2", label="tambourine", by_human=True)
     assert srv.describe_kit_key(2, others_right=True)["confirmed"] == 22
@@ -178,17 +218,17 @@ def test_a_proven_model_names_the_keys_and_the_human_has_the_last_word(home, mon
 
 def test_a_model_that_lost_count_names_nothing(home, monkeypatch, google):
     """It calls a key silent that sounds, or its names lie one key beside those as bright as such drums are."""
-    connect(monkeypatch, srv, VirtualField())
+    _playing(monkeypatch)
     _proven(home, HE.KIT, gemini.DEFAULT_MODEL)
     named = _soundcheck("drum 4", hear=False)
-    sure = {key["field_name"]: key["label"] for key in srv.sounds("drum", 4)["kit"]["keys"].values()}
+    sure = {key["field_name"]: key["label"] for key in srv.sounds("drum 4")["kit"]["keys"].values()}
     late = _right(sure)
     late["keys"] = [{**key, "label": late["keys"][i - 1]["label"] if i else "fx"} for i, key in enumerate(late["keys"])]
     for answer, why in ((_right(sure, A2="silent", C4="shaker"), "a key off"), (late, "a key off"), ({**late, "keys": [{**k, "label": "perc"} for k in late["keys"]]}, "too few drums")):
         google(lambda request, answer=answer: answer)
         heard = _soundcheck("drum 4", hear=True)
         assert why in heard["a_model_heard"]["believe_it"] and heard["roles"] == named["roles"]
-        assert all(key["source"] == "audio" and ("a_model_heard" in key) == (why == "too few drums") for key in srv.sounds("drum", 4)["kit"]["keys"].values())
+        assert all(key["source"] == "audio" and ("a_model_heard" in key) == (why == "too few drums") for key in srv.sounds("drum 4")["kit"]["keys"].values())
 
 
 def test_a_mix_is_judged_by_what_it_is_meant_to_do(home, monkeypatch, google):

@@ -731,7 +731,7 @@ class KitMap:
     source: str = ""
     file: str | None = None
     clips_dir: str | None = None
-    sound: str | None = None        # which card the kit had when it was listened to (cards.py): two kits may have one name
+    sound: str | None = None        # which card the kit had when it was listened to (library.py): two kits may have one name
     extra: dict[str, Any] = field(default_factory=dict)
     made: str | None = None         # when the kit was listened to or its file read, to tell whether the slot may hold another by now; a label added later does not change it
     path: str | None = None         # where the map was loaded from; not written into the JSON
@@ -927,9 +927,6 @@ def assign_roles(keys: dict[int, KitKey], bound: dict[str, int] | None = None) -
     fill("PERC", "perc", ()); fill("RS", "rim", ()); fill("CB", "cowbell", ())
     fill("SH", "shaker", tuple(m for m in sorted(keys) if "shaker" in keys[m].label.lower()))      # a tambourine only where there is no shaker
     return roles
-
-
-TELLING = (55, 56, 65, 66, 67, 74)     # G2, G#2, F3, F#3, G3, D4: on the owner's maps one kit agreed with itself in all six, two kits in one at most
 
 
 def alike(a: KitMap, b: KitMap, of: int = DRUM_KEYS // 2) -> bool | None:

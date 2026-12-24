@@ -12,9 +12,9 @@ import importlib.metadata
 import json
 import math
 import os
+import select
+import signal
 import re
-import shutil
-import tempfile
 import threading
 import time
 from collections.abc import Callable
@@ -29,32 +29,33 @@ from mcp.server.mcpserver.exceptions import ResourceError, ToolError
 from mcp.types import ToolAnnotations
 from pydantic import BaseModel, Field as Param, ValidationError   # Field is the OP-1 class here
 
-from . import analysis as an, arrangement as AR, authoring as AU, cards as CA, drums as DR, effects as FX, gemini as GE, hearing as HE, judge as JU, kits as KT, knowledge, listener as LI
-from . import presets as P, sampler as SM, sequencers as SQ, soundcheck as SC, sounds as SO, speech as SP, tape as T
-from .device import (CC, MAIN_MIX, Field, Recording, cc_number, cc_value_to_tempo, find_audio_input, find_midi_output, sounding_tracks,
+from . import analysis as an, arrangement as AR, authoring as AU, drums as DR, effects as FX, gemini as GE, hearing as HE, kits as KT, knowledge, library as LB, listener as LI
+from . import mtp, presets as P, sampler as SM, sequencers as SQ, soundcheck as SC, sounds as SO, speech as SP, tape as T
+from .device import (CC, GONE, MAIN_MIX, Field, Recording, cc_number, cc_value_to_tempo, find_audio_input, find_midi_output, sounding_tracks,
                      tempo_cc_value, usb_layout)
 from .jobs import Cancelled, Jobs, Job, check as jobs_check
 from .player import SILENT, TakeResult, listening, play_score, sleep_until, strike
 from .notes import drum_key_label, field_key_name, midi_to_name, pitch_to_midi
 from .score import Score, cc_group, cc_refusal, clock_refusal, compile_events, max_polyphony, problems_in, tempo_problem, validate
 from .seed import capture_seed as _capture_seed
-from .session import (HOME, OWN_FILES, Config, change_config, session_dir, list_sessions as _list_sessions, new_id, write_json, read_json, read_state,
+from .session import (HOME, OWN_FILES, Config, DeviceLock, change_config, session_dir, list_sessions as _list_sessions, new_id, write_json, read_json, read_state,
                       update_state)
 
 INSTRUCTIONS = """op-bridge controls a Teenage Engineering OP-1 field that is plugged into this computer.
 Start with get_guide("quickstart") (five moves, a minute to read), then get_status. Start every song with
-soundcheck(): it auditions what the slots hold now, because the human changes the sounds. Scores follow
-get_guide("score"); the other guides (drums, arrangement, sounds, effects, sampler, sequencers, listening,
+soundcheck(): it reads which sounds the slots hold now and listens to the ones it does not know. Other sounds
+of the library go into any slot with load_sounds, and keep_sound saves one you or the human have shaped; none of
+that takes hands. Scores follow get_guide("score"); the other guides (drums, arrangement, sounds, effects, sampler, sequencers, listening,
 device, manual) are there for specific questions. Two modes: freeform (every tool) and guided (the human
 owns settings and sets constraints; read them in get_status). Some steps need the human at the device
-(select a tape track, enter disk mode, enable a sequencer, toggle an effect): ask with the exact key
-presses from human_steps; in a client that shows forms, the tools that record to tape, install_presets
-and set_master_effect put that question to the human themselves and stop if they decline.
+(select a tape track, enable a sequencer, toggle an effect): ask with the exact key presses from human_steps;
+in a client that shows forms, the tools that record to tape and set_master_effect put that question to the
+human themselves and stop if they decline.
 Anything longer than about 25 s comes back at once as a job: poll
 job_status(job_id) for the same result a direct call gives, and send no other device calls meanwhile.
 For descriptions of recorded audio by a model that hears, use listen_to_take; see get_guide("listening");
 hear_take hands the audio itself to a client that takes audio input.
-Measurements and the text-only Jev judge are not listening. Audio-model descriptions can also be wrong;
+Measurements are not listening. Audio-model descriptions can also be wrong;
 compare stems and variants before changing an arrangement. Words are optional; nothing here assumes a vocal."""
 
 
@@ -127,11 +128,11 @@ class _Registrar:
 
 
 mcp = _Registrar(_server)
-_device_lock = threading.Lock()
+_device_lock = DeviceLock()
 
-# Tool annotations: hints for the client, not enforcement. RW adds something (a take, a staged file, a note) and overwrites
+# Tool annotations: hints for the client, not enforcement. RW adds something (a take, a sound of the library, a note) and overwrites
 # nothing; SETS writes a value that repeating the call leaves unchanged; OVERWRITES replaces something no MIDI message brings
-# back (a patch, a slot file, tape, staged files). open_world marks the tools that may call a network service.
+# back (a patch, a slot, tape). open_world marks the tools that may call a network service.
 RO = ToolAnnotations(read_only_hint=True, open_world_hint=False)
 RW = ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=False)
 SETS = ToolAnnotations(read_only_hint=False, destructive_hint=False, idempotent_hint=True, open_world_hint=False)
@@ -162,8 +163,14 @@ def _cfg() -> Config:
 def _field(cfg: Config, audio: dict[str, Any] | None = None) -> Field:
     f = Field(channel=cfg.midi_channel - 1, audio=audio)
     if not f.connected:
-        raise RuntimeError("OP-1 field not found over USB MIDI. Connect it with USB-C and leave it in normal mode (not disk or MTP mode).")
+        raise RuntimeError(_shows_files() or "OP-1 field not found over USB MIDI. Connect it with USB-C and leave it in normal mode (not disk or MTP mode).")
     return f
+
+
+def _shows_files() -> str | None:
+    """What to do about a Field that is on USB but shows its files, None for any other. A bridge that was killed in the middle of a
+    visit leaves it like that."""
+    return "the Field is showing its files over USB (its connect screen), so it plays nothing. soundcheck(play=false) takes it out of that; when the human is using it with Field Kit just now, ask them first" if mtp.mode() == "files" else None
 
 
 JOBS = Jobs()
@@ -191,26 +198,153 @@ def _confine(path: str) -> str:
     return real
 
 
-def _busy(job: Job | None = None) -> RuntimeError:
-    """What to raise when something else holds the Field: it names the job that does."""
-    running = [j for j in JOBS.running() if j is not job]
-    if not running:
+def _busy() -> RuntimeError:
+    """What to raise when something else holds the Field: it names the work that does."""
+    if JOBS.over:
+        return RuntimeError("the server is about to end")
+    if _device_lock.elsewhere:
+        return RuntimeError("another op-bridge server is using the Field: a second chat or app that is connected to it, most likely. Retry in a moment")
+    if (holder := _device_lock.holder) is None:
         return RuntimeError("the Field is busy with another call; retry in a moment")
-    j = running[0].snapshot()
+    j = holder.snapshot()
+    if not holder.background:
+        return RuntimeError(f"the Field is busy with another call ({j['kind']} '{j['name']}', about {j['remaining_seconds']} s left): retry then, or panic() stops it")
     return RuntimeError(f"the Field is busy with job {j['job_id']} ({j['kind']} '{j['name']}', {j['stage']}, about {j['remaining_seconds']} s left): poll job_status, or cancel_job, then retry")
+
+
+def _take_the_field(job: Job | None) -> None:
+    """Hold the Field for one call. A direct call waits three seconds for it and then fails with a message naming the job that
+    holds it, instead of hanging until the client gives up; a background job waits thirty. A server that ends begins nothing."""
+    if JOBS.over or not _device_lock.acquire(timeout=30.0 if job and job.background else 3.0):
+        raise _busy()
+    _device_lock.holder = job
+
+
+_playing: Field | None = None           # the Field while the bridge plays it, to be let go when the server ends
+_cut_off: set[tuple[str, int, int]] = set()     # what it had set going when the Field was unplugged in the middle
 
 
 @contextlib.contextmanager
 def _device(cfg: Config, job: Job | None = None):
-    """The connected Field, held exclusively. A direct call waits three seconds for it and then fails with a message naming
-    the job that holds it, instead of hanging until the client gives up; a background job waits thirty."""
-    if not _device_lock.acquire(timeout=3.0 if job is None else 30.0):
-        raise _busy(job)
+    """The connected Field, held exclusively."""
+    global _playing, _cut_off
+    _take_the_field(job)
     try:
         with _field(cfg) as f:
-            yield f
+            _playing, there = f, not mtp.gone()
+            if _cut_off:                # it has a battery, so it has gone on by itself
+                f.end(_cut_off)
+                _cut_off = set()
+            try:
+                yield f
+            finally:
+                if f.begun and there and mtp.gone():
+                    _cut_off = f.begun
+    finally:
+        _playing = None
+        _device_lock.release()
+
+
+def _await(look: Callable[[], Any], seconds: float) -> Any:
+    """What `look` returns once that is something, or the last nothing it returned when the time is over."""
+    until = time.monotonic() + seconds
+    while not (seen := look()) and time.monotonic() < until:
+        time.sleep(0.05)
+    return seen
+
+
+def _is_back(tells: bool, seconds: float = 15.0) -> bool:
+    """Whether the Field has come back from its files, waiting for it. USB is asked first, when that `tells`, because it costs
+    nothing: it is away from there for a second or two, and when it stays away for longer, somebody has unplugged it or switched it
+    off, and that is raised."""
+    seen = begin = time.monotonic()
+    while (now := time.monotonic()) < begin + seconds:
+        there = mtp.mode() if tells else "plays"
+        if there == "plays" and find_midi_output() and find_audio_input():
+            return True
+        if there:
+            seen = now
+        elif now - seen > 5.0:
+            raise RuntimeError(GONE)
+        time.sleep(0.2)
+    return False
+
+
+_left_files_at = 0.0
+
+
+@contextlib.contextmanager
+def _files(cfg: Config, job: Job | None = None):
+    """A visit to the Field's files, held exclusively like _device: the Field shows its connect screen and is silent for the few
+    seconds it takes, then it is back where it was, with every knob as it stood. Not while its tape runs: a take would be lost."""
+    global _left_files_at
+    if not mtp.UsbPipe.possible:
+        raise RuntimeError("the bridge reaches the Field's files on a Mac only")
+    _take_the_field(job)
+    pipe, asked, trouble, tells = None, False, "", mtp.mode() is not None
+    try:
+        time.sleep(max(0.0, _left_files_at + 1.0 - time.monotonic()))
+        try:
+            pipe = mtp.UsbPipe.find()                       # the human may have opened the mode by hand
+            for _ in range(2):                              # once in some sixty times it took no notice of the message
+                if pipe or asked and mtp.mode() != "plays":
+                    break
+                with _field(cfg) as f:
+                    if (runs := f.tape_runs()) is None:
+                        raise RuntimeError("the bridge cannot tell whether the Field's tape is running, which reading its files would stop, because USB audio is set to 2 channels. Ask the human: " + HUMAN_STEPS["usb_audio_mode"])
+                    if runs:
+                        raise RuntimeError("the Field's tape is running, and reading its files would stop it: call tape(\"stop\") first, when the human agrees")
+                    f.show_files()
+                asked, pipe = True, _await(mtp.UsbPipe.find, 6.0)
+            if pipe is None:
+                raise RuntimeError("the Field did not open its files. Ask the human: " + HUMAN_STEPS["open_files"])
+            files = mtp.FieldFiles(pipe, _cancel(job))
+            try:
+                yield files
+            finally:
+                files.close()
+        except mtp.FileModeError as e:
+            trouble = f"{e}. "
+            if isinstance(e, mtp.Stalled):
+                raise mtp.Stalled(f"{e}. Try again. When it happens a second time, ask the human to switch the Field off and on") from e
+            raise
+        finally:
+            _left_files_at = time.monotonic()
+            if (pipe or asked) and not _is_back(tells):
+                raise RuntimeError(f"{trouble}The Field has not come back from its file mode. Ask the human: {HUMAN_STEPS['field_stuck']}")
     finally:
         _device_lock.release()
+
+
+def _read_slots(cfg: Config, job: Job | None, wanted: list[str], fetch: bool = True) -> dict[str, Any]:
+    """Read off the Field which sounds these slots hold, and return the library with that in it. With fetch, sounds it does not
+    have yet come into it, also those the human has saved in folders on the Field; what one visit does not allow waits for the
+    next, or for the next call."""
+    left = list(wanted)
+    for _ in range(3):
+        with _files(cfg, job) as files, OWN_FILES:
+            known = LB.load(HOME)
+            left = LB.look(HOME, known, files, left, fetch)
+            if fetch and not left:
+                LB.fetch_own(HOME, known, files)
+            LB.save(HOME, known)
+        if not left:
+            break
+        jobs_check(_cancel(job))
+    update_state(turned={place: {} for place in wanted})            # that is in what was read
+    return known
+
+
+@contextlib.contextmanager
+def _sound_put_back(cfg: Config, job: Job | None):
+    """Select the sound the bridge last had the Field on again when the block is over, where it may select one."""
+    before = read_state()
+    try:
+        yield
+    finally:
+        if cfg.allows("sound_select") and before.get("mode") and before.get(f"{before['mode']}_slot"):
+            with contextlib.suppress(OSError, RuntimeError), _device(cfg, job) as f:         # when the Field is gone, the slots' errors say so
+                _load(f, before["mode"], int(before[f"{before['mode']}_slot"]))
 
 
 def _load(f: Field, kind: str, slot: int | None = None) -> None:
@@ -281,7 +415,7 @@ def _run_or_job(kind: str, name: str, expected_seconds: float, wait: bool | None
     """Run `work(job)` inline when it fits in a tool call, else on a background job. wait=True forces inline
     (the caller accepts the client's timeout), wait=False forces a job, None decides by expected length."""
     if wait is True or (wait is None and expected_seconds <= SYNC_LIMIT):
-        return work(None)
+        return JOBS.run(kind, name, expected_seconds, work)
     job = JOBS.start(new_id(f"job-{name}"), kind, name, expected_seconds, work)
     return {"job_id": job.id, "status": "running", "kind": kind, "expected_seconds": round(expected_seconds, 1),
             "note": f"about {expected_seconds:.0f} s of work, longer than a chat tool call allows, so it runs in the background: poll job_status(\"{job.id}\") every few seconds until status is done; its result is exactly what a direct call returns. cancel_job stops it and releases the notes."}
@@ -337,7 +471,7 @@ def _ask_the_field(cfg: Config, midi: str | None, audio: dict[str, Any] | None) 
     for it."""
     if not midi:
         return {}
-    if not _device_lock.acquire(blocking=False):
+    if not _device_lock.acquire():
         return {"busy": True}
     try:
         with _field(cfg, audio) as f:
@@ -355,7 +489,7 @@ def _ask_the_field(cfg: Config, midi: str | None, audio: dict[str, Any] | None) 
 
 @mcp.tool(annotations=RO)
 def get_status() -> dict[str, Any]:
-    """Connection state of the OP-1 field, its firmware, tempo and selected tape track as it tells them, bridge mode and constraints, current session, staged presets, and how much is known about the sounds. Call this first."""
+    """Connection state of the OP-1 field, its firmware, tempo and selected tape track as it tells them, bridge mode and constraints, current session, and how much is known about the sounds. Call this first."""
     cfg = _cfg()
     midi = find_midi_output(); audio = find_audio_input()
     told = _ask_the_field(cfg, midi, audio)
@@ -366,7 +500,7 @@ def get_status() -> dict[str, Any]:
         "field": {"midi_port": midi, "audio_device": audio and audio["name"], "usb_audio_channels": audio and audio["inputs"],
                   "usb_layout": usb_layout(audio["inputs"]) if audio else None, "midi_channel": cfg.midi_channel, "firmware": told.get("firmware"),
                   "tape_track": told.get("tape_track"),
-                  "connected": bool(midi and audio), "hint": None if (midi and audio) else "no OP-1 MIDI port and audio device on this computer: connect the Field over USB-C in normal mode (the bridge only uses disk mode for install_presets)"},
+                  "connected": bool(midi and audio), "hint": None if (midi and audio) else _shows_files() or "no OP-1 MIDI port and audio device on this computer: connect the Field over USB-C and leave it in normal mode"},
         "mode": cfg.mode,
         "field_state": read_state(),
         "field_state_note": ("the tempo was read off the Field's own clock just now; " if told.get("tempo_bpm") else "")
@@ -375,11 +509,9 @@ def get_status() -> dict[str, Any]:
         "jobs_running": [j.snapshot() for j in JOBS.running()],
         "session": cfg.current_session, "takes": takes[-20:], "seeds": seeds[-20:],
         "samples": _list_samples(d)[-20:],
-        "staged_presets": P.staged_presets(HOME),
         "sounds": _sounds_known(),
         "latency_ms": cfg.latency_ms,
         "notes_for_human": _human(audio, told),
-        "judge": {"mode": cfg.judge, "active": JU.active_judge(), "note": "who ranks the rolls of sound_search: Jev when enabled (op-bridge judge auto|local|jev), else local rules"},
         "listeners": {"local": {k: v for k, v in LI.status(HOME).items() if k in ("available", "reason", "setup", "note")},
                       "gemini": {**{k: v for k, v in LI.status(HOME, "gemini").items() if k in ("configured", "reason", "default_model", "models")},
                                  "passed_our_test": {q.name: models for q in (HE.SOUND, HE.KIT) if (models := HE.proven(HOME, q))}}},
@@ -390,11 +522,11 @@ def get_status() -> dict[str, Any]:
 
 
 def _sounds_known() -> dict[str, Any]:
-    """How much the bridge knows about the sounds in the slots, for the status: sounds() has the rest."""
-    known = CA.load(HOME)
-    held = {place: CA.card_in(known, place) for place in CA.places(known)}
-    return {"known": sum(card is not None for card, _ in held.values()), "in_doubt": [place for place, (_, there) in held.items() if there.get("doubt")],
-            "older_notes_waiting": list(known["notes_by_slot"]), "see": "sounds()"}
+    """How much the bridge knows about the sounds, for the status: sounds() has the rest."""
+    known = LB.load(HOME)
+    read = [there["at"] for there in known["slots"].values()]
+    return {"in_library": {kind: len(LB.in_library(known, kind)) for kind in LB.KINDS}, "library_folder": LB.folder(HOME),
+            "slots_last_read": min(read) if len(read) == 16 else f"{len(read)} of 16 slots ever: soundcheck() reads them", "see": "sounds()"}
 
 
 def _list_samples(session_d: str) -> list[dict[str, Any]]:
@@ -445,16 +577,14 @@ SAMPLING_STEPS: dict[str, str] = {
 HUMAN_STEPS: dict[str, str] = {
     "arm_recording": "Needed only where the bridge cannot start a recording itself, which takes firmware 1.7.6 and the Field's clock (sync_mode). In tape mode, choose the track with T1-T4, move to where the take should start, then hold shift and press record to arm. The first incoming note starts recording. (Pressing play on an armed track gives a count-in first, if COUNT IN is on under shift + COM, T1, system; the bridge does not need that.) The bridge stops the tape when the take ends.",
     "select_track": "Press tape, then T1, T2, T3 or T4. The live synth or drum is heard and recorded on that track.",
-    "disk_mode": "Hold shift and press COM (the output key), keep holding shift and press T4. The Field mounts as a disk named OP-1 on the computer. The bridge sends no MIDI and captures no audio while the disk is mounted (whether the Field keeps them alive in disk mode is unverified).",
-    "stuck_after_disk_mode": "The disk is ejected, so this is safe: unplug the USB cable and wait half a minute. If the Field still shows 'scanning usb disk', switch it off with the power switch on its side, wait five seconds and switch it on again. Do not hold COM meanwhile and choose no reset, which would erase the tapes. Afterwards look whether the new sounds are there; if not, install them again.",
-    "exit_disk_mode": "After the computer ejects the disk, hold shift and press COM to return to normal mode.",
+    "open_files": "Hold shift and press COM (the output key), then press T4 without shift: the Field shows its connect screen, and the bridge can read its sounds. Then call the tool again; the Field goes back by itself. The bridge does this alone from firmware 1.7.3 on, so by hand it is needed only when that fails.",
+    "field_stuck": "Unplug the USB cable, switch the Field off with the power switch on its side, wait five seconds, switch it on and plug it in again. Do not hold COM meanwhile and choose no reset, which would erase the tapes. Then look whether tapes and sounds are there.",
     "usb_audio_mode": "Hold shift and press COM, press T1 for system settings, select system with the blue encoder, USB MODE with ochre, and turn orange to 10CH (main stereo plus tape tracks 1-4).",
     "usb_noise": "If a hum or whine comes in over the USB cable, hold shift and press COM, then press the orange encoder: it toggles USB charging, and the manual says switching it off can remove noise from USB. The Field then runs on its battery.",
     "midi_settings": "Hold shift and press COM, press T1, select midi. Set the MIDI channel (the bridge uses channel %d), clock to out or both (the bridge reads the tempo off it), notes to both (the bridge plays them, and the sequencers' notes come back), other to both. The monitor entry shows incoming MIDI.",
     "ctrl_mode": "Hold shift and press COM, press T2. The Field becomes a MIDI controller: keys send notes, encoders send CCs. Holding shift, blue sets the MIDI channel, ochre relative or absolute encoders, gray the octave. Press shift and COM again to leave.",
     "load_preset": "In synth or drum mode hold shift and press a key 1-8, pick the engine with the blue encoder and the preset with ochre, press the key again to confirm.",
     "save_preset": "Hold the sound key 1-8 for two seconds to save a snapshot of the current sound. The file lands in the snapshot folder, named by the Field's internal date (manual page 10); shift + 1-8 opens the browser to find it.",
-    "teach_engine": "Shows the bridge how far the encoders of an engine go, so that it can set them in new presets. In synth mode load a sound of that engine (shift + a key 1-8, blue encoder), press T1, turn all four encoders fully down and hold the sound key for two seconds: that saves a snapshot. Turn all four fully up and hold the key again. T3 does the same for the sound's effect and T4 for its LFO, and one pair of snapshots can cover all three pages. When the engines you want are done, enter disk mode and let the model call learn_engines.",
     "tape_style": "Hold shift and press tape to open the tape browser. Turn ochre to the tape and blue to its style: studio 4-track (15 inches per second, cleanest), vintage 4-track (7 1/2), porta 4-track (3 3/4, cassette) or disk mini. Tapping an encoder acts on the tape: blue renames it, ochre loads it, gray makes a new one, orange erases or deletes it, so leave orange alone unless the tape may go. Each style colours the recordings in its own way, so choose it before the first take.",
     "tape_undo": "Press tape, then hold the tape key and press the left arrow to undo the last tape recording or edit; tape + right arrow redoes it. Ask for it when a take went onto the wrong track or over something worth keeping.",
     "tape_edit": "In tape mode pick the track with T1-T4 and move the playhead with the arrow keys (shift + arrow jumps between beat markers; shift + stop sets the tape grid from 1 bar down to 8ths). Lift takes the take under the playhead off the tape into memory (and so erases it there), drop puts the last lifted take down at the playhead; the split key (scissors) cuts a take at the playhead, and shift + split joins two nearby takes on a track. Shift + blue encoder slides a take along the tape. Tape + left arrow undoes a mistake.",
@@ -467,7 +597,7 @@ HUMAN_STEPS: dict[str, str] = {
     "enable_endless": "Press drum (or synth), choose the sound, then hold shift and press the sequencer key, pick endless with the blue encoder and confirm. The sequencer key toggles it on and off. Set the note value with the blue encoder on the endless screen before entering steps.",
     "input_to_tape": "Verified 2026-09-28. Hold shift and press the input (mic) key and choose usb audio with the blue encoder; press tape and pick the track with T1-T4; press the input key while in tape mode so the external audio is on (in tape mode the key routes external audio to the mix and tape; from the input screen or synth mode it only feeds the vocoder and sampler); set the gain with orange. The model then records with stream_to_tape. Before firmware 1.7.6 start the recording by hand: move to where it should begin, hold record and press play, let the model call stream_to_tape(start='now') at once, and press stop at the end. Press the input key again afterwards to switch the external audio off.",
     "toggle_effect": "With the sound loaded, press T3 to show its effect page; pressing T3 again toggles the effect on or off (the page dims when off). No MIDI message does this, and the bridge cannot tell whether an effect is on: if the FX encoders change nothing, ask for T3.",
-    "revert_preset": "From firmware 1.7.6 on revert_sound does this. By hand: with the changed sound loaded, hold shift and press the synth key (the waveform icon); for a drum sound hold shift and press the drum key. The Field discards every change to the active sound and reloads its saved preset. It only works for a sound that came from the preset library: a slot file the bridge installed is not in the library, so for those the human reloads the slot another way (pick it again from the library, or a disk-mode round with install_presets).",
+    "revert_preset": "From firmware 1.7.6 on revert_sound does this. By hand: with the changed sound loaded, hold shift and press the synth key (the waveform icon); for a drum sound hold shift and press the drum key. The Field discards every change to the active sound and reloads its saved preset. load_sounds puts any sound of the library back into the slot as well.",
 }
 HUMAN_STEPS.update(SAMPLING_STEPS)
 HUMAN_STEPS.update(SQ.HUMAN_STEPS)
@@ -476,7 +606,7 @@ HumanStepTopic = Literal[tuple(sorted(HUMAN_STEPS))]
 
 @mcp.tool(annotations=RO)
 def human_steps(topic: HumanStepTopic) -> str:
-    """Exact key presses for things only the human can do on the Field: arm a track, select a track, tape undo, editing, bouncing and tape tricks, disk mode, USB audio mode, MIDI settings, load or save a preset, sampling, setting up each sequencer, toggling an effect, the master EQ switches, reverting a preset, and more; the topics are this parameter's allowed values. In a client that shows forms, the tools that record to tape, install_presets and set_master_effect put their step to the human themselves."""
+    """Exact key presses for things only the human can do on the Field: arm a track, select a track, tape undo, editing, bouncing and tape tricks, USB audio mode, MIDI settings, load or save a preset, sampling, setting up each sequencer, toggling an effect, the master EQ switches, reverting a preset, and more; the topics are this parameter's allowed values. In a client that shows forms, the tools that record to tape, install_presets and set_master_effect put their step to the human themselves."""
     cfg = _cfg()
     if topic not in HUMAN_STEPS:   # unreachable over MCP, where the schema lists the topics; kept for Python callers
         return "unknown topic; known: " + ", ".join(sorted(HUMAN_STEPS))
@@ -499,11 +629,6 @@ class TapeReady(BaseModel):
 class InputReady(BaseModel):
     """Confirmation that the Field's USB input is on in tape mode and the tape is ready for the audio."""
     ready: bool = Param(description="the input is on usb audio and switched on in tape mode, and the tape is armed or recording as the message says")
-
-
-class DiskModeEntered(BaseModel):
-    """Confirmation that the Field is in disk mode."""
-    in_disk_mode: bool = Param(description="the Field shows disk mode and a disk named OP-1 has appeared on the computer")
 
 
 class MasterEffectChoice(BaseModel):
@@ -618,7 +743,7 @@ def _ask_input_ready(start: str, wav_path: str | None, text: str | None, voice: 
         seconds = _check_input(_cfg(), start, wav_path, text, voice, rate)
         if start == "record":
             reel = _reel(_cfg())                # raises while the Field is busy, as the call itself will
-        return not seconds or not reel.by_hand and _tape_problems(_cfg(), seconds + 0.1, None, bar)
+        return not seconds or not reel.by_hand and _tape_problems(_cfg(), seconds + 0.3, None, bar)
     if not _can_ask(ctx) or _refused(check):
         return None
     if start == "play":
@@ -628,13 +753,6 @@ def _ask_input_ready(start: str, wav_path: str | None, text: str | None, voice: 
     else:
         tail = " Hold record and press play so the tape is recording, then confirm: the audio streams at once."
     return Elicit("Audio from the computer is ready for the tape. " + HUMAN_STEPS["input_to_tape"] + tail, InputReady)
-
-
-def _ask_disk_mode(ctx: Context) -> Elicit[DiskModeEntered] | None:
-    if not _can_ask(ctx) or P.find_field_volume() is not None or not P.staged_presets(HOME) or _refused(lambda: _unfit_to_install(_cfg())):
-        return None
-    return Elicit("Staged presets are ready to install. " + HUMAN_STEPS["disk_mode"]
-                  + " Confirm once the OP-1 disk has appeared, or decline to leave the presets staged.", DiskModeEntered)
 
 
 def _ask_master_effect(fx_type: str | None, knobs: dict[str, float], ctx: Context) -> Elicit[MasterEffectChoice] | None:
@@ -760,25 +878,25 @@ def _on_tape(f: Field, reel: Reel, bar: int):
         raise (Cancelled if cancelled else RuntimeError)(". ".join(["cancelled" if cancelled else str(e), *said])) from e
 
 
-def _found_on_tape(f: Field, job: Job | None, take: Recording, start: int, place: T.Place, over: str | None) -> dict[str, Any]:
+def _found_on_tape(f: Field, job: Job | None, take: Recording, start: int, place: T.Place, over: str | None, pair: tuple[int, int] | None = None) -> dict[str, Any]:
     """Whether a part that was recorded is on the tape. It is recorded whatever comes out here, so nothing may hide that. `over`
     says why the tape does not tell, if it does not."""
     if over:
         return {"found": None, "hint": f"{over}, so what the tape plays does not tell: ask the human to listen"}
     _stage(job, "listening to the tape")
     try:
-        return T.check_take(f, take, start, place)
+        return T.check_take(f, take, start, place, pair)
     except Exception as e:
         return {"found": None, "hint": f"the tape could not be played back to look ({e}). The part was recorded: ask the human to listen before you record it again"}
 
 
 @mcp.tool(annotations=RO)
 def list_engines() -> dict[str, Any]:
-    """Synth engines, effects and LFOs with what each of the four encoders does. from_this_field lists what this Field's own files hold so far: the presets known per engine, any of which author_synth_preset can start from, and the effect and LFO types it can write (learn_engines adds to them)."""
-    seen = P.read_catalog(CATALOG)
-    return {**knowledge.engines_catalog(),
-            "from_this_field": {"synth": {engine: sorted({e["name"] for e in entry["examples"]}) for engine, entry in sorted(seen["synth"].items())},
-                                "fx": sorted(seen["fx"]), "lfo": sorted(seen["lfo"])}}
+    """Synth engines, effects and LFOs with what each of the four encoders does. to_start_from names the sounds of the library by engine, any of which author_synth_preset can make another from; can_be_set_up says which effects and LFOs it can give a sound."""
+    by_engine: dict[str, list[str]] = {}
+    for card in LB.in_library(LB.load(HOME), "synth"):
+        by_engine.setdefault(card["engine"], []).append(card["id"])
+    return {**knowledge.engines_catalog(), "to_start_from": dict(sorted(by_engine.items())), "can_be_set_up": {block: list(types) for block, types in P.START.items()}}
 
 
 @mcp.tool(annotations=RO)
@@ -805,77 +923,83 @@ def set_constraints(changes: Annotated[dict[str, Any], Param(description="constr
 
 # ------------------------------------------------------------------ sounds
 
+def _about(known: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
+    """What it takes to choose a sound, and nothing else: the human's words first."""
+    file, check, fx = card["file"], card.get("check"), card["file"].get("fx") or {}
+    heard = _heard(card["heard"]) if card.get("heard") else {}
+    out = {"human": LB.newest(card, "said"), "human_of_another_version": None if card.get("said") else next((words for v in LB.versions(known, card) if (words := LB.newest(v, "said"))), None),
+           "a_model_heard": f"{heard['family']}, {', '.join(heard['character'])}, like {heard['resembles']}; for {', '.join(heard['good_for'])}" if heard.get("believe_it") == ONE_OPINION else None,
+           "measured": SC.facts(check) if check else None, "agents_noted": LB.newest(card, "noted"), "play_mode": file.get("play_mode") if file.get("play_mode") != "poly" and not check else None,
+           "effect": fx["type"] + ("" if fx["on"] else " (off)") if fx.get("type") else None}
+    km = _map_of(known, card) if card["kind"] == "drum" else None
+    if km:
+        heard = _heard_kit(km)
+        out.update({"keys": _roles(km), "a_model_heard": heard["kit"] if heard.get("believe_it") == ONE_OPINION else None})
+    return {k: v for k, v in out.items() if v is not None}
+
+
 def _row(known: dict[str, Any], place: str) -> dict[str, Any]:
-    """One slot in the table of all sounds: what it takes to choose, and nothing else."""
-    kind, slot = place.split()
-    card, there = CA.card_in(known, place)
-    row: dict[str, Any] = {"sound": f"{CA.name_of(card)} ({card['engine'] or 'engine unknown'})" if card else None, "state": CA.evidence(there), "doubt": there.get("doubt"),
-                           "turned_by_the_bridge": _turned(place)}
-    if card:
-        file = card.get("file") or {}
-        fx = file.get("fx") or {}
-        check = card.get("check")
-        heard = _heard(card["heard"]) if card.get("heard") else {}
-        row.update({"human": CA.newest(card, "said"), "a_model": f"{heard['family']}, {', '.join(heard['character'])}, like {heard['resembles']}; for {', '.join(heard['good_for'])}" if heard.get("believe_it") == ONE_OPINION else None, "measured": SC.facts(check) if check else "nothing yet: soundcheck()" if kind == "synth" else None, "pilot": CA.newest(card, "noted"),
-                    "play_mode": file.get("play_mode") if file.get("play_mode") != "poly" and not check else None,
-                    "effect": fx["type"] + ("" if fx["on"] else " (off)") if fx.get("type") else None,
-                    "human_of_another_version": next((words for v in CA.versions(known, card) if (words := CA.newest(v, "said"))), None)})
-    if kind == "drum":
-        km, _, doubt = _kit_map(int(slot), known)
-        row["keys"] = _roles(km) if km and not doubt else f"not known: soundcheck([\"{place}\"]) listens to them"
-        heard = _heard_kit(km) if km and not doubt else {}
-        row["a_model"] = heard["kit"] if heard.get("believe_it") == ONE_OPINION else None
-        row["doubt"] = row["doubt"] or doubt
-    waiting = known["notes_by_slot"].get(place)
-    if waiting:
-        row["said_of_the_slot"] = [f"{n['text']} (written on {str(n['at'])[:10]}, maybe of another sound: ask the human)" for n in waiting]
+    """One slot in the table of all sounds."""
+    card, there = LB.card_in(known, place)
+    if card is None:
+        return {"sound": None, "hint": there.get("error") or "empty, or not read yet: soundcheck() reads what the slots hold"}
+    about = _about(known, card)
+    if "measured" not in about and card["kind"] == "synth" or "keys" not in about and card["kind"] == "drum":
+        about["not_heard_yet"] = f"soundcheck([\"{place}\"]) listens to it"
+    own = (read_state().get("owed") or {}).get(place)
+    row = {"sound": card["id"] or card["name"], "engine": card["engine"], **_variant(known, card), "read": there["at"][:16], "turned_since": _turned(place), **about,
+           "borrowed": own and f"it is lent to a soundcheck or a sound_search. When none is running, the bridge was cut short: load_sounds({{\"{place}\": \"{own}\"}}) puts its own sound back"}
     return {k: v for k, v in row.items() if v is not None}
+
+
+def _variant(known: dict[str, Any], card: dict[str, Any]) -> dict[str, Any]:
+    """Of which sound of the library this is a variant, and what is different, {} when it is one itself."""
+    if card["id"]:
+        return {}
+    root, differs = LB.origin_of(known, card), card.get("changes") or []
+    return {"variant_of": root["id"], "changed": differs if len(differs) <= 6 else f"{len(differs)} settings", "keep_it": "keep_sound puts it into the library under a name of its own"} if root is not card \
+        else {"not_in_library": "soundcheck() fetches it"}
 
 
 def _page(known: dict[str, Any], card: dict[str, Any], place: str | None) -> dict[str, Any]:
     """Everything the bridge knows about one sound."""
-    there, file = known["slots"].get(place, {}) if place else {}, card.get("file") or {}
-    out: dict[str, Any] = {"sound": CA.name_of(card), "engine": card["engine"], "slot": place or "in none", "state": CA.evidence(there) if place else None, "doubt": there.get("doubt"),
-                           "turned_by_the_bridge": _turned(place) if place else None, "human": card.get("said"), "pilot": card.get("noted")}
-    check = card.get("check")
+    file, check = card["file"], card.get("check")
+    out: dict[str, Any] = {"sound": card["id"] or card["name"], "engine": card["engine"], **_variant(known, card), "in_slots": LB.slots_of(known, card), "came_from": card.get("origin"),
+                           "turned_since": _turned(place) if place else None, "human": card.get("said"), "agents_noted": card.get("noted")}
     if check:
         out["how_to_write"] = SC.rules(check)
         out["measured"] = {k: v for k, v in check.items() if k not in ("print", "slot")}
         out["recording"] = f"check-{card['key']}"
     if card.get("heard"):
         out["a_model_heard"] = _heard(card["heard"])
-    if file:
-        fx = file["fx"]
-        out["file"] = {k: v for k, v in file.items() if k not in ("knobs", "adsr", "fx")}
-        out["effect"] = {**fx, "character": FX.EFFECTS.get(fx["type"], {}).get("character"), "units": "file values, 0 to 32767 (a few knobs go negative): divide by 258 for the 0-127 of set_effect"}
-    if place and place.startswith("drum"):
-        slot = int(place[-1])
-        out["doubt"], out["kit"] = out["doubt"] or _kit_map(slot, known)[2], _kit_page(slot, known)
-    out["other_versions"] = [{"slot": next((p for p, s in known["slots"].items() if s["key"] == v["key"]), None), "last_seen": v["seen"][-1], "human": CA.newest(v, "said")} for v in CA.versions(known, card)]
-    out["old_audit"] = card.get("old_audit")
+    fx = file["fx"]
+    out["file"] = {k: v for k, v in file.items() if k not in ("knobs", "adsr", "fx")}
+    out["effect"] = {**fx, "character": FX.EFFECTS.get(fx["type"], {}).get("character"), "units": "file values, 0 to 32767 (a few knobs go negative): divide by 258 for the 0-127 of set_effect"}
+    if card["kind"] == "drum":
+        out["kit"] = _kit_page(_map_of(known, card))
+    out["other_versions"] = [{"sound": LB.called(v), "in_slots": LB.slots_of(known, v), "human": LB.newest(v, "said")} for v in LB.versions(known, card)]
     return {k: v for k, v in out.items() if v not in (None, [], {})}
 
 
-def _kit_page(slot: int, known: dict[str, Any]) -> dict[str, Any]:
-    """What is known of every key of the kit in a drum slot, {} when it was never mapped."""
-    km, source, _ = _kit_map(slot, known)
+def _kit_page(km: KT.KitMap | None) -> dict[str, Any]:
+    """What is known of every key of a kit, {} when it was never listened to."""
     if km is None:
         return {}
-    recording = {"recording": f"check-{km.stem}"} if os.path.exists(CA.audio(HOME, km.stem)) else {}
+    recording = {"recording": f"check-{km.stem}"} if os.path.exists(LB.audio(HOME, km.stem)) else {}
     keys = {str(m): {"field_name": k.field_name, "label": k.label, "notes": k.notes, "source": k.source, **({"a_model_heard": f"{h['label']}: {h['words']}"} if (h := k.extra.get("heard")) else {}),
-                     **({"pilot": k.extra["pilot"]} if k.extra.get("pilot") else {})}
+                     **({"agents_noted": k.extra["pilot"]} if k.extra.get("pilot") else {})}
             for m, k in sorted(km.keys.items())}
     heard = _heard_kit(km)
-    return {"map_from": source, **({"a_model_heard": heard} if heard else {}), "roles": km.roles, "keys": keys, **recording}
+    return {**({"a_model_heard": heard} if heard else {}), "roles": km.roles, "keys": keys, **recording}
 
 
 def _turned(place: str) -> str | None:
-    """What the bridge has turned on the sound in a slot since it was loaded, in words."""
+    """What the bridge has turned on the sound in a slot since that was read or loaded, in words."""
     knobs = (read_state().get("turned") or {}).get(place)
     if not knobs:
         return None
     said = ["everything, by randomizing it"] if knobs.get("randomized") else []
-    said += [f"octave {n:+d}" if name == "octave" else f"{name} to {n}" for name, n in knobs.items() if name != "randomized" and n != 0 or name not in ("octave", "randomized")]
+    said += [f"{name} to {n}" for name, n in knobs.items() if name != "randomized"]
     return ", ".join(said) or None
 
 
@@ -884,60 +1008,171 @@ def _split(place: str) -> tuple[str, int]:
     return kind, int(slot)
 
 
+def _place(slot: str) -> str:
+    """A slot as the tools are told it, "synth 3", in the one way it is written."""
+    place = " ".join(slot.lower().split())
+    if place not in LB.places():
+        raise ValueError(f"{slot!r} is no sound slot; name them like \"synth 3\" or \"drum 2\"")
+    return place
+
+
+def _which(known: dict[str, Any], sound: str, kind: str | None = None) -> tuple[dict[str, Any], str | None]:
+    """The card of a sound named by its slot ("synth 3") or by what it is called, and the slot in the first case."""
+    place = " ".join(sound.lower().split())
+    if place not in LB.places():
+        return LB.find(known, sound, kind), None
+    card = LB.card_in(known, place)[0]
+    if card is None:
+        raise ValueError(f"nobody has read yet what {place} holds: soundcheck([\"{place}\"]) does")
+    return card, place
+
+
+SHOWN = 25          # sounds a search describes in full
+
+
 @mcp.tool(annotations=RO)
-def sounds(kind: Kind | None = None, slot: Slot | None = None, name: str | None = None) -> dict[str, Any]:
-    """The Field's sounds, to choose from. Without a slot or a name: every slot in one table, with what the human said about its sound first, then what a soundcheck measured (chords or one note at a time, how fast it speaks, how long it rings, where on the keyboard it is good, dark or bright there), its effect, and for a kit which key is the kick, the snare and so on. With kind and slot, or a name: everything about that sound: how to write for it, for a kit every key by name (a pattern for that slot finds them by itself). state says how the bridge knows what the slot holds; doubt, why it may be another sound by now. in_browser are sounds the human can load into any slot (shift + 1-8, folder snapshot). The human's words outrank everything else here."""
-    known = CA.load(HOME)
-    if slot is not None or name is not None:
-        if slot is not None and kind is None:
-            raise ValueError("say which kind of slot: synth or drum")
-        place = f"{kind} {slot}" if slot is not None else None
-        card = CA.card_in(known, place)[0] if place else next(iter(CA.named(known, name, kind)), None)
-        if card is None and place is None:
-            return {"sound": None, "hint": f"no copy of the Field's disk has shown a sound called {name!r}"}
-        if card is None:                # a kit may be mapped before any copy of the disk has shown it
-            kit = _kit_page(slot, known) if kind == "drum" else {}
-            return {**_row(known, place), **({"kit": kit} if kit else {})}
-        return _page(known, card, place or next((p for p, s in known["slots"].items() if s["key"] == card["key"]), None))
-    newest = max((s["at"] for c in known["cards"].values() for s in c["seen"] if s["where"] == "snapshot"), default=None)
-    out: dict[str, Any] = {"slots": {place: _row(known, place) for place in CA.places(known, kind)},
-                           "in_browser": sorted({f"{CA.name_of(c)} ({c['engine']})" for c in known["cards"].values() if c["kind"] == (kind or "synth") and any(s["where"] == "snapshot" and s["at"] == newest for s in c["seen"])}),
-                           "staged": P.staged_presets(HOME)}
+def sounds(name: Annotated[str | None, Param(description='everything about one sound: its slot like "synth 3", or its name in the library')] = None,
+           find: Annotated[str | None, Param(description='search the library: words for the sound, an engine, an effect, like "warm bass" or "dimension"')] = None, kind: Kind | None = None) -> dict[str, Any]:
+    """The sounds there are, to choose from. Without a name or words: what each slot holds, and the library, which is every sound load_sounds can put into any slot, in one line each. With find: the sounds of the library that the words fit, with all it takes to choose. With name: everything about that sound: how to write for it, what was measured and heard, and for a kit every key by name (a pattern for its slot finds them by itself). What the human said comes first and outranks the rest; then come the words of a model that listened, and what a soundcheck measured (chords or one note at a time, how fast it speaks, how long it rings, where on the keyboard it is good). A sound of the library that nobody has listened to is known by its name and engine only: soundcheck(sounds=[...]) listens to it. read says when a slot was last read off the Field; the human may have loaded another sound since, which soundcheck() finds out."""
+    known = LB.load(HOME)
+    if name:
+        card, place = _which(known, name, kind)
+        return _page(known, card, place)
+    if find:
+        said_of = {c["key"]: _about(known, c) for c in LB.in_library(known, kind)}
+        hits, found = LB.matching(known, find, said_of, kind), {}
+        for c in hits[:SHOWN]:
+            found.setdefault(c["kind"], {})[c["id"]] = {"engine": c["engine"], "in_slots": LB.slots_of(known, c), **said_of[c["key"]]}
+        return {"found": found, **({"more": f"{len(hits) - SHOWN} others: use more words, or kind"} if len(hits) > SHOWN else {}), **({} if hits else {"hint": "nothing in the library is described so. sounds() lists it all"})}
+
+    def line(card: dict[str, Any]) -> str:
+        about = _about(known, card)
+        words = [w for w in (about.get("human"), about.get("human_of_another_version"), about.get("a_model_heard"), about.get("measured")) if w][:1] or ["nobody has listened to it yet"]
+        return f"{card['engine']}: {words[0]}"
+    cards = LB.in_library(known, kind)
+    out = {"slots": {place: _row(known, place) for place in LB.places(kind)},
+           "library": {k: lines for k in LB.KINDS if (lines := {c["id"]: line(c) for c in cards if c["kind"] == k and not c.get("aside")})},
+           "set_aside": {c["id"]: f"{c['name']} as it was {c['origin']}" for c in cards if c.get("aside")},
+           "files_that_cannot_be_read": {f: about["error"] for f, about in known["files"].items() if "error" in about}}
     return {k: v for k, v in out.items() if v}
 
 
 @mcp.tool(annotations=RW)
-def describe_sound(kind: Kind, slot: Slot, words: str | None = None, by_human: Annotated[bool, Param(description="false for your own impression, which is shown as yours")] = True,
-                   is_now: Annotated[str | None, Param(description="the name of the sound in the slot, when the human has loaded another one")] = None,
-                   note_fits: Annotated[bool | None, Param(description="the human's answer about the older note sounds() shows for this slot: true puts it on the sound that is there now (in your `words`, if you give some), false lets it go")] = None) -> dict[str, Any]:
-    """Keep words about the sound in a slot. They stay with the sound, also when it moves to another slot: what the human said, as they said it, or with by_human=false what you noticed. Refused while the bridge is not sure which sound the slot holds, so that words do not end up on the wrong one."""
-    place = f"{kind} {slot}"
+def describe_sound(sound: Annotated[str, Param(description='its slot like "synth 3", or its name in the library')], words: str,
+                   by_human: Annotated[bool, Param(description="false for your own impression, which is shown as yours")] = True, kind: Kind | None = None) -> dict[str, Any]:
+    """Keep words about a sound: what the human said, as they said it, or with by_human=false what you noticed. They stay with the sound, whatever slot it is in, and the human's come before everything else that is known of it."""
     with OWN_FILES:
-        known = CA.load(HOME)
-        if is_now:
-            CA.tell(known, place, is_now)
-        if note_fits is not None:
-            CA.settle(known, place, note_fits, words)
-        if words and not note_fits:
-            CA.say(known, place, words, by_human)
-        CA.save(HOME, known)
-        if is_now:
-            update_state(turned={place: {}})            # freshly loaded, as it was saved
-    return {place: _row(known, place)}
+        known = LB.load(HOME)
+        card, place = _which(known, sound, kind)
+        LB.say(card, words, by_human)
+        LB.save(HOME, known)
+    return {"sound": LB.called(card), **_about(known, card), **({"note": f"these words go with the sound as it is in {place} now; keep_sound gives it a name of its own"} if not card["id"] else {})}
+
+
+@mcp.tool(annotations=OVERWRITES)
+def load_sounds(sounds: Annotated[dict[str, str], Param(description='slot to sound, like {"synth 3": "low end", "drum 2": "vinyl"}: up to all sixteen at once')], wait: bool | None = None) -> dict[str, Any]:
+    """Put sounds of the library into slots of the Field, with nobody at the device: this is how a song gets the sounds it needs. sounds() lists the library. The Field shows its connect screen for some seconds and is silent; then the new sounds are there under their names, and are read back to make sure. What a slot held before is in the library first, also with every knob the human had turned, so loading `before` undoes it. Load what a song needs in one call before its first take, not in the middle. Slots the human keeps are refused."""
+    cfg, known = _cfg(), LB.load(HOME)
+    wanted: dict[str, dict[str, Any]] = {}
+    for slot, name in sounds.items():
+        place = _place(slot)
+        cfg.check_slot(*_split(place), "sound_design")
+        wanted[place] = LB.find(known, name, _split(place)[0])
+    if not wanted:
+        raise ValueError("name at least one slot and the sound for it")
+
+    def work(job):
+        done = _load_sounds(cfg, job, wanted)
+        for place in (read_state().get("owed") or {}).keys() & wanted.keys():
+            _owe(place, None)
+        LB.tidy(HOME, [there["before"] for there in done["loaded"].values()])
+        return done
+    return _run_or_job("load_sounds", "load", 9.0 + sum(4.5 if p.startswith("drum") else 2.0 for p in wanted), wait, work)
+
+
+def _load_sounds(cfg: Config, job: Job | None, wanted: dict[str, dict[str, Any]], aside: bool = True, lent: bool = False) -> dict[str, Any]:
+    """Put sounds into slots, as many in one visit as it allows, and read back what the slots hold then. aside=False when what they
+    held is not worth keeping, `lent` when they are to get that back."""
+    before: dict[str, str | None] = {}
+    left = list(wanted)
+    try:
+        while left:
+            jobs_check(_cancel(job))
+            _stage(job, f"loading, {len(left)} to go")
+            with _files(cfg, job) as files, OWN_FILES:
+                known = LB.load(HOME)
+                now, left = LB.make_room(HOME, known, files, left, wanted, aside)
+                LB.save(HOME, known)                # what they held is safe before anything is replaced
+                before.update(now)
+                for place in now if lent else ():
+                    _owe(place, now[place])
+                for place in now:
+                    LB.put(HOME, known, files, place, wanted[place])
+                    LB.save(HOME, known)
+        _stage(job, "reading back")
+        known = _read_slots(cfg, job, list(wanted), fetch=False)
+    except (OSError, RuntimeError, ValueError, Cancelled) as e:
+        if before:
+            raise type(e)(f"{e} Some of the slots may have their new sounds already. What they held is in the library: {before}") from e
+        raise
+    out: dict[str, Any] = {}
+    for place, card in wanted.items():
+        there, about = LB.card_in(known, place)
+        if there and there["key"] == card["key"]:
+            out[place] = {"now": card["id"], "before": before[place]}
+        else:
+            why = about.get("error") or "the slot is empty" if not there else "the Field plays it as a plain sample, which it does when a setting is beyond what it knows" if there["engine"] != card["engine"] else f"the slot holds {LB.called(there)}"
+            out[place] = {"wanted": card["id"], "before": before[place], "problem": f"the Field did not take it as it is: {why}"}
+    return {"loaded": out, "next": "soundcheck() listens to the ones nobody has listened to, select_sound and set_parameters shape them, and load_sounds with `before` undoes this"}
+
+
+@mcp.tool(annotations=RW)
+def keep_sound(slot: Annotated[str, Param(description='like "synth 5"')], name: str, words: Annotated[str | None, Param(description="what the human said of it")] = None) -> dict[str, Any]:
+    """Save the sound in a slot as it is right now into the library, under a name: after set_parameters or randomize_sound made something worth keeping, or when the human has shaped a sound at the device. Every knob, the envelope, the effect and the LFO are in it, whoever turned them. Takes about four seconds, in which the Field is silent. The slot itself stays as it is; load_sounds puts the kept sound into any slot, there too, where revert_sound then comes back to it."""
+    cfg, place = _cfg(), _place(slot)
+    cfg.check_slot(*_split(place))
+    with _files(cfg) as files, OWN_FILES:
+        known = LB.load(HOME)
+        LB.look(HOME, known, files, [place], fetch=False)
+        card, there = LB.card_in(known, place)
+        if card is None:
+            raise ValueError(f"{place} is empty")
+        was = card["id"]
+        if not was:
+            card = LB.add(HOME, known, files.read(LB.entry_in(files, place).path), name, f"kept from {place}", card)
+        if words:
+            LB.say(card, words, True)
+        LB.save(HOME, known)
+    update_state(turned={place: {}})
+    return {"kept": not was, "sound": card["id"], "engine": card["engine"], **_about(known, card), **({"message": f"{place} holds {was} just as the library has it"} if was else {"next": f"load_sounds({{\"{place}\": \"{card['id']}\"}}) makes it the slot's own sound"})}
+
+
+@mcp.tool(annotations=OVERWRITES)
+def remove_sound(name: str, kind: Kind | None = None) -> dict[str, Any]:
+    """Take a sound that the bridge has made or kept (keep_sound, sound_search, the author tools, what load_sounds set aside) out of the library; its file goes into the folder "removed". What came from the Field or from the human stays, and what the human has said something about: they can take the file away themselves."""
+    _cfg().check("sound_design")
+    with OWN_FILES:
+        known = LB.load(HOME)
+        card = LB.find(known, name, kind)
+        if not LB.made_here(card) or card.get("said"):
+            raise PermissionError(f"{card['id']} is {'described by the human' if LB.made_here(card) else 'not of the bridge\'s making (' + str(card.get('origin')) + ')'}: the human can take the file away, {LB.file_of(HOME, card)}")
+        removed, to = card["id"], LB.remove(HOME, known, card)
+        LB.save(HOME, known)
+    return {"removed": removed, "kept_as": to}
 
 
 @mcp.tool(annotations=SETS)
 def select_sound(kind: Kind, slot: Slot) -> dict[str, Any]:
-    """Load a sound slot: kind synth or drum, slot 1-8 (program change). Live edits made over MIDI stay on a slot (a program change does not reload the saved preset) until revert_sound."""
+    """Select a sound slot: kind synth or drum, slot 1-8 (program change). Knobs turned over MIDI stay as they are on a slot (selecting it does not reload the saved preset) until revert_sound."""
     cfg = _cfg(); cfg.check_slot(kind, slot)
     with _device(cfg) as f:
         _load(f, kind, slot)
-    return {"loaded": f"{kind} {slot}", **_row(CA.load(HOME), f"{kind} {slot}")}
+    return {"loaded": f"{kind} {slot}", **_row(LB.load(HOME), f"{kind} {slot}")}
 
 
 @mcp.tool(annotations=SETS)
 def set_parameters(values: dict[str, CCValue]) -> dict[str, Any]:
-    """Turn encoders of the loaded sound by name, value 0-127. Names: engine1-4, attack, decay, sustain, release, fx1-4, lfo1-4, midi_lfo1-4 (the four inputs of an LFO of the midi type), tape_rec_level, metronome, or a CC number. octave is a step, not a value: each call with 64 or more goes one octave up and each below 64 one down, and nothing reads back where it stands. The Field keeps these until revert_sound (a program change does not reload the preset); sounds() shows what the bridge has turned."""
+    """Turn encoders of the loaded sound by name, value 0-127. Names: engine1-4, attack, decay, sustain, release, fx1-4, lfo1-4, midi_lfo1-4 (the four inputs of an LFO of the midi type), tape_rec_level, metronome, or a CC number. octave is a step, not a value: each call with 64 or more goes one octave up and each below 64 one down, and nothing reads back where it stands. The Field keeps these until revert_sound (a program change does not reload the preset); sounds() shows what the bridge has turned, and keep_sound saves the result."""
     cfg = _cfg()
     for k in values:
         group = cc_group(k)
@@ -962,11 +1197,11 @@ def set_parameters(values: dict[str, CCValue]) -> dict[str, Any]:
 
 @mcp.tool(annotations=OVERWRITES)
 def randomize_sound() -> str:
-    """Randomize the loaded patch (CC 62), like shift + drop on the device. Follow with audition to hear what you got. revert_sound brings the saved preset back, from firmware 1.7.6 on; before that only the human can. What the human turned and did not save is lost either way, so do not randomize a sound they set up unless they asked for it."""
+    """Randomize the loaded patch (CC 62), like shift + drop on the device. Follow with audition to hear what you got, and with keep_sound when it is worth keeping. revert_sound brings the saved preset back, from firmware 1.7.6 on; before that load_sounds does. What the human turned and did not save is lost either way, so do not randomize a sound they set up unless they asked for it."""
     cfg = _cfg(); cfg.check("sound_design")
     with _device(cfg) as f:
         f.cc("randomize", 127)
-    return "randomized the active patch; revert_sound brings the saved preset back"
+    return "randomized the active patch; keep_sound saves it, revert_sound brings the saved preset back"
 
 
 @mcp.tool(annotations=OVERWRITES)
@@ -985,7 +1220,7 @@ def revert_sound() -> dict[str, Any]:
 @mcp.tool(annotations=RW)
 def audition(pitches: list[str | int] = ["C4"], seconds: Seconds = 1.5, velocity: Velocity = 100, kind: Kind | None = None, slot: Slot | None = None) -> dict[str, Any]:
     """Play a note or chord on the loaded sound (or on kind and slot) while recording, and return level, brightness, attack and release measurements plus an id for view_spectrogram, hear_take and measure_take (the audition is saved as a take of kind audition). notes_heard is how far each pitch stands out in dB: 8 or more is heard, null means a louder note a semitone away hides it. Pitches are note names (C4 = 60) or MIDI numbers; on a drum kit they are a kit's roles (BD, SN ...) or the names on the Field's screen (F2 is the lowest key)."""
-    return _audition(_cfg(), None, pitches, seconds, velocity, kind, slot)
+    return _run_or_job("audition", "audition", seconds + 3.0, True, lambda job: _audition(_cfg(), job, pitches, seconds, velocity, kind, slot))
 
 
 SEQUENCER_ON = ("a sequencer is switched on, so what sounded was its notes and not the ones that were sent: ask the human to press the sequencer key "
@@ -1017,7 +1252,7 @@ def _audition(cfg: Config, job: Job | None, pitches: list[str | int], seconds: f
             time.sleep(0.3)
             if ear:
                 ear.wait()                  # there is one strike only, so what it sets off must not be missed
-            on, off = strike(f, rec, notes, velocity, seconds, _ring(seconds))
+            on, off = strike(f, rec, notes, velocity, seconds, _ring(seconds), cancel=_cancel(job))
         warning = {"warning": SEQUENCER_ON} if _played_by_itself(ear) else {}
     r = rec.stop()
     if r.live_pair is None:
@@ -1036,17 +1271,15 @@ def _audition(cfg: Config, job: Job | None, pitches: list[str | int], seconds: f
     }
     kept = _keep_take(cfg, r, new_id("aud"), {"kind": "audition", "pitches": [_key_label(sound, n) for n in notes], "velocity": velocity,
                                               "slot": f"{kind} {slot}" if slot is not None else None, "analysis": analysis})
-    place = f"synth {slot or loaded.get('synth_slot')}"
-    found = _recognised(place, r, on, notes[0]) if sound == "synth" and velocity == 100 and seconds >= 0.8 and not warning and notes == [_centre(CA.card_in(CA.load(HOME), place)[0])] else None
-    return {"heard": True, "id": kept["take_id"], **({"slot_holds": found[1]} if found else {}), **analysis, "wav": kept["wav"], **warning}
+    return {"heard": True, "id": kept["take_id"], **analysis, "wav": kept["wav"], **warning}
 
 
 # ------------------------------------------------------------------ soundcheck
 
 def _checked(place: str) -> dict[str, Any] | None:
-    """The card of the sound in a slot, when it has had a soundcheck and nothing speaks against it."""
-    card, there = CA.card_in(CA.load(HOME), place)
-    return card if card and card.get("check") and not there.get("doubt") else None
+    """The card of the sound in a slot, when it has had a soundcheck."""
+    card = LB.card_in(LB.load(HOME), place)[0]
+    return card if card and card.get("check") else None
 
 
 def _played(score: Score) -> list[tuple[float, float, int, int]]:
@@ -1061,9 +1294,9 @@ def _fit(score: Score, sound: tuple[str, int | None] | None = None) -> list[str]
     card = _checked(f"synth {slot}") if kind == "synth" else None
     turned = card and _turned(f"synth {slot}")
     if turned:
-        return [f"the bridge has turned {turned} on this sound, so its soundcheck does not tell any more what fits it: listen with audition"]
+        return [f"the bridge has turned {turned} on this sound since it was checked, so that does not tell any more what fits it: listen with audition, or soundcheck it again"]
     warnings = SC.fit(_played(score), card["check"], score.tempo) if card else []
-    said = CA.newest(card, "said") if warnings else None
+    said = LB.newest(card, "said") if warnings else None
     return [*warnings, f"the human said of this sound: {said}"] if said else warnings
 
 
@@ -1071,12 +1304,12 @@ def _slots_to_check(cfg: Config, slots: list[str] | None) -> list[str]:
     """The slots a soundcheck goes to, as "synth 3": the ones named, all eight of a kind for "synth" or "drum", or all sixteen.
     Of those that were not named one by one, the ones the human keeps for themselves are left out."""
     if not cfg.allows("sound_select"):
-        raise PermissionError("guided mode: loading sounds is reserved for the human, so none can be auditioned. Choose from sounds(), and ask them what they have loaded")
-    known, out = CA.load(HOME), []
+        raise PermissionError("guided mode: selecting sounds is reserved for the human, so none can be auditioned. Choose from sounds(), and ask them what they have loaded")
+    out: list[str] = []
     for asked in [" ".join(s.lower().split()) for s in slots or ("synth", "drum")]:
         if asked in ("synth", "drum"):
-            out += [p for p in CA.places(known, asked) if cfg.allows_slot(p)]
-        elif asked in CA.places(known):
+            out += [p for p in LB.places(asked) if cfg.allows_slot(p)]
+        elif asked in LB.places():
             cfg.check_slot(*_split(asked))
             out.append(asked)
         else:
@@ -1097,71 +1330,40 @@ def _no_sound(take: SC.Take) -> dict[str, Any] | None:
     return {"hint": SEQUENCER_ON} if take.by_itself else {"hint": SILENT} if take.recording.live_pair is None else None
 
 
-def _learnt(place: str) -> dict[str, Any] | KT.KitMap | None:
-    """What the whole test has left of the sound that a slot is thought to hold: the card of a synth sound, the map of a kit.
-    None when it has not had the test."""
-    known, (kind, slot) = CA.load(HOME), _split(place)
-    if kind == "synth":
-        card, _ = CA.card_in(known, place)
-        return card if card and card.get("check") else None
-    km, _, doubt = _kit_map(slot, known)
-    return km if km and not doubt and os.path.exists(CA.audio(HOME, km.stem)) else None
+def _learnt(known: dict[str, Any], card: dict[str, Any]) -> bool:
+    """Whether a sound has had its soundcheck: a synth sound is measured then, a kit has a map of what its keys sound like."""
+    return bool(card.get("check")) if card["kind"] == "synth" else _map_of(known, card) is not None and os.path.exists(_recording(known, card))
 
 
-def _known_again(f: Field, place: str, learnt: dict[str, Any] | KT.KitMap, job: Job | None) -> dict[str, Any] | None:
-    """Whether a slot still holds the sound it is thought to hold, by one note of a synth sound or six keys of a kit. None when
-    it does not: the whole test comes next, and says which one it is."""
+def _listened(cfg: Config, f: Field, place: str, job: Job | None) -> dict[str, Any]:
+    """Play the whole test on the sound in a slot, which has just been read, and keep what it shows with the sound."""
     kind, slot = _split(place)
-    take = SC.play(f, SC.kit_steps(KT.TELLING, first=0.3) if kind == "drum" else SC.glance(_centre(learnt)), _cancel(job))
-    if _no_sound(take):
-        return _no_sound(take)
-    if kind == "drum":
-        with tempfile.TemporaryDirectory() as clips:
-            if not KT.alike(_kit_of(take, clips, slot), learnt, of=len(KT.TELLING)):
-                return None
-        with OWN_FILES:
-            known = CA.load(HOME)
-            card, _ = CA.card_in(known, place)
-            if card:
-                CA.put(known, place, card["key"], "ear")
-                CA.save(HOME, known)
-        return {"slot_holds": f"still {learnt.kit_name or 'the same kit'}, known by six keys"}
-    if SC.changed(learnt["check"], take):
-        return None
-    same, said = _recognised(place, take.recording, take.at["held"], _centre(learnt)) or (False, "")
-    return {"slot_holds": said} if same else None
+    try:
+        card = LB.card_in(LB.load(HOME), place)[0]
+        if card["engine"] == "vocoder":
+            return {"hint": f"a vocoder makes no sound without a voice: speak_through_vocoder(text, slot={slot}) plays it"}
+        _load(f, kind, slot)
+        return _check_kit(cfg, f, card, slot, job) if kind == "drum" else _check_synth(f, card, place, job)
+    except (ValueError, OSError, RuntimeError) as e:            # the others have been played, or still can be
+        return {"error": str(e)}
 
 
-def _recognised(place: str, rec: Recording, on: int, centre: int) -> tuple[bool, str] | None:
-    """What one note at a sound's centre tells of the slot it was played on (cards.recognise)."""
-    with OWN_FILES:
-        known = CA.load(HOME)
-        found = CA.recognise(known, place, SC.print_of(rec.pair(), rec.samplerate, on, centre))
-        if found:
-            CA.save(HOME, known)
-    return found
-
-
-def _check_synth(f: Field, place: str, job: Job | None) -> dict[str, Any]:
-    """The whole test of a synth sound, kept on the card of the sound it turns out to be."""
-    card, _ = CA.card_in(CA.load(HOME), place)
-    centre = _centre(card)
+def _check_synth(f: Field, card: dict[str, Any], place: str, job: Job | None) -> dict[str, Any]:
+    centre, first = _centre(card), not card.get("check")
     take = SC.play(f, SC.synth_steps(centre, [centre + n for n in (-12, -7, 7, 12)]) if centre != 60 else SC.synth_steps(), _cancel(job))
     if _no_sound(take):
         return _no_sound(take)
-    check = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "slot": place, "centre": midi_to_name(centre), **SC.measure(take)}
-    turned = _turned(place)
-    if turned:
-        return {"sound": CA.name_of(card) if card else None, "measured": SC.facts(check), "how_to_write": SC.rules(check),
-                "not_kept": f"the bridge has turned {turned} on it, so this is not the sound as it was saved: revert_sound() brings that back"}
+    check = {"at": LB.when(), "slot": place, "centre": midi_to_name(centre), **SC.measure(take)}
     with OWN_FILES:
-        known = CA.load(HOME)
-        card, said = CA.keep_check(known, place, check)
-        CA.save(HOME, known)
-    wav = CA.audio(HOME, card["key"])
-    os.makedirs(os.path.dirname(wav), exist_ok=True)
-    take.recording.save(wav)
-    return {"slot_holds": said}
+        known = LB.load(HOME)
+        card = known["cards"][card["key"]]
+        card["check"] = check
+        root = LB.origin_of(known, card)
+        if root is not card and root.get("heard") and root.get("check") and SC.sound_alike(root["check"], check):
+            card.setdefault("heard", root["heard"])         # the knobs were turned a little: what a model said of it still holds
+        LB.save(HOME, known)
+    take.recording.save(LB.audio(HOME, card["key"]))
+    return {"tested": "for the first time" if first else "again"}
 
 
 def _kit_of(take: SC.Take, clip_dir: str, slot: int) -> KT.KitMap:
@@ -1174,7 +1376,7 @@ def _kit_of(take: SC.Take, clip_dir: str, slot: int) -> KT.KitMap:
     return KT.kit_map_from_clips(clip_dir, slot=slot)
 
 
-def _check_kit(cfg: Config, f: Field, slot: int, kit_name: str | None, job: Job | None) -> dict[str, Any]:
+def _check_kit(cfg: Config, f: Field, card: dict[str, Any], slot: int, job: Job | None) -> dict[str, Any]:
     """Play the 24 keys of a kit, cut the recording into clips, and make a map of what they sound like."""
     clip_dir = os.path.join(_sess_dir(cfg), "kits", f"drum-{slot}")
     take = SC.play(f, SC.kit_steps(), _cancel(job))
@@ -1185,48 +1387,23 @@ def _check_kit(cfg: Config, f: Field, slot: int, kit_name: str | None, job: Job 
         os.remove(os.path.join(clip_dir, old))
     heard = _kit_of(take, clip_dir, slot)
     with OWN_FILES:
-        known = CA.load(HOME)
-        heard.kit_name, holds = _which_kit(known, f"drum {slot}", heard, kit_name)
-        card, there = CA.card_in(known, f"drum {slot}")
-        heard.sound = card["key"] if card and not there.get("doubt") else None
-        CA.save(HOME, known)
+        heard.kit_name, heard.sound = LB.called(card), card["key"]
         km = KT.load_kit_map_file(KT.save_kit_map(HOME, slot, heard))
-    os.makedirs(os.path.dirname(CA.audio(HOME, "")), exist_ok=True)
-    take.recording.save(CA.audio(HOME, km.stem))
-    return {"slot_holds": holds, "keys": km.describe()}
-
-
-def _which_kit(known: dict[str, Any], place: str, heard: KT.KitMap, told: str | None) -> tuple[str, str]:
-    """The name of the kit that a soundcheck has just heard in a slot, "" for one without, and what that means for the slot in
-    words. The human's word counts most; else the kit has to sound like the one the slot was thought to hold, if that was ever
-    listened to."""
-    card, there = CA.card_in(known, place)
-    if told:
-        if card and not CA.named(known, told, "drum") and any(KT.alike(heard, m) for m in _maps_of(card)):
-            CA.rename(known, place, told)
-        else:
-            CA.tell(known, place, told)
-        return told.strip(), "what the human said"
-    named = "" if not card or CA.name_of(card).isdigit() or card["key"].startswith("ear-") else CA.name_of(card)
-    before = [KT.alike(heard, m) for m in _maps_of(card)] if card else []
-    if any(before) or named and all(same is None for same in before):
-        there["doubt"] = None
-        return named, "the same as at its last soundcheck" if any(before) else "its first soundcheck"
-    no_more = f"not {CA.called(card)} any more: " if named or before else ""
-    for m in [m for m in KT.saved_maps(HOME) if KT.alike(heard, m)]:
-        if m.kit_name and not re.fullmatch(r"drum\W?\d", m.kit_name):         # older versions named a kit after its slot
-            CA.tell(known, place, m.kit_name, by="ear")
-            return m.kit_name, f"{no_more}it is {m.kit_name}"
-        if m.sound in known["cards"]:
-            CA.put(known, place, m.sound, "ear")
-            return "", f"{no_more}it is {CA.called(known['cards'][m.sound])}"
-    if no_more:
-        CA.meet(known, place, heard.brightness())
-    return "", f"{no_more}a kit the bridge has not met before; soundcheck([\"{place}\"], kit_name=...) names it"
+    take.recording.save(LB.audio(HOME, km.stem))
+    return {"tested": "all 24 keys", "keys": km.describe()}
 
 
 def _roles(km: KT.KitMap) -> dict[str, str]:
     return {role: field_key_name(midi) for role, midi in km.roles.items()}
+
+
+def _outcome(answer: concurrent.futures.Future, job: Job | None) -> Any:
+    """What a helper thread comes back with. Only the thread of the call itself learns that the client has cancelled it, so that goes on asking."""
+    while not answer.done():
+        if (cancel := _cancel(job)) is not None:
+            cancel.is_set()
+        concurrent.futures.wait([answer], timeout=0.2)
+    return answer.result()
 
 
 def _ask_model(cfg: Config, job: Job | None, wav: str, question: HE.Question, model: str | None) -> dict[str, Any]:
@@ -1239,59 +1416,56 @@ def _ask_model(cfg: Config, job: Job | None, wav: str, question: HE.Question, mo
 ONE_OPINION = "as one opinion"
 
 
-def _no_answer(review: dict[str, Any]) -> dict[str, Any]:
-    return {"answer": None, "why": review["assessment"], "usd": (review.get("estimated_cost") or {}).get("usd"), "report": review["report"]}
+def _recording(known: dict[str, Any], card: dict[str, Any]) -> str:
+    """The recording of the last whole test of a sound."""
+    km = _map_of(known, card) if card["kind"] == "drum" else None
+    return LB.audio(HOME, km.stem if km else card["key"])
 
 
-def _recording(place: str) -> str:
-    """The recording of the last whole test of the sound in a slot."""
-    known, (kind, slot) = CA.load(HOME), _split(place)
-    return CA.audio(HOME, _kit_map(slot, known)[0].stem if kind == "drum" else CA.card_in(known, place)[0]["key"])
-
-
-def _undescribed(place: str) -> bool:
-    """Whether a model has still to say what the sound in a slot is like, once that has had its soundcheck."""
-    known, (kind, slot) = CA.load(HOME), _split(place)
-    question, on = (HE.KIT, _kit_map(slot, known)[0].extra) if kind == "drum" else (HE.SOUND, CA.card_in(known, place)[0])
+def _undescribed(known: dict[str, Any], card: dict[str, Any]) -> bool:
+    """Whether a model has still to say what a sound is like that has had its soundcheck."""
+    question, on = (HE.KIT, _map_of(known, card).extra) if card["kind"] == "drum" else (HE.SOUND, card)
     return on.get("heard", {}).get("question") != question.name
 
 
-def _hear_sound(cfg: Config, job: Job | None, place: str, model: str | None) -> dict[str, Any]:
-    """Ask a model about a synth sound that has had its soundcheck, and keep the answer on the card, apart from what was
-    measured and with how it did on the questions the measurements answer too."""
-    card = CA.card_in(CA.load(HOME), place)[0]
-    review = _ask_model(cfg, job, _recording(place), HE.SOUND, model)
+def _hear(cfg: Config, job: Job | None, key: str, model: str | None) -> dict[str, Any]:
+    """Ask a model about a sound that has had its soundcheck, and keep its answer with the sound, apart from what was measured and
+    with how it did on the questions the measurements answer too."""
+    known = LB.load(HOME)
+    card = known["cards"][key]
+    kit = _map_of(known, card) if card["kind"] == "drum" else None
+    review = _ask_model(cfg, job, _recording(known, card), HE.KIT if kit else HE.SOUND, model)
+    cost = {"usd": (review.get("estimated_cost") or {}).get("usd"), "report": review["report"]}
     if not review.get("answer"):
-        return _no_answer(review)
-    usd = (review.get("estimated_cost") or {}).get("usd")
-    heard = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "model": review["model_id"], "question": HE.SOUND.name, "answer": {k: list(dict.fromkeys(v)) if isinstance(v, list) else v for k, v in review["answer"].items() if k != "controls"},
-             "controls": HE.sound_controls(review["answer"], card["check"]), "usd": usd, "report": review["report"]}
+        return {"answer": None, "why": review["assessment"], **cost}
+    by = {"at": LB.when(), "model": review["model_id"]}
+    if kit:
+        return {**_name_keys(kit, review["answer"], by), **cost}
+    heard = {**by, "question": HE.SOUND.name, "answer": {k: list(dict.fromkeys(v)) if isinstance(v, list) else v for k, v in review["answer"].items() if k != "controls"},
+             "controls": HE.sound_controls(review["answer"], card["check"]), **cost}
     with OWN_FILES:
-        known = CA.load(HOME)
-        known["cards"][card["key"]]["heard"] = heard
-        CA.save(HOME, known)
-    return {**_heard(heard), "usd": usd, "report": review["report"]}
+        known = LB.load(HOME)
+        if key in known["cards"]:               # a variant is gone when its slot has got another sound meanwhile
+            known["cards"][key]["heard"] = heard
+            LB.save(HOME, known)
+    return {**_heard(heard), **cost}
 
 
-def _hear_kit(cfg: Config, job: Job | None, place: str, model: str | None) -> dict[str, Any]:
-    """Ask a model what the keys of a kit are, and keep its words with each key. The names of a model that has passed our test on
-    kits take the place of the classifier's; the human's stay."""
-    km = _kit_map(_split(place)[1])[0]
-    review = _ask_model(cfg, job, _recording(place), HE.KIT, model)
-    if not review.get("answer"):
-        return _no_answer(review)
-    controls = HE.kit_controls(review["answer"], km.brightness())
-    km.extra["heard"] = {"at": time.strftime("%Y-%m-%d %H:%M:%S"), "model": review["model_id"], "question": HE.KIT.name, "kit": review["answer"]["kit"], "controls": controls}
+def _name_keys(km: KT.KitMap, answer: dict[str, Any], by: dict[str, Any]) -> dict[str, Any]:
+    """Keep a model's words with each key of a kit. The names of a model that has passed our test on kits take the place of the
+    classifier's; the human's stay."""
+    controls = HE.kit_controls(answer, km.brightness())
+    km.extra["heard"] = {**by, "question": HE.KIT.name, "kit": answer["kit"], "controls": controls}
     heard = _heard_kit(km)
-    for said in review["answer"]["keys"] if controls["trusted"] is not False else []:
+    for said in answer["keys"] if controls["trusted"] is not False else []:
         key = km.keys[DR.DRUM_FIRST_NOTE + said["second"] - 1]
         key.extra["heard"] = {"label": said["label"], "words": said["words"]}
         if heard["believe_it"] == ONE_OPINION and not key.human and said["label"] not in ("unsure", "silent"):
             key.audio_label = key.audio_label or key.label
             key.label, key.source, key.confidence = said["label"], "model", None
     km.set_roles(km.bound_roles())
-    KT.save_kit_map(HOME, km.slot or _split(place)[1], km)
-    return {**heard, "usd": (review.get("estimated_cost") or {}).get("usd"), "report": review["report"]}
+    KT.save_kit_map(HOME, km.slot or 1, km)
+    return heard
 
 
 def _heard(heard: dict[str, Any]) -> dict[str, Any]:
@@ -1316,118 +1490,211 @@ def _heard_kit(km: KT.KitMap) -> dict[str, Any]:
 _UNPROVEN = "this model has not passed our test (scripts/eval_hearing.py)"
 
 
-def _told(place: str, result: dict[str, Any]) -> dict[str, Any]:
-    """What soundcheck says about a slot: its row in the table of sounds, with all that a model heard and how to write for it."""
-    if "slot_holds" not in result:                  # an error, a hint, or a test that was not kept
-        return result
-    known, (kind, slot) = CA.load(HOME), _split(place)
-    row, recording = _row(known, place), f"check-{os.path.basename(_recording(place))[:-4]}"
-    for doubled in ("state", "a_model"):
-        row.pop(doubled, None)
-    if kind == "synth":
-        card = CA.card_in(known, place)[0]
+def _told(result: dict[str, Any]) -> dict[str, Any]:
+    """What soundcheck says of a sound: its row in the table, with all that a model heard and how to write for it."""
+    if "error" in result or "hint" in result:
+        return {k: v for k, v in result.items() if k in ("error", "hint")}
+    known, place = LB.load(HOME), result.get("place")
+    card = LB.card_of(known, result["key"])
+    row = _row(known, place) if place else {"sound": card["id"], "engine": card["engine"], **_about(known, card)}
+    if card["kind"] == "synth":
         heard, more = _heard(card["heard"]) if card.get("heard") else None, {"how_to_write": SC.rules(card["check"])}
     else:
-        km = _kit_map(slot, known)[0]
-        new = "keys" in result or "a_model_heard" in result
-        heard, more = _heard_kit(km) or None, {"sound": km.kit_name or "a kit without a name", "roles": _roles(km), "keys": km.describe() if new else f"sounds(\"drum\", {slot}) names all 24"}
+        km, new = _map_of(known, card), "tested" in result or "a_model_heard" in result
+        heard, more = _heard_kit(km) or None, {"roles": _roles(km), "keys": km.describe() if new else f"sounds(\"{place or card['id']}\") names all 24"}
     heard = result.get("a_model_heard", heard)
-    return {"slot_holds": result["slot_holds"], **row, **more, **({"a_model_heard": heard} if heard else {}), "recording": recording}
+    return {**{k: v for k, v in row.items() if k not in ("read", "a_model_heard", "keys")}, **more, **({"a_model_heard": heard} if heard else {}), "recording": f"check-{os.path.basename(_recording(known, card))[:-4]}"}
+
+
+def _owe(place: str, held: str | None) -> str | None:
+    """Note which sound a slot has to get back, for the case that the server is killed before it does that, and return it: what the slot
+    held now, unless it was lent before and never got its own back. held=None: it has it."""
+    with OWN_FILES:
+        owed = dict(read_state().get("owed") or {})
+        if held:
+            owed.setdefault(place, held)
+        else:
+            owed.pop(place, None)
+        update_state(owed=owed)
+    return owed.get(place)
+
+
+def _give_back(cfg: Config, place: str, held: str) -> None:
+    """Put the sound that a slot held before it was borrowed back into it, or say how that is done."""
+    try:
+        _load_sounds(cfg, None, {place: LB.find(LB.load(HOME), held, _split(place)[0])}, aside=False)
+    except (OSError, RuntimeError, ValueError) as e:
+        raise RuntimeError(f"{place} still holds another sound than its own. load_sounds({{\"{place}\": \"{held}\"}}) puts that back ({e})") from e
+    _owe(place, None)
+
+
+def _in_a_borrowed_slot(cfg: Config, job: Job | None, cards: list[dict[str, Any]], told: dict[str, dict[str, Any]]) -> None:
+    """Listen to sounds of one kind that are in no slot, one after the other in the last slot the bridge may use for that, which gets its own sound back."""
+    place, held = next(p for p in reversed(list(LB.places(cards[0]["kind"]))) if cfg.allows_slot(p)), None
+    try:
+        for n, card in enumerate(cards, 1):
+            done = _load_sounds(cfg, job, {place: card}, aside=n == 1, lent=n == 1)["loaded"][place]
+            held = (read_state().get("owed") or {}).get(place)
+            _stage(job, f"listening to {card['id']} in {place}, {n} of {len(cards)}")
+            if "problem" in done:
+                told[card["id"]]["error"] = done["problem"]
+                continue
+            with _device(cfg, job) as f:
+                told[card["id"]].update(_listened(cfg, f, place, job))
+    finally:
+        if held:
+            _give_back(cfg, place, held)
 
 
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=False, open_world_hint=True))
 def soundcheck(slots: Annotated[list[str] | None, Param(description='like ["synth 3", "drum 2"], or ["synth"] for all eight; without it, all sixteen')] = None,
+               sounds: Annotated[list[str] | None, Param(description="sounds of the library that are in no slot and that nobody has listened to: each is put into the last slot of its kind for its test, half a minute each, and that slot gets its own sound back. The sixteen slots are then left out unless slots names some")] = None,
                hear: Annotated[bool | None, Param(description="whether Google's Gemini listens too. Without it: to every sound no model has described yet, when the human has saved a key. false: nothing is sent to Google. true: also to those it has described before")] = None,
                again: Annotated[bool, Param(description="the whole test also for a sound that has had it")] = False,
-               kit_name: Annotated[str | None, Param(description="for one drum slot: the kit's name, when the human has loaded another one")] = None,
+               play: Annotated[bool, Param(description="false: only read the slots. Nothing is played, and new sounds come into the library without being listened to, which soundcheck(sounds=[...]) can do later")] = True,
                model: Annotated[str | None, Param(description=f"which Gemini, when not {GE.DEFAULT_MODEL}; get_status lists them under listeners")] = None, wait: bool | None = None) -> dict[str, Any]:
-    """Audition what the slots hold now. Start every song with this and choose its sounds from what comes back: the human loads other sounds and turns knobs, and nothing but listening tells. A sound the bridge has met is known again by one note (3 s), a kit by six keys (7 s), and what was learnt about it comes back. A sound that is new gets the whole test. A synth sound plays for 20 s: a short note, a long one, the keyboard from low to high, soft and hard, a chord, one key over another. The Mac measures how fast it speaks, how long it rings, whether it plays chords, where on the keyboard it is good and how bright it is there, and how_to_write says what that means for a part. A kit plays its 24 keys and gets a map of them. Then Gemini listens to the recording and says what cannot be measured: what the sound resembles, its character, what it is good for, how to write for it, and which drum each key is; one to two cents a sound, ten at most. believe_it says how far to go by its words; the human's come first. All of it stays with the sound, also in another slot, and sounds() has it in one table. The recording can be heard and looked at under its id (hear_take, view_spectrogram, measure_take, listen_to_take). Needs the tape to stand and no sequencer to run; afterwards the sound that was loaded is loaded again. Runs as a job when it takes longer than a call may."""
-    cfg, before = _cfg(), read_state()
-    places = _slots_to_check(cfg, slots)
-    if kit_name and [p.split()[0] for p in places] != ["drum"]:
-        raise ValueError("kit_name goes with exactly one drum slot")
+    """Find out what the slots hold now and what those sounds are like. Start every song with this. It reads the slots off the Field, about ten seconds for all sixteen, in which the Field is silent and shows its connect screen: which sound each holds, with every knob as it stands, also when the human has loaded another or turned something. Sounds the library does not have come into it. Then every sound that nobody has listened to is played: a synth sound for 20 s, a kit's 24 keys. The Mac measures what it can do, Gemini says what it resembles and is good for, and which drum each key is (one to two cents a sound, ten at most). In the reply, how_to_write says what the measurements mean for a part, and believe_it how far to go by the model's words; the human's come first. All of it stays with the sound. The recording can be heard and looked at under its id. Needs the tape to stand and no sequencer to run; the sound that was selected is selected again afterwards. get_guide("sounds") says how to choose from what comes back."""
+    cfg, known = _cfg(), LB.load(HOME)
+    places = _slots_to_check(cfg, slots) if slots or not sounds else []
+    if not play:
+        if sounds or hear or again:
+            raise ValueError("play=false only reads the slots, so leave sounds, hear and again out")
+
+        def read(job):
+            had = {c["key"] for c in LB.in_library(known)}
+            now = _read_slots(cfg, job, places)
+            return {"slots": {p: _row(now, p) for p in places}, "new_in_library": [c["id"] for c in LB.in_library(now) if c["key"] not in had]}
+        return _run_or_job("soundcheck", "soundcheck", 5.0 + 0.5 * len(places), wait, read)
+    others = [LB.find(known, name) for name in sounds or []]
+    if others:
+        cfg.check("sound_design")
+        for kind in {c["kind"] for c in others}:
+            if not any(cfg.allows_slot(p) for p in LB.places(kind)):
+                raise PermissionError(f"guided mode: no {kind} slot is in allowed_slots, so none can be borrowed for {', '.join(c['id'] for c in others if c['kind'] == kind)}")
     if hear:
         GE.api_key(HOME)                    # says what is missing before a note is played
     listening = hear is not False and GE.status(HOME)["configured"]
 
-    def look(place: str) -> dict[str, Any] | KT.KitMap | None:
-        return None if again or kit_name or _turned(place) else _learnt(place)
-
     def work(job):
-        out: dict[str, Any] = {}
-        with _device(cfg, job) as f:
-            try:
-                for n, place in enumerate(places, 1):
-                    _stage(job, f"auditioning {place}, {n} of {len(places)}")
-                    kind, slot = _split(place)
-                    try:
-                        _load(f, kind, slot)
-                        learnt = look(place)
-                        known = _known_again(f, place, learnt, job) if learnt else None
-                        if learnt and not known:            # what the look at it left ringing would be in the test, and the other mode cuts it off
-                            _load(f, "synth" if kind == "drum" else "drum"); _load(f, kind, slot)
-                        out[place] = known or (_check_kit(cfg, f, slot, kit_name, job) if kind == "drum" else _check_synth(f, place, job))
-                    except (ValueError, OSError, RuntimeError) as e:            # the others have been played, or still can be
-                        out[place] = {"error": str(e)}
-            finally:
-                if before.get("mode") and before.get(f"{before['mode']}_slot"):
-                    with contextlib.suppress(OSError):          # when the Field is gone, the slots' errors say so
-                        _load(f, before["mode"], int(before[f"{before['mode']}_slot"]))
-        kept = [p for p in places if "slot_holds" in out[p]]
-        missing = [p for p in kept if _undescribed(p)]
+        told: dict[str, dict[str, Any]] = {c["id"]: {"key": c["key"]} for c in others}              # by slot, or by the name of a sound
+        with _sound_put_back(cfg, job):
+            if places:
+                _stage(job, "reading the slots")
+                known = _read_slots(cfg, job, places)
+                new: dict[str, str] = {}
+                for place in places:
+                    card, there = LB.card_in(known, place)
+                    told[place] = {"key": card["key"], "place": place} if card else {"hint": there.get("error") or "the slot is empty"}
+                    if card and (again or not _learnt(known, card)):
+                        new.setdefault(card["key"], place)              # a sound that is in two slots is played once
+                if new:
+                    with _device(cfg, job) as f:
+                        for n, place in enumerate(new.values(), 1):
+                            _stage(job, f"listening to {place}, {n} of {len(new)}")
+                            told[place].update(_listened(cfg, f, place, job))
+            known = LB.load(HOME)
+            for kind in LB.KINDS:
+                todo = [c for c in others if c["kind"] == kind and (again or not _learnt(known, c))]
+                if todo:
+                    _in_a_borrowed_slot(cfg, job, todo, told)
+        known = LB.load(HOME)
+        for t in [t for t in told.values() if "key" in t and not {"error", "hint"} & t.keys()]:
+            card = LB.card_of(known, t["key"])
+            if card and _learnt(known, card):
+                t["key"] = card["key"]
+            else:                           # its twin in another slot, or the test itself, may have come to nothing
+                t["error"] = "its test came to nothing"
+        kept = {name: t["key"] for name, t in told.items() if "key" in t and not {"error", "hint"} & t.keys()}
+        missing = [name for name, key in kept.items() if _undescribed(known, known["cards"][key])]
         with concurrent.futures.ThreadPoolExecutor(4) as pool:
-            holding: dict[str, list[str]] = {}              # by recording: a sound that is in two slots is one question
-            for place in (kept if hear else missing) if listening else []:
-                holding.setdefault(_recording(place), []).append(place)
-            asked = {wav: pool.submit(_hear_kit if same[0].startswith("drum") else _hear_sound, cfg, job, same[0], model) for wav, same in holding.items()}
-        for wav, answer in asked.items():
-            try:
-                heard = answer.result()
-            except (ValueError, OSError, RuntimeError) as e:
-                heard = {"error": str(e)}
-            for place in holding[wav]:
-                out[place]["a_model_heard"] = heard
-        return {"checked": {place: _told(place, out[place]) for place in places},
+            asked = {key: pool.submit(_hear, cfg, job, key, model) for key in dict.fromkeys(kept[name] for name in (kept if hear else missing))} if listening else {}
+            for key, answer in asked.items():
+                try:
+                    heard = _outcome(answer, job)
+                except (ValueError, OSError, RuntimeError) as e:
+                    heard = {"error": str(e)}
+                for t in told.values():
+                    if t.get("key") == key:
+                        t["a_model_heard"] = heard
+        return {"checked": {name: _told(told[name]) for name in (*places, *(c["id"] for c in others))},
                 **({"no_model": f"nobody has said yet what {', '.join(missing)} sound like. Gemini would, once the human has saved a Google key (scripts/set-secret.sh)"} if missing and hear is None and not listening else {})}
-    seconds = {p: (7.5 if p.startswith("drum") else 3.5) if look(p) else 27.5 if p.startswith("drum") else 23.0 for p in places}
-    asking = sum(bool(hear) or not look(p) or _undescribed(p) for p in places) if listening else 0
-    return _run_or_job("soundcheck", "soundcheck", sum(seconds.values()) + 15.0 * -(-asking // 4), wait, work)
+
+    def seconds(card: dict[str, Any] | None, kind: str) -> float:          # as far as is known before the slots are read
+        return 0.0 if card and _learnt(known, card) and not again else 28.0 if kind == "drum" else 23.0
+    now = [(card := LB.card_in(known, p)[0], _split(p)[0], seconds(card, _split(p)[0])) for p in places] + [(c, c["kind"], seconds(c, c["kind"])) for c in others]
+    asking = sum(bool(hear or takes or _undescribed(known, card)) for card, _, takes in now) if listening else 0
+    return _run_or_job("soundcheck", "soundcheck", (5.0 + 0.5 * len(places) if places else 0.0) + sum(takes for *_, takes in now) + 10.0 * sum(bool(seconds(c, c["kind"])) for c in others) + 15.0 * -(-asking // 4), wait, work)
 
 
 # ------------------------------------------------------------------ presets (engine, fx and lfo choice)
 
-_PRESET_NEXT = "call install_presets when the human has put the Field in disk mode (human_steps disk_mode); then select_sound and shape it with set_parameters"
+def _made(cfg: Config, preset: P.PresetFile, name: str, place: str | None, told: dict[str, Any]) -> dict[str, Any]:
+    """Put a preset the bridge has made into the library, and into a slot when one is named."""
+    with OWN_FILES:
+        known = LB.load(HOME)
+        had = (known["cards"].get(LB.content_key(preset)) or {}).get("id")
+        card = LB.add(HOME, known, P.preset_bytes(preset), name, LB.MADE_HERE)
+        LB.save(HOME, known)
+    out = {"sound": card["id"], **({"note": f"with these settings it is just {had}, which the library has already"} if had else {}), "preset": preset.summary(), **told}
+    if place is None:
+        return {**out, "next": f"load_sounds({{\"synth N\": \"{card['id']}\"}}) puts it into a slot of your choice; soundcheck(sounds=[\"{card['id']}\"]) listens to it without that"}
+    return {**out, **_load_sounds(cfg, None, {place: card}), "next": f"soundcheck([\"{place}\"]) listens to it; set_parameters shapes it and keep_sound saves the result"}
+
+
+def _for_design(cfg: Config, slot: str | None) -> str | None:
+    """The synth slot a new sound is to go into, if one is named, once it is clear that the bridge may."""
+    cfg.check("sound_design")
+    if slot is None:
+        return None
+    place = _place(slot)
+    if not place.startswith("synth"):
+        raise ValueError("this makes synth sounds: name a synth slot")
+    cfg.check_slot(*_split(place), "sound_design")
+    return place
+
+
+IntoSlot = Annotated[str | None, Param(description='like "synth 3", to load it at once, which takes about ten seconds; without it, it only goes into the library')]
 
 
 @mcp.tool(annotations=RW)
-def author_synth_preset(slot: Slot, engine: str, name: str, fx: str | None = None, lfo: str | None = None, fx_active: bool | None = None, lfo_active: bool | None = None,
-                        octave: int | None = None, knobs: list[float | None] | None = None, adsr: list[float | None] | None = None, based_on: str | None = None,
+def author_synth_preset(name: str, engine: str | None = None, slot: IntoSlot = None, fx: str | None = None, lfo: str | None = None, fx_active: bool | None = None, lfo_active: bool | None = None,
+                        knobs: list[float | None] | None = None, adsr: list[float | None] | None = None,
+                        based_on: Annotated[str | None, Param(description="the sound of the library to start from, whatever its engine is")] = None,
                         voice: P.Voice | None = None, fx_knobs: list[float | None] | None = None, lfo_knobs: list[float | None] | None = None) -> dict[str, Any]:
-    """Design a synth preset for a slot from values the Field itself has written: it rejects a preset holding anything else and plays the file as a plain sample. engine, fx and lfo are types from list_engines, whose from_this_field shows what this Field's files hold. The sound starts from a factory preset of the engine, or from the known preset named in based_on. knobs (engine encoders 1-4), adsr (attack, decay, sustain, release), fx_knobs and lfo_knobs are fractions 0..1 of the range those files show for each encoder, null to leave one alone; an encoder they show one value for keeps it (sources says which) and is shaped live with set_parameters after loading. voice sets what no MIDI message reaches: play_mode (poly, mono, legato or unison: values read off the Field's presets, none heard yet) and, as fractions, portamento, bend_range and volume. An effect or LFO is on when you name its type and otherwise as the preset had it; fx_active and lfo_active say otherwise. Engine "sampler" keeps the example's audio and region: for your own audio use author_sampler_preset. Names are written as the Field writes them (lowercase, digits, space, '-', '#', 12 characters; sources.name_truncated says when they were changed). The file is staged; install_presets puts it on the Field in disk mode."""
-    cfg = _cfg(); cfg.check_slot("synth", slot, "sound_design")
-    pre, notes = AU.compose_synth_preset(HOME, CATALOG, engine, name, fx, lfo, fx_active, lfo_active, octave, knobs, adsr, voice, fx_knobs, lfo_knobs, based_on)
-    path = P.stage_preset(HOME, "synth", slot, pre)
-    return {"staged": path, "slot": slot, "preset": pre.summary(), "sources": notes, "next": _PRESET_NEXT}
+    """Design a synth sound: the way to an engine, an effect or an LFO that no loaded sound has, because no MIDI message changes those. Name an engine (list_engines has them), and it starts from a factory preset of that, or name a sound in based_on. knobs (engine encoders 1-4), adsr (attack, decay, sustain, release), fx_knobs and lfo_knobs are fractions 0..1 of the way each encoder goes, null to leave one as it is. A new effect or LFO starts the way a factory preset has it set up. voice sets what no MIDI message reaches: play_mode (poly, mono, legato or unison: values read off the Field's presets, none heard yet) and, as fractions, portamento, bend_range and volume. An effect or LFO is on when you name its type and otherwise as the sound had it; fx_active and lfo_active say otherwise. For your own audio use author_sampler_preset. Names are written as the Field writes them (lowercase, digits, space, '-', '#', 12 characters; name_truncated says when they were changed). It goes into the library, and with slot onto the Field. Where a loaded sound already has the engine and the effect, turning its knobs with set_parameters and saving the result with keep_sound is quicker."""
+    cfg = _cfg()
+    place = _for_design(cfg, slot)
+    known = LB.load(HOME)
+    if based_on:
+        card = LB.find(known, based_on, "synth")
+        start = P.read_preset(LB.file_of(HOME, card))
+        if engine and engine != start.engine:
+            raise ValueError(f"{card['id']} is a {start.engine} sound, and a sound keeps its engine: name either")
+    elif engine:
+        start, card = LB.to_start_from(HOME, known, engine)
+    else:
+        raise ValueError("name an engine, or in based_on a sound to start from")
+    pre, notes = AU.compose_synth_preset(start, name, fx, lfo, fx_active, lfo_active, knobs, adsr, voice, fx_knobs, lfo_knobs)
+    return _made(cfg, pre, pre.name, place, {"made_from": card["id"], **notes})
 
 
 @mcp.tool(annotations=RW)
-def author_sampler_preset(slot: Slot, wav_path: str, name: str, root_note: str | int = "C4", start_s: float | None = None, loop_in_s: float | None = None,
+def author_sampler_preset(wav_path: str, name: str, slot: IntoSlot = None, root_note: str | int = "C4", start_s: float | None = None, loop_in_s: float | None = None,
                           loop_out_s: float | None = None, end_s: float | None = None, loop: bool = True, direction: Literal["forward", "reverse"] = "forward",
-                          gain: float | None = None, fine_tune: float = 0.0, octave: int = 0, fx: str | None = None, lfo: str | None = None,
+                          gain: float | None = None, fine_tune: float = 0.0, fx: str | None = None, lfo: str | None = None,
                           loop_fade: float | None = None, fx_active: bool | None = None, lfo_active: bool | None = None,
                           adsr: list[float | None] | None = None, truncate: bool = False, voice: P.Voice | None = None,
                           fx_knobs: list[float | None] | None = None, lfo_knobs: list[float | None] | None = None) -> dict[str, Any]:
-    """Turn a WAV on this computer (a sample_from_take cut, a backup stem, any audio file) into a synth sampler preset for a synth slot: the Field's chromatic stereo sampler, 6 s at most (longer files are refused; cut them with sample_from_take or pass truncate=true). root_note (name like C4 or MIDI number) is the key that plays the sample at its recorded speed. Region in seconds on the sample: start_s, loop_in_s, loop_out_s, end_s default to the whole sample looping; loop=false puts the loop points on the end (unverified encoding). direction forward or reverse (reverse unverified), gain as a linear multiplier (1.0 = unity), fine_tune -1..1 of the encoder (0 = centre, scale unknown), loop_fade 0..1, octave -4..4, fx and lfo types from list_engines (their parameters come from Field-written examples; fx_active and lfo_active default to on when a type is given, otherwise the Field's import default, off). adsr, voice, fx_knobs and lfo_knobs work as in author_synth_preset: fractions 0..1 of the range the Field's files show, null to leave one alone; voice also takes play_mode. Every other value is what the Field's own sampler writer puts, because the Field demotes presets with out-of-range values. Names are cut to 12 characters. Returns the staged path, the decoded region (knob = seconds / 6 * 32767) and, under derived.unverified, anything the file relies on that has not been heard on the device. install_presets copies it onto the Field in disk mode. The path must lie under OP_BRIDGE_HOME when the server is confined for remote use (get_status says)."""
-    cfg = _cfg(); cfg.check_slot("synth", slot, "sound_design")
+    """Make a synth sound of a WAV on this computer (a sample_from_take cut, a backup stem, any audio file): the Field's chromatic stereo sampler, 6 s at most. root_note (name like C4 or MIDI number) is the key that plays the sample as it was recorded. start_s, loop_in_s, loop_out_s and end_s are places in the sample, by default all of it, looping while a key is held; loop=false plays it once. gain 1.0 is its own level, fine_tune goes from -1 to 1, loop_fade from 0 to 1. fx, lfo, adsr, voice, fx_knobs and lfo_knobs work as in author_synth_preset; without them the sound has no effect and no LFO. The reply names under derived.unverified what has not been heard on a Field yet (reverse, loop=false, gain above 1). It goes into the library, and with slot onto the Field. get_guide("sampler") has the resampling loop and the limits. The path must lie under OP_BRIDGE_HOME when the server is confined for remote use (get_status says)."""
+    cfg = _cfg()
+    place = _for_design(cfg, slot)
     wav_path = _confine(wav_path)
     if not os.path.isfile(wav_path):
         raise FileNotFoundError(f"no audio file at {wav_path}")
     pre, notes = SM.make_sampler_preset(wav_path, name, root_note, start_s, loop_in_s, loop_out_s, end_s, loop=loop, direction=direction,
-                                        gain=gain, fine_tune=fine_tune, loop_fade=loop_fade, octave=octave, fx=fx, lfo=lfo,
-                                        fx_active=fx_active, lfo_active=lfo_active, adsr=adsr, truncate=truncate, catalog_path=CATALOG, home=HOME,
-                                        voice=voice, fx_knobs=fx_knobs, lfo_knobs=lfo_knobs)
-    path = P.stage_preset(HOME, "synth", slot, pre)
-    return {"staged": path, "slot": slot, "preset": pre.summary(), "region": SM.sampler_region(pre), "derived": notes, "next": _PRESET_NEXT}
+                                        gain=gain, fine_tune=fine_tune, loop_fade=loop_fade, fx=fx, lfo=lfo,
+                                        fx_active=fx_active, lfo_active=lfo_active, adsr=adsr, truncate=truncate, voice=voice, fx_knobs=fx_knobs, lfo_knobs=lfo_knobs)
+    return _made(cfg, pre, pre.name, place, {"region": SM.sampler_region(pre), "derived": notes})
 
 
 def _safe_name(name: str) -> str:
@@ -1436,7 +1703,7 @@ def _safe_name(name: str) -> str:
 
 @mcp.tool(annotations=RW)
 def sample_from_take(take_id: str, start_s: float, end_s: float | None = None, name: str | None = None, fade_ms: float = 5.0, normalize_db: float | None = None) -> dict[str, Any]:
-    """Cut a region out of a recorded take, audition or seed of the current session (its id, e.g. take-20260926-121031 or aud-20260926-121031; a WAV path also works, under OP_BRIDGE_HOME only when the server is confined) into sessions/<session>/samples/<name>.wav (get_status lists them): [start_s, end_s) in seconds of the take (end_s omitted = to the end), faded over fade_ms at both ends so it starts and ends at zero and loops without a click, optionally peak-normalized to normalize_db dBFS. Pass normalize_db=-1.0 unless you want the take's own level: the Field plays a sample at its recorded level, and a cut left at -22 dBFS came out about 16 dB quiet on the device. The cut keeps the take's sample rate and channels. Feed the path to author_sampler_preset (a synth sampler slot, 6 s at most; fits_sampler says whether it fits). This is the resampling loop: play a sound, record it, cut it, author it, install it."""
+    """Cut a region out of a recorded take, audition or seed of the current session (its id, e.g. take-20260926-121031 or aud-20260926-121031; a WAV path also works, under OP_BRIDGE_HOME only when the server is confined) into sessions/<session>/samples/<name>.wav (get_status lists them): [start_s, end_s) in seconds of the take (end_s omitted = to the end), faded over fade_ms at both ends so it starts and ends at zero and loops without a click, optionally peak-normalized to normalize_db dBFS. Pass normalize_db=-1.0 unless you want the take's own level: the Field plays a sample at its recorded level, and a cut left at -22 dBFS came out about 16 dB quiet on the device. The cut keeps the take's sample rate and channels. Feed the path to author_sampler_preset (6 s at most; fits_sampler says whether it fits). This is the resampling loop: play a sound, record it, cut it, make a sound of it."""
     cfg = _cfg(); d = _sess_dir(cfg)
     src = _take_wav(cfg, take_id)
     out_dir = os.path.join(d, "samples")
@@ -1448,7 +1715,7 @@ def sample_from_take(take_id: str, start_s: float, end_s: float | None = None, n
         n += 1
         out = os.path.join(out_dir, f"{base}-{n}.wav")
     res = SM.trim_take(src, out, start_s, end_s, fade_ms=fade_ms, normalize_db=normalize_db)
-    nxt = ("author_sampler_preset(slot, wav_path=sample, name, root_note) for a synth sampler slot"
+    nxt = ("author_sampler_preset(wav_path=sample, name, slot, root_note)"
            if res["fits_sampler"] else
            f"{res['seconds']:.2f} s is longer than the synth sampler's 6 s: cut a shorter region for author_sampler_preset")
     if res["peak_dbfs"] < SM.SAMPLER_QUIET_DBFS:
@@ -1458,186 +1725,22 @@ def sample_from_take(take_id: str, start_s: float, end_s: float | None = None, n
     return res
 
 
-@mcp.tool(annotations=RO)
-def list_staged_presets() -> list[dict[str, Any]]:
-    """Presets authored but not yet installed on the Field."""
-    return P.staged_presets(HOME)
-
-
-@mcp.tool(annotations=OVERWRITES)
-def discard_staged(kind: Literal["synth", "drum", "all"] = "all", slot: Slot | None = None) -> dict[str, Any]:
-    """Throw away staged presets (kind synth/drum with a slot, or all)."""
-    d = P.staging_dir(HOME); removed = []
-    for k in ("synth", "drum"):
-        if kind != "all" and kind != k:
-            continue
-        for f in os.listdir(os.path.join(d, k)):
-            if f.endswith(".aif") and (slot is None or f == f"{slot}.aif"):
-                os.remove(os.path.join(d, k, f)); removed.append(f"{k} {f}")
-    return {"removed": removed}
-
-
-def _unfit_to_install(cfg: Config) -> list[dict[str, Any]]:
-    """The staged files that must not go onto the Field, each with its problems: AU.check_staged's, and the ones for a slot that
-    guided mode keeps for the human (staged before the limits were tightened, or put there by hand)."""
-    bad = {(e["kind"], e["slot"]): e for e in AU.check_staged(HOME)}
-    for entry in P.staged_presets(HOME):
-        try:
-            cfg.check_slot(entry["kind"], entry["slot"], "sound_design")
-        except PermissionError as e:
-            found = bad.setdefault((entry["kind"], entry["slot"]), {**entry, "problems": []})
-            found["problems"].append(str(e))
-    return list(bad.values())
-
-
-@mcp.tool(annotations=OVERWRITES)
-def install_presets(wait_seconds: float = 180.0, wait: bool | None = None,
-                    disk: Annotated[AcceptedElicitation[DiskModeEntered] | Asked, Resolve(_ask_disk_mode)] = None) -> dict[str, Any]:
-    """Copy staged presets into the Field's slots. Every staged file is checked first against what the Field's own files hold (name, octave, knobs, envelope, effect, LFO; drum kits and sampler presets more closely), and nothing is copied when one fails; an exact copy of a file the Field wrote is its own and always goes back. Needs the Field in disk mode: a client that shows forms asks the human for it inside this call (declining leaves the presets staged); otherwise ask with human_steps("disk_mode") and call this, which waits up to wait_seconds for the disk. The copy, the eject and the wait for the Field to return take longer than a chat tool call allows, so the work runs as a job (poll job_status for the result; wait=true forces waiting): it backs up the replaced files, copies and compares each one byte for byte, ejects, and waits for the Field to come back in normal mode."""
-    cfg = _cfg(); cfg.check("sound_design")
-    staged = P.staged_presets(HOME)
-    if not staged:
-        return {"installed": [], "message": "nothing staged"}
-    bad = _unfit_to_install(cfg)
-    if bad:
-        return {"installed": [], "failed": bad,
-                "message": "nothing was copied: a staged file is damaged, unlike anything the Field writes (which would be demoted to a sample), or for a slot the human keeps. Author it again or discard_staged it, then call install_presets"}
-    stop = _declined(disk, "in_disk_mode")
-    if stop:
-        return {"installed": [], "staged": staged, "message": stop + "; the presets stay staged (list_staged_presets, discard_staged)"}
-    if isinstance(_answer(disk), DiskModeEntered):
-        wait_seconds = min(wait_seconds, 30.0)      # the human says the disk is there; mounting takes seconds, not minutes
-    mounted = P.find_field_volume() is not None
-
-    def work(job):
-        _stage(job, "waiting for the OP-1 disk")
-        t0 = time.time(); vol = P.find_field_volume()
-        while vol is None and time.time() - t0 < wait_seconds:
-            jobs_check(_cancel(job))
-            time.sleep(2); vol = P.find_field_volume()
-        if vol is None:
-            return {"installed": [], "message": f"the OP-1 disk did not appear within {wait_seconds:.0f} s. Ask the human: " + HUMAN_STEPS["disk_mode"]}
-        _stage(job, "installing")
-        stamp = time.strftime("%Y-%m-%d-%H%M%S")
-        backup = os.path.join(HOME, "field-backup", stamp + "-replaced")
-        result = P.install_staged(HOME, vol, backup_dir=backup, record_dir=os.path.join(HOME, "field-backup", stamp + "-installed"))
-        if hasattr(os, "sync"):
-            os.sync()
-        ejected = P.eject_volume(vol) if not result["failed"] else False
-        if result["failed"]:
-            result["message"] = "some slots failed and the disk was left mounted; the staged files are kept. Do not eject from the Field while install_presets runs."
-        back = False
-        if not result["failed"]:     # after a failure the disk is left mounted on purpose, so there is nothing to wait for
-            _stage(job, "waiting for the Field to return to normal mode")
-            t1 = time.time()
-            while time.time() - t1 < 60:
-                if find_midi_output() and find_audio_input():
-                    back = True; break
-                time.sleep(2)
-        result.update({"ejected": ejected, "field_back_in_normal_mode": back, "backup_of_replaced": backup if result["backed_up"] else None,
-                       "next": "select the slot with select_sound and audition it" if back else "the Field did not come back within a minute. " + (HUMAN_STEPS["stuck_after_disk_mode"] if ejected else HUMAN_STEPS["exit_disk_mode"])})
-        return result
-    return _run_or_job("install_presets", "install", (0.0 if mounted else wait_seconds) + 70.0, wait, work)
-
-
-def _slot_copies(kind: str, slot: int) -> list[tuple[str, str]]:
-    """The copies of a slot's file on this computer, newest first, as (backup folder, file)."""
-    root = os.path.join(HOME, "field-backup")
-    out = []
-    for _, folder, _ in reversed(CA.copies(HOME)):
-        # the disk and an "-installed" folder have a user folder in each kind, a "-replaced" folder has the slots right there
-        places = (os.path.join(root, folder, kind, "user", f"{slot}.aif"), os.path.join(root, folder, kind, f"{slot}.aif"))
-        out += [(folder, p) for p in places if os.path.exists(p)][:1]
-    return out
-
-
 def _kit_map(slot: int, known: dict[str, Any] | None = None) -> tuple[KT.KitMap | None, str, str | None]:
-    """The saved map for the kit in a drum slot, where it comes from in words, and what to doubt about it. The newest map of the
-    kit that is there now serves, whichever slot it was made in. When there is none, the slot's own comes back with a doubt."""
-    known = known or CA.load(HOME)
-    card, there = CA.card_in(known, f"drum {slot}")
-    own, held = KT.load_kit_map(HOME, slot), CA.name_of(card) if card else ""
-    label = f"the map saved for drum slot {slot}" + (f" ({own.kit_name})" if own and own.kit_name else "")
-    if not held or held.isdigit() or there.get("doubt"):
-        return own, label, there.get("doubt") if own else None
-    maps = _maps_of(card)
-    if maps:
-        doubt = None if maps[0].sound or len(CA.named(known, held, "drum")) < 2 else f"there are several kits called {held!r}, and this map is from before the bridge noted which one it is of: soundcheck([\"drum {slot}\"]) finds out"
-        return maps[0], label if maps[0].slot == slot else f"the map of the kit {held!r}, which is in drum slot {slot} now (made when it was in slot {maps[0].slot})", doubt
-    return own, label, own and f"drum slot {slot} holds the kit {held!r} ({CA.evidence(there)}), and this map is of {'another kit of that name' if KT.is_called(own, held) else repr(own.kit_name or 'another kit')}: soundcheck([\"drum {slot}\"]) makes the right one"
+    """The map of the kit in a drum slot, what it is in words, and what to doubt about it."""
+    known = known or LB.load(HOME)
+    card = LB.card_in(known, f"drum {slot}")[0]
+    if card is None:
+        km = KT.load_kit_map(HOME, slot)
+        return km, f"the map last made of drum slot {slot}", km and f"nobody has read which kit drum slot {slot} holds now, and this map may be of another: soundcheck([\"drum {slot}\"]) finds out"
+    return _map_of(known, card), f"the map of {LB.called(card)}, the kit in drum slot {slot}", None
 
 
-def _maps_of(card: dict[str, Any]) -> list[KT.KitMap]:
-    """The saved maps of the kit a card is about, the newest first: those made of it, else those that only bear its name."""
-    saved = KT.saved_maps(HOME)
-    return [m for m in saved if m.sound == card["key"]] or [m for m in saved if KT.is_called(m, CA.name_of(card)) and (not m.sound or m.sound.startswith("told-"))]
+def _map_of(known: dict[str, Any], card: dict[str, Any]) -> KT.KitMap | None:
+    """The newest saved map of a kit, or of the one it is a variant of when its keys still play the same."""
+    saved, root = KT.saved_maps(HOME), LB.origin_of(known, card)
+    keys = [card["key"], *card.get("was", []), *([root["key"], *root.get("was", [])] if LB.same_keys(card) else [])]
+    return next((m for key in keys for m in saved if m.sound == key), None)
 
-
-def _slot_summary(path: str) -> dict[str, Any]:
-    try:
-        return P.read_preset(path).summary()
-    except ValueError as e:
-        return {"file": path, "error": str(e)}
-
-
-CATALOG = os.path.join(HOME, "engine-catalog.json")
-
-
-@mcp.tool(annotations=RW)
-def restore_slot(kind: Kind, slot: Slot, backup: str | None = None) -> dict[str, Any]:
-    """Stage an earlier sound of a slot, so that install_presets puts it back. By default the newest copy of a sound other than the one the last install put there: what that install overwrote, or what the human has saved in the slot since. other_backups lists the slot's other sounds, each with the backup folder to name for it."""
-    cfg = _cfg(); cfg.check_slot(kind, slot, "sound_design")
-    copies = [(folder, path, _slot_summary(path)) for folder, path in _slot_copies(kind, slot)]
-    ours = next((sound for folder, _, sound in copies if folder.endswith("-installed")), {})
-
-    def installed(sound: dict[str, Any]) -> bool:
-        """Whether the last install put it there. The Field writes the file anew when it saves a slot, and may call it by the slot's number then."""
-        return "name" in ours and sound["engine"] == ours["engine"] and sound["name"] in (ours["name"], str(slot))
-
-    if backup:
-        wanted = [c for c in copies if c[0] == backup]
-    else:
-        good = [c for c in copies if "error" not in c[2]]
-        wanted = [c for c in good if not installed(c[2])] or good or copies
-    if not wanted:
-        raise FileNotFoundError(f"no backup of {kind} {slot}" + (f" in {backup}" if backup else " in any backup folder"))
-    folder, src, preset = wanted[0]
-    if "error" in preset:
-        raise ValueError(f"the copy in {folder} is damaged: {preset['error']}")
-    dst = shutil.copy2(src, os.path.join(P.staging_dir(HOME), kind, f"{slot}.aif"))
-    others: list[dict[str, Any]] = []
-    seen = [preset]
-    for folder, _, sound in copies:
-        if sound not in seen:
-            seen.append(sound)
-            others.append({"backup": folder, **{k: sound[k] for k in ("engine", "name", "error") if k in sound}})
-    return {"staged": dst, "from": src, "other_backups": others, "preset": preset, "next": "install_presets in disk mode"}
-
-
-@mcp.tool(annotations=RW)
-def learn_engines() -> dict[str, Any]:
-    """Collect what the Field itself has written: every engine, effect and LFO type, with each distinct set of values, from all the disk copies on this computer and, in disk mode, from the mounted disk (which is copied first). author_synth_preset and author_sampler_preset stay within these values, so run it after the human loads unfamiliar presets into slots and enters disk mode. Two snapshots with the encoders at both ends show an engine's whole range at once (human_steps teach_engine). new_examples says how many sets were new."""
-    vol = P.find_field_volume()
-    if vol:
-        P.copy_volume(vol, os.path.join(HOME, "field-backup", time.strftime("%Y-%m-%d-%H%M%S") + "-disk"))
-    copies = P.backup_dirs(HOME)
-    if not copies:
-        raise FileNotFoundError("no mounted Field disk and no backup to learn from")
-    return P.learn_engines(copies, CATALOG)
-
-
-@mcp.tool(annotations=RW)
-def backup_disk() -> dict[str, Any]:
-    """With the Field in disk mode, copy all of its preset files to a dated backup folder."""
-    vol = P.find_field_volume()
-    if not vol:
-        return {"backed_up": False, "message": "the OP-1 disk is not mounted; " + human_steps("disk_mode")}
-    dst = os.path.join(HOME, "field-backup", time.strftime("%Y-%m-%d-%H%M%S") + "-disk")
-    n = P.copy_volume(vol, dst)
-    return {"backed_up": True, "path": dst, "files": n}
-
-
-# ------------------------------------------------------------------ playing
 
 @mcp.tool(annotations=RO)
 def validate_score(score: Annotated[dict[str, Any], Param(description='a score document, the format play takes and get_guide("score") describes')],
@@ -1683,8 +1786,8 @@ def _loaded() -> str | None:
     slot = state.get(f"{state.get('mode')}_slot")
     if not slot:
         return None
-    card, there = CA.card_in(CA.load(HOME), place := f"{state['mode']} {slot}")
-    return place + (f", {CA.name_of(card)}" if card and not there.get("doubt") else "")
+    card, _ = LB.card_in(LB.load(HOME), place := f"{state['mode']} {slot}")
+    return place + (f", {LB.called(card)}" if card else "")
 
 
 def _perform(cfg: Config, job: Job | None, score: Score, name: str, *, kind: str = "take", record: bool = True, reel: Reel | None = None, track: int | None = None,
@@ -1916,8 +2019,8 @@ def _take_wav(cfg: Config, id: str) -> str:
             return p
         raise FileNotFoundError(f"no WAV at {id}")
     tid = id[:-4] if id.lower().endswith(".wav") else id
-    if tid.startswith("check-") and os.path.isfile(CA.audio(HOME, _id(tid)[6:])):
-        return CA.audio(HOME, tid[6:])
+    if tid.startswith("check-") and os.path.isfile(LB.audio(HOME, _id(tid)[6:])):
+        return LB.audio(HOME, tid[6:])
     for sub in TAKE_FOLDERS:
         record = _find(cfg, tid, ".json", (sub,))
         own = read_json(record).get("wav") if record else None
@@ -2178,14 +2281,15 @@ def backup_tape(name: str = "tape", seconds: float | None = None, wait: bool | N
 
 @mcp.tool(annotations=SETS)
 def panic() -> str:
-    """Silence the Field: all notes off, the sustain pedal up and the pitch bend centred, on every channel."""
+    """Silence the Field: whatever plays is stopped, a take or a background job too, then all notes off, the sustain pedal up and the pitch bend centred, on every channel."""
     try:
         cfg = _cfg()
     except ValueError:              # damaged settings stop everything else, but a note that hangs has to end
         cfg = Config()
+    stopped = "".join(f"stopped {j.kind} '{j.name}'; " for j in JOBS.stop())
     with _device(cfg) as f:
         f.all_notes_off()
-    return "all notes off, pedal up, pitch bend centred"
+    return stopped + "all notes off, pedal up, pitch bend centred"
 
 
 # ------------------------------------------------------------------ sequencers
@@ -2227,7 +2331,7 @@ def cancel_job(job_id: str) -> dict[str, Any]:
 # ------------------------------------------------------------------ seeds from the player
 
 @mcp.tool(annotations=RW)
-def capture_seed(wait_seconds: float = 60.0, max_seconds: float = 40.0, silence_seconds: float = 4.0, name: str | None = None, wait: bool | None = None) -> dict[str, Any]:
+def capture_seed(wait_seconds: Annotated[float, Param(gt=0, le=600)] = 60.0, max_seconds: Annotated[float, Param(gt=0, le=600)] = 40.0, silence_seconds: Annotated[float, Param(gt=0, le=60)] = 4.0, name: str | None = None, wait: bool | None = None) -> dict[str, Any]:
     """Listen while the human plays on the Field: returns the notes, detected chords and progression, key and tempo guesses, encoder moves (if transmitted), and the audio of what they played. Ask the human to play first, then call this. With the default waits it runs as a background job: poll job_status while the human plays (cancel_job ends the listening early and keeps what was heard)."""
     cfg = _cfg()
 
@@ -2554,6 +2658,8 @@ def _check_input(cfg: Config, start: str, wav_path: str | None, text: str | None
         seconds = sf.info(_confine(wav_path)).duration
     else:
         raise FileNotFoundError("give wav_path (an existing WAV) or text")
+    if seconds > 600:
+        raise ValueError(f"{seconds:.0f} s of audio is more than one take can be: 600 s at most")
     longest = cfg.constraints.max_take_seconds
     if cfg.guided() and seconds > longest:
         raise PermissionError(f"guided mode: {seconds:.0f} s of audio is longer than a take may be (constraint max_take_seconds={longest:g})")
@@ -2564,12 +2670,12 @@ def _check_input(cfg: Config, start: str, wav_path: str | None, text: str | None
 def stream_to_tape(wav_path: str | None = None, text: str | None = None, voice: str | None = None, rate: int | None = None, gain_db: float = 0.0, start: Literal["record", "now", "play"] = "record",
                    track: ForTrack = None, bar: TapeBar = 1, layer: Layer = False, count_in_beats: float = 4.0, tempo: float | None = None, record: bool = True, name: str | None = None, wait: bool | None = None,
                    ready: Annotated[AcceptedElicitation[InputReady] | Asked, Resolve(_ask_input_ready)] = None) -> dict[str, Any]:
-    """Put audio from the Mac onto the Field's tape dry, with no vocoder: a WAV (any vocal, a rendered voice, a sample; under OP_BRIDGE_HOME only when the server is confined) or `text` the Mac speaks is streamed into the Field's USB input while the tape records; no notes are played. The human switches the input on: usb audio, and the input key pressed while in tape mode (human_steps input_to_tape; a client that shows forms asks for it inside this call). An input switched on from the input screen or synth mode feeds only the vocoder and the sampler. With start="record" the bridge winds the tape to `bar`, records on the selected track like record_to_tape, and stops; starts_on_tape_at_s says where the audio begins, and on_tape whether it is there. That takes firmware 1.7.6 and the Field's clock; without them, or with start="now", the human starts the recording (record held, play pressed) right before the call, and the audio streams at once. start="play" rehearses it against what is on the tape: it sends tape play, waits count_in_beats at `tempo` (default: the Field's) and streams. The USB return is kept as a take with the level heard and the lag between sent and heard audio, about 200 ms (speech_intelligibility on it gives STOI for spoken material; 0.94 was measured). Another dry route: a sampler preset authored from the WAV (6 s), installed and played onto the tape."""
+    """Put audio from the Mac onto the Field's tape dry, with no vocoder, and in stereo when it is: a WAV (a finished song or one of its stems, any vocal, a rendered voice, a sample; under OP_BRIDGE_HOME only when the server is confined) or `text` the Mac speaks is streamed into the Field's USB input while the tape records; no notes are played. The human switches the input on: usb audio, and the input key pressed while in tape mode (human_steps input_to_tape; a client that shows forms asks for it inside this call). An input switched on from the input screen or synth mode feeds only the vocoder and the sampler. With start="record" the bridge first sends a quiet chirp through the input and records nothing when it is not heard. Then it winds the tape, records on the selected track like record_to_tape, sends the audio so much earlier that its first sample is on the tape at `bar` (on bar 1, where the tape only begins, 0.3 s after it: starts_on_tape_at_s), and stops; on_tape says whether it is there. A song goes on as up to four stems of one length that together are the mix: one call for each with the same bar, from bar 2 on, at the song's tempo (set_tempo), and the human presses T1 to T4 between the calls; the stems then lie within a millisecond of each other. That takes firmware 1.7.6 and the Field's clock; without them, or with start="now", the human starts the recording (record held, play pressed) right before the call, and the audio streams at once. start="play" rehearses it against what is on the tape: it sends tape play, waits count_in_beats at `tempo` (default: the Field's) and streams. The USB return is kept as a take with the level heard and, for what streams at once, the lag between sent and heard audio, about 200 ms (speech_intelligibility on it gives STOI for spoken material; 0.94 was measured). Another dry route: a sampler preset authored from the WAV (6 s), installed and played onto the tape."""
     import soundfile as sf
     cfg = _cfg()
     seconds = _check_input(cfg, start, wav_path, text, voice, rate)
     declined = _declined(ready, "ready")
-    reel, track, stop = _before_tape(cfg, ready, seconds + 0.1, None, track, bar) if start == "record" else (Reel("the human started it"), track, {"aborted": declined} if declined else None)
+    reel, track, stop = _before_tape(cfg, ready, seconds + 0.3, None, track, bar) if start == "record" else (Reel("the human started it"), track, {"aborted": declined} if declined else None)
     if stop:
         return {"streamed": False, **stop}
     rolls = not reel.by_hand
@@ -2580,29 +2686,33 @@ def stream_to_tape(wav_path: str | None = None, text: str | None = None, voice: 
     else:
         src = _confine(wav_path)
     audio, ssr = sf.read(src, dtype="float32", always_2d=True)
-    mono = audio.mean(axis=1).astype(np.float32)
+    audio = audio[:, :2] if audio.shape[1] > 1 else np.repeat(audio, 2, axis=1)     # both sides, as they are
     bpm = float((None if rolls else tempo) or read_state().get("tempo_bpm") or 120.0)          # the bars of the tape are the Field's
+    bar_s, before = 240.0 / bpm, min(bar - 1, 1)        # it records from the bar before on, so that the first sound has time to arrive
+    arrives = 0.0 if before else 0.3                    # seconds after the bar's beginning; when a tape has only begun to run, nothing can be there yet
     count_in_s = float(count_in_beats) * 60.0 / bpm if start == "play" else 0.0
-    lead_s = 0.3 + count_in_s + (0.05 if start == "play" else 0.1 if rolls else 0.0)       # the tape runs up to 31 ms after the word
-    total_s = lead_s + len(mono) / ssr + 0.3
+    lead_s = 0.3 + count_in_s + (0.05 if start == "play" else 0.0)
+    total_s = (2.0 + before * bar_s + arrives if rolls else lead_s) + len(audio) / ssr + 0.3
 
     def work(job):
         with _device(cfg, job) as f:
             rate = int(f.audio["samplerate"]) if f.audio else int(ssr)      # with no audio device the recorder below says so
-            sent = an.resample(mono, ssr, rate).astype(np.float32)
+            sent = an.resample(audio, ssr, rate).astype(np.float32)
             lead = int(lead_s * rate)
             taped: dict[str, Any] = {}
             with _on_tape(f, reel, bar) if start != "play" else contextlib.nullcontext():
                 if rolls:
                     on = _right_track(f, track, job)
-                    sounds = np.flatnonzero(np.abs(sent) > 0.01 * np.abs(sent).max(initial=0.0))        # a voice cut out of a song may come in late
+                    loud = np.abs(sent).max(axis=1)
+                    sounds = np.flatnonzero(loud > 0.01 * loud.max(initial=0.0))        # a voice cut out of a song may come in late
                     silent = int(sounds[0]) / rate if len(sounds) else 0.0
-                    place = T.Place(bar, 60.0 / bpm, 0.1 + silent, 0.1 + len(sent) / rate)              # the audio begins a tenth of a second after the tape
+                    place = T.Place(bar, 60.0 / bpm, arrives + silent, arrives + len(sent) / rate)
                     over = _free_place(f, place, on, layer, job)
+                    f.wind(bar - before)
                 with (f.ear() if rolls else contextlib.nullcontext()) as ear:
                     if rolls:
-                        ear.wait()              # the audio is on its way as soon as the recorder starts
-                    with f.duplex_recorder(np.concatenate([np.zeros(lead, np.float32), sent, np.zeros(int(0.3 * rate), np.float32)]), gain=10 ** (gain_db / 20.0)) as rec:
+                        ear.wait()              # what it says about the start counts to the millisecond
+                    with f.duplex_recorder(np.zeros((1, 2), np.float32) if rolls else np.concatenate([np.zeros((lead, 2), np.float32), sent]), gain=10 ** (gain_db / 20.0)) as rec:
                         try:
                             end = time.perf_counter() + total_s + 0.2
                             time.sleep(0.3)
@@ -2610,9 +2720,18 @@ def stream_to_tape(wav_path: str | None = None, text: str | None = None, voice: 
                                 rec.mark("play")
                                 f.cc("tape_play", 127)
                             elif rolls:
+                                _stage(job, "listening whether the input is on")
+                                answer = T.input_answers(rec, _cancel(job))
+                                if answer is None:
+                                    raise RuntimeError("the Field does not hear the Mac: its input is off, or not on usb audio. Nothing was recorded. " + human_steps("input_to_tape"))
+                                if answer[0] / rate > before * bar_s + arrives - 0.06:
+                                    raise RuntimeError(f"the Mac's audio takes {answer[0] / rate * 1000:.0f} ms into the Field, too long to be there at bar {bar}. Nothing was recorded: begin at bar 2 or later")
                                 jobs_check(_cancel(job))
                                 began = f.roll(ear, record=True)
                                 began = rec.mark("tape") + int((began - time.perf_counter()) * rate)
+                                lead = began + int((before * bar_s + arrives) * rate) - answer[0]     # sent so much earlier as it needs to get there
+                                rec.cue(sent, lead)
+                                end = time.perf_counter() + (lead + answer[0] + len(sent) - rec.sent) / rate + 0.3
                             else:
                                 f.recording_since = time.perf_counter()
                             _stage(job, "streaming into the Field's input")
@@ -2621,12 +2740,14 @@ def stream_to_tape(wav_path: str | None = None, text: str | None = None, voice: 
                             f.cc("tape_stop", 127)
             r = rec.stop()
             if rolls:
-                if on:
-                    r.live_pair = usb_layout(r.audio.shape[1])[f"track{on}"]
-                taped = {"tape_track": on, **({} if on else {"track_not_seen": _TRACK_NOT_SEEN}), "bar": bar, "starts_on_tape_at_s": (bar - 1) * 240.0 / bpm + (lead - began) / rate,
-                         "on_tape": _found_on_tape(f, job, r, began, place, over)}
-        r.marks.append(("audio_start", lead))           # the playback starts with the recording's first sample
-        out: dict[str, Any] = {"streamed": True, "source_wav": src, "seconds": round(len(mono) / ssr, 2), "count_in_seconds": round(count_in_s, 2), "tempo_bpm": bpm, "start": start,
+                r.live_pair = MAIN_MIX              # where the input is heard, while the track that records it stays silent
+                took = Recording(np.concatenate([np.zeros((rate, 2), np.float32), sent]), rate)
+                pair = usb_layout(r.audio.shape[1]).get(f"track{on}", MAIN_MIX)
+                taped = {"tape_track": on, **({} if on else {"track_not_seen": _TRACK_NOT_SEEN}), "bar": bar, "starts_on_tape_at_s": round((bar - 1) * bar_s + arrives, 3),
+                         "input": {"delay_ms": round(answer[0] / rate * 1000, 1), "gain_db": round(20 * math.log10(answer[1]), 1)},
+                         "on_tape": _found_on_tape(f, job, took, int((1.0 - arrives) * rate), place, over, pair)}
+        r.marks.append(("audio_start", lead))           # the stream plays and records from the same first sample on
+        out: dict[str, Any] = {"streamed": True, "source_wav": src, "seconds": round(len(audio) / ssr, 2), "count_in_seconds": round(count_in_s, 2), "tempo_bpm": bpm, "start": start,
                                "audio_started_at_s": round(lead / rate, 3), **taped}
         if start == "record" and not rolls:
             out["started_by_hand"] = reel.by_hand
@@ -2635,23 +2756,21 @@ def stream_to_tape(wav_path: str | None = None, text: str | None = None, voice: 
         if not record:
             return out
         _stage(job, "analysing")
-        tracks = sounding_tracks(r.audio)
-        if len(tracks) > 1 and not (rolls and on):   # earlier takes play along on their own tracks: the one that follows what was sent is this one
-            r.live_pair = max(tracks.values(), key=lambda pair: an.envelope_lag(sent, r.pair(pair)[lead:].mean(axis=1), rate)[1])
+        if r.live_pair:                                 # something sounded. The input is heard on the main mix alone, together with the takes that play along
+            r.live_pair = MAIN_MIX
         analysis: dict[str, Any] = {"live_usb_channels": list(r.live_pair) if r.live_pair else None}
         if r.live_pair:
-            heard = r.pair()[lead:]
+            heard = an.beside(r.pair(), [r.pair(pair) for pair in sounding_tracks(r.audio).values()])[max(0, lead):]
             analysis.update({"peak_db": round(an.peak_db(heard), 1), "rms_db": round(an.rms_db(heard), 1)})
+        if r.live_pair and not rolls:
             try:
-                analysis["alignment"] = an.speech_intelligibility(sent, rate, heard, rate)
+                analysis["alignment"] = an.speech_intelligibility(sent.mean(axis=1), rate, heard, rate)
             except Exception as e:
                 analysis["alignment"] = {"error": f"{type(e).__name__}: {e}"}
-            if rolls:                       # what the Mac sends reaches the tape as late as it is heard
-                out["starts_on_tape_at_s"] = round(taped["starts_on_tape_at_s"] + (analysis["alignment"].get("lag_ms") or 200.0) / 1000.0, 3)
-            if analysis["alignment"].get("envelope_match", 1.0) < an.FOLLOWS:
+            if analysis["rms_db"] < -80 or analysis["alignment"].get("envelope_match", 1.0) < an.FOLLOWS:
                 analysis["hint"] = ("what came back does not follow what was sent, so the stream was most likely not heard and is not on the tape: the input is off or not on "
                                     "usb audio, and another sound was still ringing. " + human_steps("input_to_tape"))
-        else:
+        elif not r.live_pair:
             analysis["hint"] = "nothing came back: the input is off, not on usb audio, or no track is selected"
         return {**out, **_keep_take(cfg, r, new_id(name or "input-tape"), {"kind": "input", "source_wav": src, "speech_wav": src, "analysis": analysis, **{k: out[k] for k in taped}})}
     return _run_or_job("stream_to_tape", name or "input-tape", total_s + (12.0 if rolls else 3.0), wait, work)
@@ -2689,8 +2808,8 @@ def _range(kind: str, slot: int) -> tuple[int, int, str]:
     """The lowest and the highest note that work on the sound in a slot, and how that is known."""
     if kind == "drum":
         return DR.DRUM_FIRST_NOTE, DR.DRUM_LAST_NOTE, "the keys of a kit"
-    card, _ = CA.card_in(CA.load(HOME), f"synth {slot}")
-    if _checked(f"synth {slot}"):
+    card, _ = LB.card_in(LB.load(HOME), f"synth {slot}")
+    if card and card.get("check"):
         return *SC.playable(card["check"]), "by its soundcheck"
     root = (card or {}).get("file", {}).get("root")
     if root:
@@ -2718,42 +2837,101 @@ def _into_range(score: Score, sound: dict[str, Any] | None, auto_transpose: bool
     return score, said + ([f"{', '.join(map(label, outside))} lie outside the range of {kind} {slot}, {reach}"] if outside else [])
 
 
+def _pick(cfg: Config, job: Job | None, clips: list[np.ndarray], sr: int, want: str) -> list[dict[str, Any]]:
+    """Let Gemini hear sounds one after the other, all equally loud, and say of each what it is like and how near it comes to a wish."""
+    import soundfile as sf
+    folder = os.path.join(_sess_dir(cfg), "reviews")
+    os.makedirs(folder, exist_ok=True)
+    asked = []
+    with concurrent.futures.ThreadPoolExecutor(4) as pool:
+        for first in range(0, len(clips), HE.PICK_AT_ONCE):
+            some = clips[first: first + HE.PICK_AT_ONCE]
+            sheet = np.zeros((int((1 + HE.PICK_EVERY * len(some)) * sr), 1), np.float32)
+            for i, clip in enumerate(some):
+                x = clip.mean(axis=1)
+                at, fade = int((1 + HE.PICK_EVERY * i) * sr), min(len(x), int(0.05 * sr))
+                x[-fade:] *= np.linspace(1.0, 0.0, fade)
+                sheet[at: at + len(x), 0] = 0.5 * x / (np.abs(x).max() + 1e-9)
+            wav = os.path.join(folder, new_id("rolls") + f"-{first + 1}.wav")
+            sf.write(wav, sheet, sr, subtype="FLOAT")
+            asked.append(pool.submit(_ask_model, cfg, job, wav, HE.pick_question(want, len(some)), None))
+        reviews = [_outcome(a, job) for a in asked]
+    out: list[dict[str, Any]] = []
+    for review in reviews:
+        if not review.get("answer"):
+            raise RuntimeError(review["assessment"])
+        out += [{"fit": max(0, min(10, x["fit"])), "heard": x["heard"]} for x in review["answer"]["sounds"]]
+    return out
+
+
 @mcp.tool(annotations=ToolAnnotations(read_only_hint=False, destructive_hint=True, open_world_hint=True))
-def sound_search(slot: Slot, want: str, iterations: Annotated[int, Param(ge=1, le=24)] = 6, note: str | None = None, seconds: Seconds = 1.0, wait: bool | None = None) -> dict[str, Any]:
-    """Explore a synth slot by randomizing it (CC 62) and auditioning each roll, scored against `want` (for example "dark sustained bass" or "bright short pluck"). Every roll comes back with its tags and measurements and the best one is named, but the Field cannot recall an earlier roll: the LAST roll is what stays loaded, so when the best was earlier, roll again toward it or accept the last. The saved preset is untouched until the human holds the sound key for two seconds, which keeps the loaded roll. Randomizing changes values no CC reaches, so do not search a slot the human set up unless they asked. More than a few rolls run as a job."""
-    cfg = _cfg(); cfg.check_slot("synth", slot); cfg.check("sound_design")
-    m = pitch_to_midi(note) if note else _centre(CA.card_in(CA.load(HOME), f"synth {slot}")[0])
+def sound_search(slot: Annotated[str, Param(description='the synth slot whose sound is to be randomized, like "synth 5"')], want: str, name: Annotated[str, Param(description="what the best rolls are called in the library, like \"dusk bass\": the second is \"dusk bass 2\"")], iterations: Annotated[int, Param(ge=2, le=16)] = 6,
+                 keep: Annotated[int, Param(ge=1, le=4, description="how many of the best go into the library")] = 2, note: str | None = None, seconds: Annotated[float, Param(gt=0, le=1.5, description="how long the note is held")] = 1.0,
+                 hear: Annotated[bool | None, Param(description="whether Google's Gemini listens to the rolls and picks. Without it: when the human has saved a key. false: nothing is sent to Google, and rules pick by what was measured")] = None, wait: bool | None = None) -> dict[str, Any]:
+    """Let the Field make up sounds and keep the best: it randomizes the sound in a synth slot (CC 62) again and again, each roll is played and read off the Field, and Gemini listens to them all and says how near each comes to `want`, in the human's words (for example "a round bass for a slow dub track"); about one cent. A roll keeps the engine, so choose a slot whose engine can do it, or load one with load_sounds first. The best rolls go into the library, and the slot gets back the sound it held, with every knob as it stood. Most rolls come out as plucks; the attack, decay, sustain and release of set_parameters make pads and basses of them. load_sounds puts a kept one into any slot. The right one is usually among the first two, so keep two and compare them. Runs as a job; the Field changes between its connect screen and its sounds meanwhile."""
+    cfg = _cfg(); cfg.check("sound_select")
+    place = _for_design(cfg, slot)
+    if hear:
+        GE.api_key(HOME)
+    listening = hear is not False and GE.status(HOME)["configured"]
 
     def work(job):
-        rolls = []
-        t0 = time.monotonic()
-        with _device(cfg, job) as f:
-            _load(f, "synth", slot)
-            for i in range(iterations):
-                jobs_check(_cancel(job))
-                _stage(job, f"roll {i + 1} of {iterations}")
-                f.cc("randomize", 127); time.sleep(0.25)
-                with f.recorder() as rec:
-                    time.sleep(0.25)
-                    on, off = strike(f, rec, [m], 100, seconds, 1.2)
-                r = rec.stop()
-                if r.live_pair is None:
-                    rolls.append({"roll": i + 1, "silent": True}); continue
-                sound = SO.characterize(r.pair(), r.samplerate, on, off, m); deep = sound.pop("features")
-                rolls.append({"roll": i + 1, **sound, "measured": {k: deep.get(k) for k in ("attack_ms", "sustain_ratio_db", "centroid_hz", "odd_even_db", "inharmonic_share", "brightness_change", "level_mod_hz")}, "brightness_hz": deep["centroid_hz"], "attack_ms": deep["attack_ms"], "sustain_db": deep["sustain_ratio_db"], "peak_db": deep["peak_db"]})
-        # inline, the ranking gets what is left of the tool call after the rolls; as a job every request may take its full time
-        deadline = t0 + max(1.0, SYNC_LIMIT - 1.0) if job is None and wait is not True else None
-        ranked = JU.rank([r for r in rolls if not r.get("silent")], want, top=len(rolls), deadline=deadline, cancel=_cancel(job), progress=lambda text: _stage(job, text))
-        best = ranked["ranked"][0] if ranked["ranked"] else None
-        out = {"slot": slot, "want": want, "judge": ranked["judge"], "rolls": rolls,
-               "best_roll": best[1]["roll"] if best else None, "best_score": round(float(best[0]), 3) if best else None,
-               "loaded_now": f"roll {len(rolls)}, the last one; the Field cannot recall an earlier roll, so if the best was earlier, roll again toward it or accept this one",
-               "to_keep": "ask the human to hold the sound key for two seconds, which saves the loaded sound as a snapshot",
-               "to_discard": "revert_sound() brings the saved preset back"}
-        if ranked.get("fallback"):
-            out["fallback"] = ranked["fallback"]
-        return out
-    return _run_or_job("sound_search", f"search-synth-{slot}", 0.5 + iterations * (seconds + 1.7) + 1.0 + JU.expected_rank_seconds(iterations), wait, work)
+        rolls: list[dict[str, Any]] = []
+        clips: dict[int, np.ndarray] = {}
+        with _sound_put_back(cfg, job):
+            _stage(job, "reading the slot")
+            with _files(cfg, job) as files, OWN_FILES:
+                known = LB.load(HOME)
+                LB.make_room(HOME, known, files, [place], {})               # what the slot holds is safe
+                LB.save(HOME, known)
+            held = LB.card_in(known, place)[0]
+            if held is None:
+                raise ValueError(f"{place} is empty")
+            m = pitch_to_midi(note) if note else _centre(held)
+            base = P.read_preset(LB.file_of(HOME, held))
+            own = _owe(place, held["id"])
+            try:
+                for i in range(1, iterations + 1):
+                    jobs_check(_cancel(job))
+                    _stage(job, f"roll {i} of {iterations}")
+                    with _device(cfg, job) as f:
+                        _load(f, *_split(place))
+                        f.cc("randomize", 127); time.sleep(0.25)
+                        with f.recorder() as rec:
+                            time.sleep(0.25)
+                            on, off = strike(f, rec, [m], 100, seconds, 1.2)
+                    r = rec.stop()
+                    if r.live_pair is None:
+                        rolls.append({"roll": i, "silent": True}); continue
+                    clips[i] = r.pair()[on: on + int((HE.PICK_EVERY - 0.3) * r.samplerate)]
+                    sound = SO.characterize(r.pair(), r.samplerate, on, off, m); deep = sound.pop("features")
+                    with _files(cfg, job) as files:
+                        settings = LB.settings_in(files, place)
+                    rolls.append({"roll": i, **sound, "peak_db": deep["peak_db"], "settings": settings})
+            finally:
+                _give_back(cfg, place, own)
+        heard, why = [], None
+        if listening and clips:
+            try:
+                heard = _pick(cfg, job, list(clips.values()), r.samplerate, want)
+            except (ValueError, OSError, RuntimeError) as e:
+                why = f"Gemini did not answer ({e}), so rules picked by what was measured"
+        sounding = [x for x in rolls if not x.get("silent")]
+        for x, said in zip(sounding, heard):
+            x.update(said)
+        ranked = sorted(((x["fit"], x) for x in sounding), key=lambda x: -x[0]) if heard else SO.local_rank(sounding, want)
+        kept = []
+        with OWN_FILES:
+            known = LB.load(HOME)
+            for score, roll in ranked[:keep]:
+                card = LB.add(HOME, known, P.preset_bytes(P.PresetFile(base.form_type, base.chunks, {**roll["settings"], "name": P.normalize_preset_name(name)[0]})), name, LB.MADE_HERE)
+                LB.say(card, f"a random roll of {held['id']}, chosen for: {want}" + (f". Heard as: {roll['heard']}" if heard else ""), False)
+                kept.append({"sound": card["id"], "roll": roll["roll"], **({"fit": f"{score} of 10", "heard": roll["heard"]} if heard else {"score": round(float(score), 1)})})
+            LB.save(HOME, known)
+        shown = ("roll", "silent", "fit", "heard") if heard else ("roll", "silent", "tags", "peak_db")
+        return {"kept": kept, "rolls": [{k: x[k] for k in shown if k in x} for x in rolls], "picked_by": GE.DEFAULT_MODEL if heard else "rules, by what was measured", **({"fallback": why} if why else {}), "slot_holds_again": own,
+                "next": f"load_sounds({{\"{place}\": \"{kept[0]['sound']}\"}}) and soundcheck([\"{place}\"]) tell what it is really like, or soundcheck(sounds=[...]) without loading it for good; remove_sound takes one out again" if kept else "every roll was silent"}
+    return _run_or_job("sound_search", "search-" + place.replace(" ", "-"), 15.0 + iterations * (seconds + 7.0) + (15.0 if listening else 0.0), wait, work)
 
 
 @mcp.tool(annotations=RO)
@@ -2826,14 +3004,17 @@ def play_arrangement_part(arrangement: Arrangement, part: str, record: bool = Tr
 
 def _effect_of(kind: str, slot: int | None) -> str | None:
     """The effect the sound in a slot was saved with."""
-    card, _ = CA.card_in(CA.load(HOME), f"{kind} {slot}")
-    return card["file"]["fx"]["type"] if card and card.get("file") else None
+    card, _ = LB.card_in(LB.load(HOME), f"{kind} {slot}")
+    return card["file"]["fx"]["type"] if card else None
 
 
-def _turn_effect(cfg: Config, cc_names: list[str], fx_type: str | None, knobs: dict[str, float]) -> dict[str, Any]:
-    """Send an effect's knobs by name, or by position when the type is unknown, on the patch or the master bus; what was set."""
+def _turn_effect(cfg: Config, cc_names: list[str], fx_type: str | None, knobs: dict[str, float], place: tuple[str, int] | None = None) -> dict[str, Any]:
+    """Send an effect's knobs by name, or by position when the type is unknown, on the patch or the master bus; what was set. The
+    messages turn the sound that is on, so one in another place is loaded first."""
     values = FX.knob_values(fx_type, knobs)
     with _device(cfg) as f:
+        if place:
+            _load(f, *place)
         for i, v in values.items():
             f.cc(cc_names[i], v)
     out: dict[str, Any] = {"set": {FX.labels(fx_type)[i]: v for i, v in values.items()}}
@@ -2843,15 +3024,18 @@ def _turn_effect(cfg: Config, cc_names: list[str], fx_type: str | None, knobs: d
 
 
 @mcp.tool(annotations=SETS)
-def set_effect(knobs: dict[str, float], fx_type: FxType | None = None, kind: Kind = "synth", slot: Slot | None = None) -> dict[str, Any]:
-    """Turn the loaded patch's effect by knob name, values 0-127: e.g. {"feedback": 90, "mix": 64} on a delay, {"bits": 30, "rate": 40} on terminal, {"lows": 40, "highs": 100} for the nitro's two frequencies. On the fazer, "rate_hz" takes the speed as a sweep rate in Hz (0.15 to 69) instead of a CC value. Give fx_type when the slot file is stale or unknown; otherwise it is read from the slot's saved file (slot defaults to the last selected). Knob positions "1"-"4" always work. Values stay on the patch until revert_sound."""
+def set_effect(knobs: dict[str, float], fx_type: FxType | None = None, kind: OnKind = None, slot: Slot | None = None) -> dict[str, Any]:
+    """Turn the effect of a sound by knob name, values 0-127: e.g. {"feedback": 90, "mix": 64} on a delay, {"bits": 30, "rate": 40} on terminal, {"lows": 40, "highs": 100} for the nitro's two frequencies. On the fazer, "rate_hz" takes the speed as a sweep rate in Hz (0.15 to 69) instead of a CC value. With kind and slot that sound is loaded first, without them it is the loaded one. Which effect it has is known from the last soundcheck; give fx_type when the human has chosen another since. Knob positions "1"-"4" always work. Values stay on the sound until revert_sound."""
     cfg = _cfg(); cfg.check("sound_design")
+    if (kind is None) != (slot is None):
+        raise ValueError("kind and slot go together: give both to turn the effect of that sound, or neither for the loaded one")
+    if slot is not None:
+        cfg.check_slot(kind, slot)
     st = read_state()
-    if slot is None:
-        slot = st.get("synth_slot") if kind == "synth" else st.get("drum_slot")
-    t = fx_type or _effect_of(kind, slot)
-    return {"effect": t, **_turn_effect(cfg, FX.PATCH_KNOBS, t, knobs),
-            "note": "live edit on the loaded patch; it stays until revert_sound"}
+    on = (kind, slot) if slot is not None else (st.get("mode"), st.get(f"{st.get('mode')}_slot"))
+    t = fx_type or _effect_of(*on)
+    return {"effect": t, **_turn_effect(cfg, FX.PATCH_KNOBS, t, knobs, (kind, slot) if slot is not None else None),
+            "note": "live edit on the loaded sound; it stays until revert_sound"}
 
 
 @mcp.tool(annotations=SETS)
@@ -2898,9 +3082,11 @@ def take_spectrogram_resource(id: str) -> bytes:
 
 @mcp.resource("opbridge://takes/{id}.wav", mime_type="audio/wav")
 def take_audio_resource(id: str) -> bytes:
-    """The recorded audio of a take, audition or seed, the file as saved (hear_take cuts an excerpt as an audio block)."""
+    """The recorded audio of a take, audition or seed, the file as saved, up to 100 MB, which is almost five minutes (hear_take cuts an excerpt as an audio block)."""
     try:
         with open(_take_wav(_cfg(), id), "rb") as f:
+            if (size := os.fstat(f.fileno()).st_size) > 100_000_000:         # it goes out as one line of text, and nothing else is answered meanwhile
+                raise ResourceError(f"{id} has {size // 1_000_000} MB, too much for one answer: hear_take(\"{id}\") cuts out a part")
             return f.read()
     except FileNotFoundError as e:
         raise ResourceError(str(e)) from e
@@ -2918,6 +3104,68 @@ def run(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, pat
     (a tunnel hands the URL to remote clients), so stdio and local serving stay unconfined unless asked."""
     global CONFINED
     CONFINED = bool(public) if confine is None else bool(confine)
+    try:
+        _serve(transport, host, port, path_secret, public)
+    finally:
+        _leave()
+
+
+def end_well(stdio: bool) -> None:
+    """For a process that is nothing but this server: see to it that it lets go of the Field also when a signal ends it, and, over
+    stdio, that it does end when its client is gone."""
+    for name in ("SIGTERM", "SIGHUP"):
+        if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) is not signal.SIG_IGN:         # as nohup leaves it, to outlive its terminal
+            signal.signal(getattr(signal, name), _ended)
+    if stdio:
+        with contextlib.suppress(OSError):          # a copy of its end of the line, because the SDK puts something else in the place of 0
+            threading.Thread(target=_end_with_the_client, args=(os.dup(0),), name="op-bridge-client", daemon=True).start()
+
+
+def _leave() -> None:
+    """What comes before the end of the server, however it ends: everything that runs is stopped, so that no note hangs, no tape
+    runs on and the Field does not stay on its connect screen. A client that has closed the connection kills its server after a
+    few seconds, so what does not come to its own end by then is cut short."""
+    global _leave_by
+    JOBS.stop(over=True)
+    _leave_by = _leave_by or time.monotonic() + LAST
+    while _device_lock.locked() and time.monotonic() < _leave_by:
+        time.sleep(0.02)
+    if f := _playing:
+        def let_go():
+            with contextlib.suppress(Exception):
+                f.let_go()
+        last = threading.Thread(target=let_go, daemon=True)         # what holds it up may hold the port too
+        last.start(); last.join(0.5)
+
+
+_leave_by: float | None = None
+LAST = 3.0                      # seconds that what still runs gets to come to its own end
+GRACE = 6.0                     # seconds a server may outlive its client: what stops at all has stopped by then
+
+
+def _ended(number: int, _frame: Any) -> None:
+    """The server is told to end by a signal, which would otherwise end it at once, in the middle of a note."""
+    _leave()
+    signal.signal(number, signal.SIG_DFL)
+    os.kill(os.getpid(), number)
+
+
+def _end_with_the_client(line: int) -> None:
+    """End a server whose client is gone, even when something in it hangs that nothing can stop. It would live on, unseen, and hold
+    the Field, and every other server would find it busy."""
+    try:
+        client = select.poll()
+        client.register(line, select.POLLHUP)       # macOS says that the other end is closed only to who asks for it, and wakes nobody up for it
+        while not any(what & select.POLLHUP for _, what in client.poll(0)):
+            time.sleep(1.0)
+    except (AttributeError, OSError, ValueError):       # no such thing here, or no client to look after
+        return
+    time.sleep(GRACE)
+    _leave()
+    os._exit(1)
+
+
+def _serve(transport: str, host: str, port: int, path_secret: str | None, public: bool) -> None:
     if transport == "stdio":
         _server.run(transport="stdio")
         return
@@ -2926,4 +3174,7 @@ def run(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, pat
     # Behind a tunnel the Host header is the tunnel's, so the DNS-rebinding check must be off. Locally, None lets the SDK
     # allow the loopback hosts; settings with the check on and no allowed_hosts would refuse every request with 421.
     sec = TransportSecuritySettings(enable_dns_rebinding_protection=False) if public else None
-    _server.run(transport="streamable-http", host=host, port=port, streamable_http_path=path, transport_security=sec)
+    import uvicorn
+    app = _server.streamable_http_app(host=host, streamable_http_path=path, transport_security=sec)
+    # as the SDK serves it, except that a call that is still at work when the server is told to end gets one second, and not all it wants
+    uvicorn.run(app, host=host, port=port, log_level=_server.settings.log_level.lower(), timeout_graceful_shutdown=1)

@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import subprocess
 import sys
 import urllib.error
@@ -228,6 +229,25 @@ def test_silence_has_no_answer_and_is_not_sent(tmp_path, monkeypatch, recording)
     assert not google.sent and result["answer"] is None and not result["usable"] and "silent" in result["observations"]
 
 
+@pytest.mark.skipif(shutil.which("bash") is None, reason="the script needs bash")
+def test_the_key_script_takes_no_key_for_a_name(tmp_path):
+    """Somebody typed the key where the name goes. It was saved as a name, which no program that lists names takes for a secret."""
+    def save(*args, typed):
+        return subprocess.run(["bash", str(REPO / "scripts" / "set-secret.sh"), *args], input=typed + "\n", env={**os.environ, "HOME": str(tmp_path)}, capture_output=True, text=True)
+    store = tmp_path / "Music" / "op-bridge" / "secrets.env"
+    for wrong in (["made-up-key-1"], ["GEMINI_API_KEY", "made-up-key-1"], ["GEMINI_API_KEY=made-up-key-1"], ["MADE_UP_KEY_1"], []):
+        out = save(*wrong, typed="made-up-key-1")
+        assert out.returncode and not store.exists() and "Nothing was saved" in out.stderr, wrong
+        assert "key-1" not in out.stdout + out.stderr and "KEY_1" not in out.stderr and ("shell's history" in out.stderr) == bool(wrong), "what was typed is not repeated"
+    os.makedirs(store.parent)
+    store.write_text("ANOTHER_KEY=made-up-key-2\n")
+    for key in ("made-up-key-1", "made-up-key-3"):
+        out = save("GEMINI_API_KEY", typed=key)
+        assert out.returncode == 0 and "made-up" not in out.stdout + out.stderr
+    assert store.read_text().splitlines() == ["ANOTHER_KEY=made-up-key-2", "GEMINI_API_KEY=made-up-key-3"] and store.stat().st_mode & 0o777 == 0o600
+    assert G.api_key(store.parent) == "made-up-key-3"
+
+
 @pytest.mark.skipif(not (REPO / ".git").exists(), reason="not a checkout")
 def test_git_takes_no_file_a_key_may_be_in():
     """Everything under tests/fixtures is let in again after the rules against key files."""
@@ -262,9 +282,9 @@ def test_defaults_never_upload_and_invalid_routing_is_rejected():
 
 def test_a_saved_key_is_found_when_it_is_used_and_reaches_no_other_program(tmp_path):
     """Keys used to be copied into the environment at the start, which every program the bridge starts inherits."""
-    (tmp_path / "secrets.env").write_text("GEMINI_API_KEY=not-a-real-key\nTYPESAFE_API_KEY=nor-is-this\n")
-    script = ("import os, subprocess, sys; from op_bridge import gemini, judge, server\n"
-              "assert gemini.status(server.HOME)['configured'] and judge.jev_available()\n"
+    (tmp_path / "secrets.env").write_text("GEMINI_API_KEY=not-a-real-key\nANOTHER_KEY=nor-is-this\n")
+    script = ("import os, subprocess, sys; from op_bridge import gemini, server\n"
+              "assert gemini.status(server.HOME)['configured']\n"
               "print(subprocess.run([sys.executable, '-c', 'import os; print(sorted(k for k, v in os.environ.items() if \"real-key\" in v or \"nor-is\" in v))'], capture_output=True, text=True).stdout)")
     env = {k: v for k, v in os.environ.items() if not k.endswith("_API_KEY")} | {"OP_BRIDGE_HOME": str(tmp_path)}
     out = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True)

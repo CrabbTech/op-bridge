@@ -8,15 +8,14 @@ import numpy as np
 import pytest
 import soundfile as sf
 
-from op_bridge import authoring as AU, knowledge, presets as P, sampler as S, sequencers as SQ, server as srv, session
+from op_bridge import knowledge, presets as P, sampler as S, sequencers as SQ, server as srv, session
 from op_bridge.player import TakeResult, play_score
 from op_bridge.score import Note, Score, pitch_to_midi, validate
 from op_bridge.session import Config
 
 REAL_HOME = os.path.expanduser("~/Music/op-bridge")
 BACKUP_ROOT = os.path.join(REAL_HOME, "field-backup")
-CATALOG = os.path.join(REAL_HOME, "engine-catalog.json")
-needs_backup = pytest.mark.skipif(not (os.path.isdir(BACKUP_ROOT) and os.path.isfile(CATALOG)), reason="no Field backups on this machine")
+needs_backup = pytest.mark.skipif(not os.path.isdir(BACKUP_ROOT), reason="no Field backups on this machine")
 
 
 @pytest.fixture
@@ -26,7 +25,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
-    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
     return str(d)
 
 
@@ -45,9 +43,8 @@ def test_one_name_rule_for_synth_sampler_and_drum_presets(tmp_path):
     for bad in ("", "!!!", "   "):
         with pytest.raises(ValueError):
             P.normalize_preset_name(bad)
-    assert P.make_synth_preset(P.silent_template(), "cluster", "A Sixteen Char Nm").name == "a sixteen ch"
     wav = str(tmp_path / "s.wav"); sf.write(wav, np.full(4410, 0.5, np.float32), 44100)
-    pre, notes = S.make_sampler_preset(wav, "My Sample!", "C4", catalog_path=str(tmp_path / "none.json"))
+    pre, notes = S.make_sampler_preset(wav, "My Sample!", "C4")
     assert pre.meta["name"] == "my sample" and "name_truncated" in notes and S.check_sampler_preset(pre) == []
     # the sampler validator now flags characters the Field never writes, not only the length
     bad = P.PresetFile(pre.form_type, list(pre.chunks), dict(pre.meta)); bad.meta["name"] = "Loud"
@@ -65,51 +62,6 @@ def test_every_field_written_name_passes_the_rule_unchanged():
     assert len(names) >= 20
     for n in names:
         assert P.normalize_preset_name(n) == (n, None), n
-
-
-# --------------------------------------------------------------------------- compose_synth_preset
-
-@needs_backup
-def test_composed_synth_presets_drop_the_factory_folder_marker_like_the_fields_own_snapshots():
-    # the Field writes original_folder on factory and browser items only; its own snapshots and imports lack it
-    lacking = [p for p in glob.glob(os.path.join(BACKUP_ROOT, "*", "synth", "snapshot", "*.aif")) if "original_folder" not in P.read_preset(p).meta]
-    assert lacking, "expected Field-written snapshots without original_folder"
-    engines = [e for e in P.known_engine_ids(CATALOG)["synth"] if e != "sampler"]
-    assert engines
-    for engine in engines[:3]:
-        pf, notes = AU.compose_synth_preset(REAL_HOME, CATALOG, engine, "opb pad")
-        assert "original_folder" not in pf.meta and pf.name == "opb pad" and pf.engine == engine
-
-
-@needs_backup
-def test_composing_a_sampler_keeps_the_examples_region_and_passes_the_sampler_validator():
-    pf, notes = AU.compose_synth_preset(REAL_HOME, CATALOG, "sampler", "x", knobs=[0, 0, 1, 0])
-    src = P.read_preset(P.factory_example(REAL_HOME, "sampler"))
-    assert pf.meta["knobs"] == src.meta["knobs"], "the four knobs are positions on this file's audio, not ranges from other files"
-    assert notes["knobs_kept_from_example"] == [1, 2, 3, 4] and "author_sampler_preset" in notes["hint"]
-    assert S.check_sampler_preset(pf) == [] and "original_folder" not in pf.meta
-    pf2, _ = AU.compose_synth_preset(REAL_HOME, CATALOG, "sampler", "x", knobs=[0, 0, 0, 1], adsr=[0.1, 0.2, 1.0, 0.3])
-    assert pf2.meta["knobs"][:4] == src.meta["knobs"][:4] and S.check_sampler_preset(pf2) == []
-
-
-# --------------------------------------------------------------------------- drum kits
-
-
-def test_install_presets_refuses_staged_files_the_field_would_demote(home, tmp_path):
-    wav = str(tmp_path / "s.wav"); sf.write(wav, np.full(4410, 0.5, np.float32), 44100)
-    pre, _ = S.make_sampler_preset(wav, "bad", "C4", catalog_path=str(tmp_path / "none.json"))
-    pre.meta["knobs"][3] = 32767
-    assert any("end" in p for p in AU.check_preset(pre))
-    P.stage_preset(home, "synth", 1, pre)
-    assert AU.check_staged(home) and AU.check_staged(home)[0]["slot"] == 1
-    res = srv.install_presets(wait_seconds=0)
-    assert res["installed"] == [] and res["failed"][0]["kind"] == "synth" and "demoted" in res["message"]
-    assert os.path.exists(os.path.join(home, "staging", "synth", "1.aif")), "the staged file is kept for the model to fix or discard"
-    srv.discard_staged("synth", 1)
-    good, _ = S.make_sampler_preset(wav, "ok", "C4", catalog_path=str(tmp_path / "none.json"))
-    P.stage_preset(home, "synth", 1, good)
-    assert AU.check_staged(home) == []
-    assert AU.check_preset(good) == [] and AU.check_preset(P.silent_template()) == []
 
 
 # --------------------------------------------------------------------------- sampler level and the end marker
@@ -133,9 +85,9 @@ def test_quiet_cuts_are_reported_by_the_builder_and_by_sample_from_take(home, tm
     wav = str(tmp_path / "quiet.wav")
     t = np.arange(44100) / 44100
     sf.write(wav, (0.05 * np.sin(2 * np.pi * 220 * t)).astype(np.float32), 44100)        # -26 dBFS
-    pre, notes = S.make_sampler_preset(wav, "quiet", "A3", catalog_path=str(tmp_path / "none.json"))
+    pre, notes = S.make_sampler_preset(wav, "quiet", "A3")
     assert notes["audio"]["peak_dbfs"] < -20 and "normalize_db=-1.0" in notes["level"] and "gain" in notes["level"]
-    _, loud_notes = S.make_sampler_preset(wav, "quiet", "A3", gain=4.0, catalog_path=str(tmp_path / "none.json"))
+    _, loud_notes = S.make_sampler_preset(wav, "quiet", "A3", gain=4.0)
     assert "level" not in loud_notes
     cfg = Config.load(); cfg.current_session = "lvl"; cfg.save()
     d = session.session_dir("lvl")
@@ -235,8 +187,7 @@ def test_guides_state_what_was_verified_and_name_only_real_tools():
 def test_human_steps_follow_the_manual_and_claim_nothing_unverified():
     assert "two seconds" in srv.human_steps("save_preset") and "three seconds" not in srv.human_steps("save_preset")
     assert "snapshot" in srv.human_steps("save_preset")
-    disk = srv.human_steps("disk_mode")
-    assert "MIDI and audio are off" not in disk and "unverified" in disk
+    assert "Do not hold COM" in srv.human_steps("field_stuck") and "T4 without shift" in srv.human_steps("open_files")
     step = srv.human_steps("sample_from_input")
     assert "that key receives the sample" not in step and "does not say where" in step
     readme = open(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "README.md")).read()

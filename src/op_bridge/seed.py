@@ -9,7 +9,7 @@ import mido
 import numpy as np
 
 from . import analysis as an
-from .device import Field, Recorder, clock_bpm, note_spans
+from .device import Field, Recorder, Watch, clock_bpm, note_spans
 from .notes import PITCH_NAMES, midi_to_name
 from .session import SCALES
 
@@ -103,6 +103,7 @@ def capture_seed(field: Field, wait_seconds: float = 60.0, max_seconds: float = 
     r = None
     with field.ear() as ear:
         rec: Recorder | None = field.recorder().start() if record_audio and field.audio is not None else None
+        cancel = Watch(cancel, rec)
         try:
             t_start = last_activity = time.perf_counter()
             while True:
@@ -128,7 +129,7 @@ def capture_seed(field: Field, wait_seconds: float = 60.0, max_seconds: float = 
                     break
                 if first is not None and (now - first > max_seconds or (not held and now - last_activity > silence_seconds)):
                     break
-                if cancel is not None and cancel.is_set():
+                if cancel.is_set():
                     break
                 time.sleep(0.005)
             if rec:
@@ -137,7 +138,7 @@ def capture_seed(field: Field, wait_seconds: float = 60.0, max_seconds: float = 
             if rec:
                 r = rec.stop()
     if first is None:
-        return {"captured": False, "reason": "cancelled before anything was played" if cancel is not None and cancel.is_set() else f"nothing played within {wait_seconds:.0f} s"}
+        return {"captured": False, "reason": "cancelled before anything was played" if cancel.is_set() else f"nothing played within {wait_seconds:.0f} s"}
     notes = [{"t": round(on, 4), "pitch": n, "name": midi_to_name(n), "velocity": v, "duration": None if off is None else round(off - on, 3)}
              for on, off, n, v in note_spans(messages)]
     # chords: note-ons within 80 ms of each other

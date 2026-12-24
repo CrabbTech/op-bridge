@@ -382,6 +382,15 @@ def resample(x: np.ndarray, sr: int, target: int) -> np.ndarray:
     return resample_poly(x, int(target) // g, int(sr) // g, axis=0)
 
 
+def beside(mix: np.ndarray, parts: list[np.ndarray]) -> np.ndarray:
+    """What a mix holds beside some of its parts (all frames x 2): each side less as much of every part as fits it best."""
+    rest = mix.astype(np.float64)
+    for side in (0, 1):
+        a = np.stack([p[:, side] for p in parts], axis=1).astype(np.float64) if parts else np.zeros((len(mix), 0))
+        rest[:, side] -= a @ np.linalg.lstsq(a.T @ a, a.T @ rest[:, side], rcond=None)[0]
+    return rest
+
+
 def _level_steps(x: np.ndarray, sr: int) -> np.ndarray:
     """The level of a mono sound in steps of 10 ms."""
     n = int(sr / 100)

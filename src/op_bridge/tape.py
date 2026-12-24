@@ -6,8 +6,11 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+import numpy as np
+from scipy.signal import correlate
+
 from . import analysis as an
-from .device import Field, Recording, usb_layout
+from .device import MAIN_MIX, DuplexRecorder, Field, Recording, Watch, usb_layout
 from .jobs import check
 from .player import sleep_until
 
@@ -107,11 +110,36 @@ def taken(field: Field, place: Place, track: int | None, cancel=None) -> bool:
     return any(an.rms_db(heard[i: i + n]) > TAKEN_DB for i in range(0, max(1, len(heard) - n + 1), n))
 
 
-def check_take(field: Field, take: Recording, start: int, place: Place) -> dict[str, Any]:
-    """Wind back, play the first seconds of a take off the tape, and lay them over what was heard while it was recorded there.
-    `start` is the sample of the take at which the place's bar came by."""
+def input_answers(rec: DuplexRecorder, cancel=None) -> tuple[float, float] | None:
+    """How the Field's USB input answers: after how many frames of the stream a sound from the Mac is heard, and how much louder
+    (a factor). A quiet chirp of a tenth of a second goes through it, a second one when the first is not clear. None when neither
+    comes back: the input is off, or not on usb audio. It is heard on the main mix, while the tape stands and while it records; the
+    pair of the track that records it stays silent (2026-12-22)."""
+    sr = rec.samplerate
+    t = np.arange(sr // 10) / sr
+    chirp = 0.05 * np.sin(2 * np.pi * (300 * t + 23500 * t ** 2)) * np.hanning(len(t))
+    for _ in range(2):
+        at = rec.sent + sr // 10
+        rec.cue(chirp, at)
+        sleep_until(time.perf_counter() + 0.85, cancel)
+        back = rec.since(at)[:, MAIN_MIX[0] - 1: MAIN_MIX[1]].mean(axis=1)
+        if len(back) <= len(chirp):
+            continue
+        fit = correlate(back, chirp, mode="valid", method="fft")
+        i = int(np.argmax(np.abs(fit)))
+        beside = np.abs(np.delete(fit, np.arange(max(0, i - len(chirp)), min(len(fit), i + len(chirp))))).max(initial=0.0)
+        gain = float(fit[i] / np.sum(chirp ** 2))
+        if abs(gain) > 1e-3 and abs(fit[i]) > 3 * beside:
+            return i, abs(gain)
+    return None
+
+
+def check_take(field: Field, take: Recording, start: int, place: Place, pair: tuple[int, int] | None = None) -> dict[str, Any]:
+    """Wind back, play the first seconds of a take off the tape, and lay them over what was heard while it was recorded there, or
+    over what the Mac sent. `start` is the sample of the take at which the place's bar came by, `pair` the channels on which the
+    tape plays it when they are not the take's own."""
     back, at = _played_back(field, place)
-    back.live_pair = take.live_pair
+    back.live_pair = pair or take.live_pair
     first = start + int(place.opens * take.samplerate)
     match, late = an.same_sound(take.mono[first: first + int(place.seconds * take.samplerate)], back.mono, take.samplerate, at)
     if match is None:
@@ -127,7 +155,7 @@ def capture_tape(field: Field, path: str, seconds: float | None = None, from_sta
     a set `cancel` event stops the tape and raises jobs.Cancelled."""
     rec = field.stream_recorder(path).start()
     t0 = time.perf_counter()
-    heard = False
+    heard, cancel = False, Watch(cancel, rec)       # when nothing more comes in, the last thing it heard would count as sound for minutes
     try:
         time.sleep(0.3)
         if from_start:

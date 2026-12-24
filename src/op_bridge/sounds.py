@@ -1,7 +1,7 @@
 """What one note of a sound sounds like, and how a part gets into a sound's range.
 
 The measurements and tags of one held note serve audition, sound_search and the soundcheck (soundcheck.py); what the bridge knows
-about each sound is on its card (cards.py).
+about each sound is on its card (library.py).
 """
 from __future__ import annotations
 
@@ -250,8 +250,7 @@ def _label(tag: Any) -> str:
 
 def local_rank(candidates: list[dict[str, Any]], query: str) -> list[tuple[float, dict[str, Any]]]:
     """Rule-based ranking of index entries against a free-text request: a point for every tag, descriptor, role, engine or name
-    word it asks for, directly or through SYNONYMS, two off for one it refuses ("not dark"), one off for a plain contradiction.
-    The optional Jev judge replaces this when configured."""
+    word it asks for, directly or through SYNONYMS, two off for one it refuses ("not dark"), one off for a plain contradiction."""
     asked, refused = (phrases(part) for part in split_request(query))
     for have in (asked, refused):
         have |= {SAME_TAG[w] for w in have & SAME_TAG.keys()}

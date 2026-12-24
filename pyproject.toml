@@ -42,5 +42,6 @@ packages = ["src/op_bridge"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 addopts = "-ra -s"
+faulthandler_timeout = 60       # a test that hangs says where every thread stands
 markers = ["field: plays the connected OP-1 field, and is skipped without one"]
 filterwarnings = ["ignore::DeprecationWarning:sounddevice"]

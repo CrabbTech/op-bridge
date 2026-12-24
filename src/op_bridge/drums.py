@@ -789,7 +789,7 @@ hit's length: 0 is straight, 0.5 puts the late step 62.5 % of the way through it
 (75 %). It has no effect on triplet grids such as 12 or 24 steps per bar. humanize_ms jitters timing and
 humanize_velocity jitters loudness; seed makes a take repeatable.
 Leave kit_map out to play the kit as it was mapped: play_drums and compile_drum_pattern then take the names from the map
-saved for the kit (soundcheck(["drum 2"]) makes one; sounds("drum", 2) shows it), and the result says so. Without a saved map
+saved for the kit (soundcheck(["drum 2"]) makes one; sounds("drum 2") shows it), and the result says so. Without a saved map
 the default roles below apply, and rows that rest on a guess come back as warnings. A kit_map in the document wins over both.
 Instrument names must be kit_map names; the parser also accepts the drum book abbreviations
 BD SN LT MT HT CL SH RS CB CY OH CH (and SD, HH, KICK, SNARE, CLAP, OPEN HAT ... folded to them, case and spaces ignored),

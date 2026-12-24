@@ -123,12 +123,12 @@ def guide() -> str:
         lines.append(f"- {name}: {fx['character']}. Knobs: {', '.join(fx['knobs'])}. Good for: {', '.join(fx['good_for'])}.")
         if name == "fazer":
             lines.append("  fazer speed CC -> Hz: " + ", ".join(f"{c} -> {h:g}" for c, h in FAZER_RATE_TABLE) + "; set_effect accepts rate_hz for it.")
-    lines += ["", "Tools: sounds(kind, slot) tells which effect the sound in a slot was saved with, and its knob values;",
-              "set_effect({knob: value}) turns the loaded patch's effect by knob name (say the type if the file is stale);",
+    lines += ["", "Tools: sounds(\"synth 3\") tells which effect the sound in a slot has, and its knob values; set_effect({knob: value})",
+              "turns the effect of the loaded sound by knob name, and with kind and slot that of another one, which it loads first;",
               "set_master_effect({knob: value}) does the same for the master bus once set_device_state(master_fx=...) has",
               "recorded which effect the human chose; author_synth_preset(fx=...) chooses a type for a new preset.",
-              "All ten effects have Field-written examples in the catalog, so any of them can be chosen in an authored",
-              "preset. The manual does not say which effects follow the tempo, and nobody has measured it: set echo and",
+              "For each of the ten there are knob settings to start from that the Field itself has written, so any can be",
+              "chosen. The manual does not say which effects follow the tempo, and nobody has measured it: set echo and",
               "modulation times by ear or from a take rather than expecting them to lock to the clock.",
               "The manual (page 23): the master effect is not recorded to tape, only into an output mixdown, so a",
               "master effect the human set is absent from tape captures and stems; patch effects are on the tape.",

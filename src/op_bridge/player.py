@@ -10,7 +10,7 @@ from typing import Any
 import numpy as np
 
 from . import analysis as an
-from .device import MAIN_MIX, Field, Recorder, Recording, clock_bpm, note_spans, sounding_tracks, tempo_cc_value, usb_layout
+from .device import MAIN_MIX, Field, Recorder, Recording, Watch, clock_bpm, note_spans, sounding_tracks, tempo_cc_value, usb_layout
 from .jobs import check as _check_cancel
 from .notes import drum_key_label, midi_to_name
 from .score import Event, Score, compile_events, played_notes
@@ -43,8 +43,8 @@ def play_events(field: Field, events: list[Event], t0: float, cancel=None) -> No
     field.hold_state(True)          # no file is written between two notes
     try:
         for e in events:
+            _check_cancel(cancel)               # before the wait: nothing comes between that and the note
             sleep_until(t0 + e.t, cancel)
-            _check_cancel(cancel)
             if e.kind == "note_on":
                 field.note_on(e.a, e.b, e.channel)
             elif e.kind == "note_off":
@@ -59,17 +59,17 @@ def play_events(field: Field, events: list[Event], t0: float, cancel=None) -> No
         field.hold_state(False)
 
 
-def strike(field: Field, rec: Recorder, notes: list[int], velocity: int, seconds: float, ring: float, label: str = "") -> tuple[int, int]:
+def strike(field: Field, rec: Recorder, notes: list[int], velocity: int, seconds: float, ring: float, label: str = "", cancel=None) -> tuple[int, int]:
     """Hold `notes` for `seconds` and let them ring for `ring` more while recording, for the tools that listen to single
     sounds. Returns the samples of the recording at which the notes went on and off."""
-    on = rec.mark(f"on{label}")
+    cancel, on = Watch(cancel, rec), rec.mark(f"on{label}")
     for n in notes:
         field.note_on(n, velocity)
-    time.sleep(seconds)
+    sleep_until(time.perf_counter() + seconds, cancel)
     off = rec.mark(f"off{label}")
     for n in notes:
         field.note_off(n)
-    time.sleep(ring)
+    sleep_until(time.perf_counter() + ring, cancel)
     return on, off
 
 
@@ -115,13 +115,14 @@ def play_score(field: Field, score: Score, record: bool = True, latency_ms: floa
         field.cc("tempo", tempo_cc_value(score.tempo))
         time.sleep(0.05)
     if not record:
-        t0 = time.perf_counter() + 0.05
+        cancel, t0 = Watch(cancel), time.perf_counter() + 0.05
         play_events(field, events, t0, cancel=cancel)
         sleep_until(t0 + total, cancel)
         return TakeResult(None, None, len(events), total)
     with listening(field) as ear:
         rec = field.duplex_recorder(playback, gain=playback_gain) if playback is not None else field.recorder()
         rec.start()
+        cancel = Watch(cancel, rec)
         try:
             time.sleep(pre_roll)
             if roll and ear is None:
@@ -132,9 +133,11 @@ def play_score(field: Field, score: Score, record: bool = True, latency_ms: floa
             play_events(field, events, t0, cancel=cancel)
             sleep_until(t0 + total, cancel)
         finally:
-            if roll:
-                field.cc("tape_stop", 127)          # at once, not after the analysis: whatever somebody plays then would be on the tape
-            r = rec.stop()
+            try:
+                if roll:
+                    field.cc("tape_stop", 127)      # at once, not after the analysis: whatever somebody plays then would be on the tape
+            finally:
+                r = rec.stop()                      # also when the port is gone: a stream left open keeps every later one from opening
         heard = [(at - t0 - latency_ms / 1000.0, m) for at, m in ear.heard()] if ear else []     # a note comes back about when it sounds
     caught = [(on, total if off is None else off, n, v) for on, off, n, v in note_spans(heard) if -0.02 < on < total]     # the recorder takes 0.13 s to close, and a sequencer plays on
     return TakeResult(r, start_mark, len(events), total, analyze_take(r, start_mark, score, events, latency_ms, percussion, track, caught),

@@ -75,6 +75,21 @@ KIT = Question(
         words=_TEXT), minItems=DRUM_KEYS, maxItems=DRUM_KEYS)))
 
 
+PICK_EVERY, PICK_AT_ONCE = 3, 8          # seconds from one sound to the next, and how many fit into what a model is sent
+
+
+def pick_question(want: str, count: int) -> Question:
+    """What a model is asked about several sounds in a row: how near each comes to what somebody wants. Asked for the owner's eight
+    sounds by the owner's own words (2026-12-22), Gemini had the right one first three times and among its first two seven times;
+    the rules in sounds.local_rank three and four times, and chance would have been one and two."""
+    return Question(
+        "pick-1",
+        f"{count} synthesizer sounds, one after the other, a new one every three seconds, the first at 0:01. Mono, nothing above 8 kHz. A composer wants: {want.strip().rstrip('.')}. "
+        "For each of them, in order: heard says in a few words what it sounds like, fit is a number from 0 (useless for this) to 10 (exactly this). "
+        "Use the whole scale, and go by what you hear only.",
+        _object(sounds=_list(_object(heard=_TEXT, fit={"type": "INTEGER"}), minItems=count, maxItems=count)))
+
+
 def mix_question(intent: str, parts: dict[str, str]) -> Question:
     """What a model is asked about a mix: whether it does what its writer wanted. `parts` names what each track plays. What was
     measured it is not told, because it would repeat that. Which part a problem is about, and which way it is wrong, it picks
@@ -184,7 +199,7 @@ def kit_controls(answer: dict[str, Any], brightness: Sequence[float | None]) -> 
 
 def results_path(home: str) -> str:
     """Where scripts/eval_hearing.py keeps what it found out."""
-    return os.path.join(home, "sounds", "hearing.json")
+    return os.path.join(home, "library", "hearing.json")
 
 
 def proven(home: str, question: Question) -> list[str]:

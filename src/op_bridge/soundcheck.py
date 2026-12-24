@@ -26,7 +26,7 @@ from scipy.signal import stft
 
 from . import analysis as an
 from . import sounds as SO
-from .device import Field, Recording
+from .device import Field, Recording, Watch
 from .jobs import check as _check_cancel
 from .notes import DRUM_FIRST_NOTE, DRUM_LAST_NOTE, field_key_name, midi_to_name, pitch_to_midi
 from .player import SILENT, listening, sleep_until
@@ -63,11 +63,6 @@ def kit_steps(keys: Sequence[int] = range(DRUM_FIRST_NOTE, DRUM_LAST_NOTE + 1), 
     return [Step(first + i, (key,), 0.12, 110, field_key_name(key)) for i, key in enumerate(keys)]
 
 
-def glance(centre: int = 60) -> list[Step]:
-    """What it takes to know a synth sound again: one note for its print, a second key over it, and how it rings on."""
-    return [Step(0.3, (centre,), 1.5, name="held"), Step(1.3, (centre + 6,), 0.5, name="over")]
-
-
 @dataclass
 class Take:
     """What was played and what came back."""
@@ -88,7 +83,7 @@ def play(field: Field, steps: list[Step], cancel=None) -> Take:
     moves = sorted([(s.at, True, s) for s in steps] + [(s.at + s.seconds, False, s) for s in steps], key=lambda move: move[:2])
     at: dict[str, int] = {}
     with listening(field) as ear, field.recorder() as rec:
-        began = time.perf_counter() - rec.sample_at(rec.now()) / rec.samplerate
+        cancel, began = Watch(cancel, rec), time.perf_counter() - rec.sample_at(rec.now()) / rec.samplerate
         for when, down, step in moves:
             sleep_until(began + when, cancel)
             _check_cancel(cancel)
@@ -168,36 +163,35 @@ SWINGING = (1, 2)           # the numbers of a print that a slow swing makes oth
 
 
 def distance(a: list[float], b: list[float], swings: bool = False) -> float | None:
-    """How far apart two prints are (cards.py has what that means), without what is chance in a sound that `swings` in and out by
+    """How far apart two prints are, without what is chance in a sound that `swings` in and out by
     itself. None when one of them is missing or was taken another way."""
     if not a or not b or len(a) != len(b):
         return None
     return round(math.dist(*([v for i, v in enumerate(p) if not (swings and i in SWINGING)] for p in (a, b))), 2)
 
 
-def changed(check: dict[str, Any], take: Take) -> bool:
-    """Whether a glance at a sound shows something else than its soundcheck in what a print leaves out: it played chords and does
-    not now, or the other way round, or it rings on and was soon gone. On the owner's sounds the held key fell by 27 dB or more
-    under a second one where the sound plays one note at a time, and by 3 at most where it plays chords; the tails were the same."""
-    sr, held = take.recording.samplerate, next(s for s in take.steps if s.name == "held")
-    alone, beside = (_partials(take.part("held", at, at + 0.3), sr, an.note_hz(held.keys[0] + 12 * _octaves(check))) for at in (0.65, 1.15))
-    was, now = check["voices"]["held_drop_db"], _median(alone - beside, alone > alone.max() - 40)
-    other_voices = None not in (was, now) and min(was, now) < 6 and max(was, now) > 14 and not (_lasts(check) or 3000) < 1500          # one that is gone by then falls anyway
-    curve = _loud(take.part("held", 0.0, held.seconds + 0.95), sr, 20.0)
-    tail = _falls(curve, curve.max() - 40, held.seconds, an.rms_db(take.part("held", -0.25, -0.05)))
-    short, long = sorted(900 if isinstance(ms, str) else min(900, ms) for ms in (check["tail_ms"], tail))
-    return other_voices or long > 3 * short + 300
+# How far apart the prints of one sound lie at most. On the owner's Field (2026-12-22, eight sounds) two soundchecks of a sound were
+# up to 0.2 apart, and the two sounds most alike 1.03.
+SAME = 0.5
 
 
+def sound_alike(a: dict[str, Any], b: dict[str, Any]) -> bool:
+    """Whether two soundchecks are of the same sound to the ear. Where one says that the sound swings by itself and the other missed
+    it, they may still be."""
+    full, rest = distance(a["print"], b["print"]), distance(a["print"], b["print"], swings=True)
+    swing = [bool(check.get("swings")) for check in (a, b)]
+    apart = rest if full is not None and (all(swing) or any(swing) and rest <= SAME) else full
+    return apart is not None and apart <= SAME and not unlike(a, b)
 
 
 def unlike(a: dict[str, Any], b: dict[str, Any]) -> bool:
-    """Whether two soundchecks differ in what a print leaves out: one plays chords and the other does not, one rings on and the
-    other is soon gone, or one has an octave in which the other is silent."""
+    """Whether two soundchecks differ in what a print leaves out: one plays chords and the other does not, one lasts or rings on and
+    the other is soon gone, or one has an octave in which the other is silent."""
     modes = {a["voices"]["mode"], b["voices"]["mode"]}
-    tails = sorted(1800 if isinstance(c["tail_ms"], str) else c["tail_ms"] for c in (a, b))
+    tails = [1800 if isinstance(c["tail_ms"], str) else c["tail_ms"] for c in (a, b)]
+    lengths = [c["length_ms"] or 3000 for c in (a, b)]
     silent = [{name for name, r in c["registers"].items() if not r["tone"]} for c in (a, b)]
-    return modes == {"mono", "poly"} or tails[1] > 3 * tails[0] + 300 or silent[0] != silent[1]
+    return modes == {"mono", "poly"} or any(max(ms) > 3 * min(ms) + 300 for ms in (tails, lengths)) or silent[0] != silent[1]
 
 
 # --------------------------------------------------------------------------- measuring

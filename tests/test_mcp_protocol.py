@@ -18,11 +18,11 @@ from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ElicitResult
 from PIL import Image as PILImage
 
-from op_bridge import presets as P, server as srv, session
+from op_bridge import server as srv, session
 from op_bridge.player import TakeResult
 from op_bridge.score import Automation, Note, Score, validate
 from op_bridge.session import Config, read_state, session_dir
-from tests.test_preset_authoring import field_file
+from tests.virtual_field import VirtualField, connect, preset, shelve
 
 
 @pytest.fixture
@@ -33,7 +33,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
-    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
     return str(d)
 
 
@@ -94,7 +93,7 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
     async with Client(srv._server) as c:
         res = await c.list_tools()
         tools = {t.name: t for t in res.tools}
-        assert len(tools) == 64 and "hear_take" in tools
+        assert len(tools) == 61 and "hear_take" in tools
         assert res.ttl_ms == 3_600_000 and res.cache_scope == "public", "the tool list never changes while the server runs"
         assert all(t.title for t in res.tools) and tools["record_to_tape"].title == "Record to tape"
         play = tools["play"].input_schema
@@ -110,7 +109,7 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
         assert '"title"' not in json.dumps([(t.input_schema, t.output_schema) for t in res.tools]), "titles generated from parameter names are left out"
         a = {n: t.annotations for n, t in tools.items()}
         assert a["get_status"].read_only_hint is True and a["play"].destructive_hint is False
-        assert a["randomize_sound"].destructive_hint and a["install_presets"].destructive_hint and a["record_to_tape"].destructive_hint
+        assert a["randomize_sound"].destructive_hint and a["load_sounds"].destructive_hint and not a["keep_sound"].destructive_hint and a["record_to_tape"].destructive_hint
         assert a["set_tempo"].idempotent_hint and a["select_sound"].idempotent_hint
         assert a["sound_search"].open_world_hint and a["soundcheck"].open_world_hint and a["listen_to_take"].open_world_hint and not a["play"].open_world_hint
         assert a["sounds"].read_only_hint and not a["sounds"].open_world_hint and not a["describe_sound"].read_only_hint
@@ -214,29 +213,22 @@ async def test_forms_ask_the_human_when_the_client_can_show_them(home, field_log
 
 
 @pytest.mark.anyio
-async def test_install_presets_asks_for_disk_mode_or_runs_as_a_job(home, tmp_path):
-    if P.find_field_volume():
-        pytest.skip("the Field is in disk mode; this test must not install anything")
-    wav = str(tmp_path / "s.wav")
-    t = np.arange(44100) / 44100
-    sf.write(wav, (0.3 * np.sin(2 * np.pi * 440 * t)).astype("float32"), 44100, subtype="FLOAT")
-    assert srv.author_sampler_preset(5, wav, "proto")["slot"] == 5
+async def test_a_sound_goes_onto_the_field_from_a_client(home, monkeypatch):
+    """Nobody is asked for anything: the bridge opens the Field's files itself."""
+    field = connect(monkeypatch, srv, VirtualField({"synth 3": preset("fm", "big bottom")}))
+    shelve(home, preset("dimension", "glass"))
     asked: list[str] = []
     async with Client(srv._server, elicitation_callback=_answer(asked, action="decline")) as c:
-        d = _data(await c.call_tool("install_presets", {}))
-        assert d["installed"] == [] and "declined" in d["message"] and "stay staged" in d["message"]
-        assert len(asked) == 1 and "COM" in asked[0] and P.staged_presets(home), "the presets are kept"
-    async with Client(srv._server) as c:    # no forms: the wait for the disk is a job, never a tool call blocked for minutes
-        d = _data(await c.call_tool("install_presets", {"wait_seconds": 1}))
-        assert d["status"] == "running" and d["kind"] == "install_presets"
+        assert _data(await c.call_tool("load_sounds", {"sounds": {"synth 3": "glass"}}))["loaded"]["synth 3"] == {"now": "glass", "before": "big bottom"}
+        assert _data(await c.call_tool("sounds", {"name": "synth 3"}))["sound"] == "glass" and _data(await c.call_tool("keep_sound", {"slot": "synth 3", "name": "x"}))["kept"] is False
+        d = _data(await c.call_tool("load_sounds", {"sounds": {"synth 3": "big bottom"}, "wait": False}))
+        assert d["status"] == "running" and d["kind"] == "load_sounds"
         for _ in range(60):
             st = _data(await c.call_tool("job_status", {"job_id": d["job_id"]}))
             if st["status"] != "running":
                 break
-            await anyio.sleep(0.25)
-        assert st["status"] == "done", st
-        assert st["result"]["installed"] == [] and "did not appear" in st["result"]["message"] and "COM" in st["result"]["message"]
-        assert P.staged_presets(home)
+            await anyio.sleep(0.05)
+        assert st["status"] == "done" and field.slots["synth 3"].name == "big bottom" and asked == []
 
 
 @pytest.mark.anyio
@@ -277,15 +269,7 @@ def test_guided_mode_gaps_are_closed(home):
     assert Config.load().constraints.tempo is None and Config.load().constraints.allowed_slots is None
 
 
-def test_backups_restores_and_ids_stay_where_they_belong(home):
-    root = os.path.join(home, "field-backup")
-    for d in ("2026-10-01-100000-disk", "2026-10-01-110000-replaced", "2026-10-01-110000-installed"):
-        os.makedirs(os.path.join(root, d))
-    assert [os.path.basename(d) for d in P.backup_dirs(home)] == ["2026-10-01-100000-disk", "2026-10-01-110000-replaced"], "what the bridge installed is not what the Field wrote"
-    with pytest.raises(ToolError, match="no backup of synth 1 in ../elsewhere"):
-        srv.restore_slot("synth", 1, backup="../elsewhere")
-    with pytest.raises(ToolError, match="no backup of synth 1 in 2026-10-01-100000-disk"):
-        srv.restore_slot("synth", 1, backup="2026-10-01-100000-disk")
+def test_ids_stay_where_they_belong(home):
     assert session.new_id("../../x").startswith("x-"), "a take name cannot leave the session folder"
     a = srv._run_or_job("test", "same", 100.0, False, lambda job: {"ok": True})
     b = srv._run_or_job("test", "same", 100.0, False, lambda job: {"ok": True})
@@ -298,18 +282,20 @@ def test_backups_restores_and_ids_stay_where_they_belong(home):
         assert srv.job_status(j["job_id"])["result"] == {"ok": True}
 
 
-def test_describe_kit_key_reports_what_the_file_holds(home):
-    from op_bridge import kits as KT
-    km = KT.KitMap(kit_name="proto", slot=2, roles={"BD": 53, "SN": 55},
+def test_describe_kit_key_reports_what_the_file_holds(home, monkeypatch):
+    from op_bridge import kits as KT, library as LB
+    kit = preset("drum", "proto")
+    connect(monkeypatch, srv, VirtualField({"drum 2": kit}))
+    srv._read_slots(srv._cfg(), None, ["drum 2"])
+    km = KT.KitMap(kit_name="proto", slot=2, sound=LB.content_key(kit), roles={"BD": 53, "SN": 55},
                    keys={53: KT.KitKey(midi=53, field_name="F2", label="kick", source="audio", confidence=0.8),
                          55: KT.KitKey(midi=55, field_name="G2", label="snare", notes="by ear", source="human", confidence=1.0)})
     KT.save_kit_map(home, 2, km)
-    field_file(home, "2026-10-01-100000-disk/drum/user/2", "drum", "proto")
     # a model's label never displaces the owner's, and the response says what was kept; the role binding survives the merge
     out = srv.describe_kit_key(2, "G2", label="rim", role="RS")
     assert out["key"]["label"] == "snare" and out["key"]["source"] == "human" and "outranks" in out["note"]
-    kept = srv.sounds("drum", 2)["kit"]
+    kept = srv.sounds("drum 2")["kit"]
     assert out["roles"]["RS"] == kept["roles"]["RS"] == 55 and kept["roles"]["BD"] == 53 and kept["keys"]["55"]["notes"] == "by ear"
     # the owner's own word replaces it
     out = srv.describe_kit_key(2, 55, label="rim", by_human=True)
-    assert out["key"]["label"] == "rim" and "note" not in out and srv.sounds("drum", 2)["kit"]["keys"]["55"]["label"] == "rim"
+    assert out["key"]["label"] == "rim" and "note" not in out and srv.sounds("drum 2")["kit"]["keys"]["55"]["label"] == "rim"

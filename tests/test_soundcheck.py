@@ -5,10 +5,9 @@ import time
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from op_bridge import cards as CA, server as srv, session, soundcheck as SC
+from op_bridge import library as LB, presets as P, server as srv, session, soundcheck as SC
 from tests.conftest import needs_field
-from tests.test_preset_authoring import field_file
-from tests.virtual_field import Patch, VirtualField, bell, connect
+from tests.virtual_field import Patch, VirtualField, bell, connect, preset
 
 ORGAN, PLUCK, PAD = Patch(), Patch(decay=0.15, sustain=0.0), Patch(attack=0.5, release=1.0, width=0.6)
 BASS = Patch(mode="mono", glide=0.08, dull=1.6, register=(36, 8.0))                 # one voice, and 8 dB weaker with every octave away from C2
@@ -22,7 +21,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     for module in (session, srv):
         monkeypatch.setattr(module, "HOME", str(d))
-    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
     return str(d)
 
 
@@ -96,15 +94,14 @@ def test_two_parts_that_get_in_each_others_way_are_named(check):
 # --------------------------------------------------------------------------- through the tools
 
 def test_a_score_is_held_against_the_sound_it_is_for(home, monkeypatch):
-    connect(monkeypatch, srv, VirtualField(patches={2: BASS, 5: PAD}))
-    field_file(home, "2026-10-01-100000-disk/synth/user/2", "fm", "big bottom")
+    connect(monkeypatch, srv, VirtualField({"synth 2": preset("fm", "big bottom"), "synth 5": preset("dimension", "air")}, {"big bottom": BASS, "air": PAD}))
     checked = srv.soundcheck(["synth 2", "synth 5"], wait=True)["checked"]
     assert checked["synth 2"]["measured"].startswith("one note at a time") and srv.sounds()["slots"]["synth 5"]["measured"].startswith("plays chords; speaks in 3")
     chords = {"tempo": 120, "notes": [{"start": 0, "duration": 2, "pitch": p} for p in ("C2", "E2", "G2")]}
     srv.select_sound("synth", 5)
     assert srv.validate_score(chords)["fit"] == []
     srv.select_sound("synth", 2)
-    srv.describe_sound("synth", 2, "mellow bass, lovely in fourths")
+    srv.describe_sound("synth 2", "mellow bass, lovely in fourths")
     fit = srv.validate_score(chords)["fit"]
     assert "plays one key each" in fit[0] and fit[-1] == "the human said of this sound: mellow bass, lovely in fourths", "the ear decides, so it is quoted"
     assert srv.play(chords, wait=True)["fit"] == fit
@@ -121,8 +118,8 @@ def _song(low, slot):
 
 
 def test_a_part_is_moved_into_the_range_its_sound_was_found_to_have(home, monkeypatch):
-    f = connect(monkeypatch, srv, VirtualField(patches={1: Patch(lowest=48), 2: ORGAN}))
-    field_file(home, "2026-10-01-100000-disk/synth/user/3", "sampler", "suitcase", base_freq=523.25)
+    f = connect(monkeypatch, srv, VirtualField({"synth 3": preset("sampler", "suitcase", base_freq=523.25)}, patches={1: Patch(lowest=48), 2: ORGAN}))
+    srv._read_slots(srv._cfg(), None, ["synth 3"])
     played = lambda: [m.note for m in f.sent("note_on")][-3:]
     srv.play_arrangement_part(_song(36, 1), "bass")
     assert played() == [36, 39, 43], "nothing is known of that sound yet"
@@ -140,8 +137,8 @@ def test_a_part_is_moved_into_the_range_its_sound_was_found_to_have(home, monkey
 
 def test_a_part_says_which_sound_it_went_to_and_can_bring_its_own(home, monkeypatch):
     """A pilot that cannot hear does not notice that the drums are still loaded."""
-    f = connect(monkeypatch, srv, VirtualField(patches={2: ORGAN}, firmware="1.7.6", clock_bpm=80))
-    field_file(home, "2026-10-01-100000-disk/synth/user/2", "fm", "big bottom")
+    f = connect(monkeypatch, srv, VirtualField({"synth 2": preset("fm", "big bottom")}, {"big bottom": ORGAN}, firmware="1.7.6", clock_bpm=80))
+    srv._read_slots(srv._cfg(), None, ["synth 2"])
     line = {"tempo": 80, "notes": [{"start": i, "duration": 0.8, "pitch": p} for i, p in enumerate(("C2", "G5"))]}
     srv.play_drums({"tempo": 80, "steps_per_bar": 4, "patterns": {"A": {"BD": "x..."}}}, kit_slot=1)
     for reply in (srv.validate_score(line), srv.play(line), srv.record_to_tape(line)):
@@ -155,98 +152,77 @@ def test_a_part_says_which_sound_it_went_to_and_can_bring_its_own(home, monkeypa
         srv.play(line, slot=2)
 
 
-def test_two_sounds_with_the_same_long_note_are_told_apart(home, monkeypatch):
-    """One long note does not tell whether a sound plays chords, or how long it rings."""
-    connect(monkeypatch, srv, VirtualField(patches={1: Patch(mode="mono", glide=0.1), 2: Patch(release=1.0)}))
-    checked = srv.soundcheck(["synth 1", "synth 2"], wait=True)["checked"]
-    assert "not met before" in checked["synth 2"]["slot_holds"], checked["synth 2"]["slot_holds"]
-    rows = srv.sounds()["slots"]
-    assert rows["synth 1"]["measured"].startswith("one note at a time") and rows["synth 2"]["measured"].startswith("plays chords")
-
-
 def _auditioned(field, slots, **kw) -> tuple[dict, int]:
     """What soundcheck says of some slots, and how many notes it played for that."""
     before = len(field.sent("note_on"))
     return srv.soundcheck(slots, wait=True, **kw)["checked"], len(field.sent("note_on")) - before
 
 
+def _load(field, place, sound):
+    """The human puts another sound into a slot at the device."""
+    field.take(place, sound.name, P.preset_bytes(sound))
+
+
 def test_a_song_begins_with_what_the_slots_hold_now(home, monkeypatch):
-    """The human loads other sounds between two songs. Sounds the bridge has met cost one note each, and only a new one the whole test."""
-    field = connect(monkeypatch, srv, VirtualField(patches=dict(enumerate(EIGHT, 1))))
-    field_file(home, "2026-10-01-100000-disk/synth/user/3", "dna", "murk")
+    """The human loads other sounds between two songs. Only a sound nobody has listened to is played."""
+    field = connect(monkeypatch, srv, VirtualField(patches=dict(enumerate(EIGHT, 1)), plays={"new": Patch(attack=0.2, dull=0.5)}))
     first, notes = _auditioned(field, ["synth"])
     assert list(first) == [f"synth {n}" for n in range(1, 9)] and notes == 8 * 14 and all(row["measured"] and row["how_to_write"] for row in first.values())
-    srv.describe_sound("synth", 3, "airy")
+    srv.describe_sound("synth 3", "airy")
     again, notes = _auditioned(field, ["synth"])
-    assert notes == 8 * 2 and again["synth 3"]["slot_holds"] == "still murk, known by one note" and {**again["synth 3"], "slot_holds": ""} == {**first["synth 3"], "slot_holds": "", "human": "airy"}
-    assert srv.sounds()["slots"]["synth 3"]["state"].startswith("known by ear, 20")
-    field.patches[3] = field.patches[2]
-    field.patches[7] = Patch(attack=0.2, dull=0.5)
+    assert notes == 0 and {k: v for k, v in again["synth 3"].items() if k != "human"} == first["synth 3"] and again["synth 3"]["human"] == "airy"
+    _load(field, "synth 1", field.slots["synth 3"].saved); _load(field, "synth 7", preset("fm", "new")); field.slots.pop("synth 8")
     changed, notes = _auditioned(field, ["synth"])
-    assert notes == 8 * 2 + 2 * 14 and "not murk any more" in changed["synth 3"]["slot_holds"] and changed["synth 3"]["sound"].startswith("heard in synth 2"), "it is the sound of slot 2 now"
-    assert "not met before" in changed["synth 7"]["slot_holds"] and "human" not in changed["synth 3"]
+    assert notes == 14 and changed["synth 1"]["sound"] == "sound 3" and changed["synth 1"]["human"] == "airy", "a sound that has moved brings along what is known of it"
+    assert changed["synth 7"]["sound"] == "new" and changed["synth 7"]["measured"] != first["synth 7"]["measured"] and changed["synth 8"] == {"hint": "the slot is empty"}
     assert _auditioned(field, ["synth 1"], again=True)[1] == 14, "unless the whole test is wanted"
-    srv.select_sound("synth", 1)
-    srv.set_parameters({"attack": 90})
-    assert "not_kept" in _auditioned(field, ["synth 1"])[0]["synth 1"], "after the bridge has turned a knob it listens to all of it"
 
 
-def test_a_sound_that_swings_by_itself_keeps_its_words(home, monkeypatch):
-    """No two of its notes begin alike, and it was taken for a new sound every time."""
-    field = connect(monkeypatch, srv, VirtualField(patches={1: Patch(tremolo=(0.7, 20.0)), 2: Patch(tremolo=(0.4, 15.0), dull=2.0)}))
-    field_file(home, "2026-10-01-100000-disk/synth/user/1", "dna", "wobble")
-    srv.soundcheck(["synth 1", "synth 2"], wait=True)
-    srv.describe_sound("synth", 1, "comes and goes")
-    for _ in range(4):
-        rows, _notes = _auditioned(field, ["synth 1", "synth 2"])
-        assert rows["synth 1"]["human"] == "comes and goes" and "any more" not in rows["synth 1"]["slot_holds"] + rows["synth 2"]["slot_holds"], rows["synth 1"]["slot_holds"]
+def test_a_sound_with_turned_knobs_is_tested_as_it_is_now(home, monkeypatch):
+    """What a model said of the sound still holds when it sounds the same with the knobs turned, and not when it does not."""
+    field = connect(monkeypatch, srv, VirtualField({"synth 3": preset("dna", "wobble")}, {"wobble": Patch(tremolo=(0.7, 20.0))}))
+    _auditioned(field, ["synth 3"])
+    known = LB.load(home); card = LB.find(known, "wobble")
+    card["heard"] = {"at": "2026-12-22 15:00:00", "model": "m", "question": "card-1", "controls": {"trusted": True, "right": 5, "scored": 5}, "answer": {"family": "pad", "resembles": "a slow fan", "character": ["soft", "dark"], "good_for": ["pad"]}}
+    LB.save(home, known)
+    srv.select_sound("synth", 3); srv.set_parameters({"lfo1": 3})
+    now, notes = _auditioned(field, ["synth 3"])
+    assert notes == 14 and now["synth 3"]["variant_of"] == "wobble" and now["synth 3"]["a_model_heard"]["resembles"] == "a slow fan"
+    assert _auditioned(field, ["synth 3"])[1] == 0, "that variant has been listened to, too"
+    field.plays["wobble"] = PLUCK
+    srv.set_parameters({"sustain": 0})
+    now, notes = _auditioned(field, ["synth 3"])
+    assert notes == 14 and "a_model_heard" not in now["synth 3"] and "gone after" in now["synth 3"]["measured"] and "gone after" not in srv.sounds("wobble")["how_to_write"][0]
 
 
-@pytest.mark.parametrize("before, after, says", [(ORGAN, Patch(mode="mono", glide=0.08), "one note at a time"), (Patch(mode="mono"), ORGAN, "plays chords"), (ORGAN, Patch(release=2.0), "rings on for seconds"),
-                                                 (Patch(release=2.0), ORGAN, "rings 0.1 s after the key")], ids=["to mono", "to poly", "to a long tail", "to none"])
-def test_what_one_note_does_not_show_is_noticed_as_well(home, monkeypatch, before, after, says):
-    """The play mode and the release are knobs the human turns by hand, and the first second of a note is the same."""
-    field = connect(monkeypatch, srv, VirtualField(patches={1: before}))
-    assert says not in _auditioned(field, ["synth 1"])[0]["synth 1"]["measured"]
-    field.patches[1] = after
-    assert says in _auditioned(field, ["synth 1"])[0]["synth 1"]["measured"]
-
-
-def test_an_audition_notices_that_a_slot_holds_another_sound(home, monkeypatch):
-    field = connect(monkeypatch, srv, VirtualField(patches={3: PLUCK}))
-    field_file(home, "2026-10-01-100000-disk/synth/user/3", "dna", "murk")
-    srv.soundcheck(["synth 3"], wait=True)
-    field.patches[3] = PAD
-    assert "did not sound like murk" in srv.audition(["C4"], kind="synth", slot=3)["slot_holds"] and "murk" in srv.sounds()["slots"]["synth 3"]["doubt"]
-    with pytest.raises(ToolError, match="not certain"):
-        srv.describe_sound("synth", 3, "airy")
-    assert "a sound the bridge has not met before" in srv.soundcheck(["synth 3"], wait=True)["checked"]["synth 3"]["slot_holds"]
-    assert srv.describe_sound("synth", 3, "airy")["synth 3"]["human"] == "airy" and "human" not in srv.sounds(name="murk")
-
-
-def test_a_kit_is_known_by_six_keys(home, monkeypatch):
-    field = connect(monkeypatch, srv, VirtualField())
-    first, notes = _auditioned(field, ["drum 2"], kit_name="cherry")
+def test_a_kit_is_listened_to_once(home, monkeypatch):
+    field = connect(monkeypatch, srv, VirtualField({"drum 2": preset("drum", "cherry")}, {"bells": bell}))
+    first, notes = _auditioned(field, ["drum 2"])
     assert notes == 24 and first["drum 2"]["sound"] == "cherry" and "F2:" in first["drum 2"]["keys"]
     again, notes = _auditioned(field, ["drum 2"])
-    assert notes == 6 and again["drum 2"]["slot_holds"] == "still cherry, known by six keys" and again["drum 2"]["roles"] == first["drum 2"]["roles"] and "names all 24" in again["drum 2"]["keys"]
-    field.kit = bell
+    assert notes == 0 and again["drum 2"]["roles"] == first["drum 2"]["roles"] and "names all 24" in again["drum 2"]["keys"]
+    field.slots["drum 2"].now["dyna_env"] = [900, 8192, 0, 0, 0, 0, 0, 0]
+    turned, notes = _auditioned(field, ["drum 2"])
+    assert notes == 0 and turned["drum 2"]["variant_of"] == "cherry" and turned["drum 2"]["roles"] == first["drum 2"]["roles"], "its keys are what they were"
+    field.slots["drum 2"].now["start"] = [7] * 24
+    assert _auditioned(field, ["drum 2"])[1] == 24, "but not when they play other parts of the sample"
+    _load(field, "drum 2", preset("drum", "bells"))
     other, notes = _auditioned(field, ["drum 2"])
-    assert notes == 30 and "not cherry any more" in other["drum 2"]["slot_holds"] and "sound" in other["drum 2"]
+    assert notes == 24 and other["drum 2"]["sound"] == "bells" and other["drum 2"]["roles"] != first["drum 2"]["roles"]
 
 
 def test_without_names_it_goes_to_every_slot_that_is_not_the_humans(home, monkeypatch):
-    field = connect(monkeypatch, srv, VirtualField())
+    field = connect(monkeypatch, srv, VirtualField(patches={2: ORGAN}, slots={"drum 1": preset("drum", "cherry")}))
     job = srv.soundcheck()
-    assert job["expected_seconds"] == 8 * 23 + 8 * 27.5 and srv.cancel_job(job["job_id"])
+    assert job["expected_seconds"] == 5 + 16 * 0.5 + 8 * 23 + 8 * 28 and srv.cancel_job(job["job_id"])
     while srv.job_status(job["job_id"])["status"] == "running":
         time.sleep(0.01)
     for allowed in (["synth 2", "drum 1"], ["synth 2"]):
         session.Config(mode="guided", constraints=session.Constraints(allowed_slots=allowed)).save()
         assert list(_auditioned(field, None)[0]) == allowed
     srv.select_sound("synth", 2)
-    field.patches[2], before = PAD, len(field.log)
-    assert "any more" in _auditioned(field, None)[0]["synth 2"]["slot_holds"]
+    before = len(field.log)
+    _auditioned(field, None, again=True)
     assert {m.program for _, m in field.log[before:] if getattr(m, "type", None) == "program_change"} == {1}, "nor does it load another one for a moment"
     for slots, constraints, why in ((["synth 1"], {"allowed_slots": ["synth 2"]}, "not in allowed_slots"), (["drum"], {"allowed_slots": ["synth 2"]}, "none of these"), (None, {"allow_sound_select": False}, "Choose from sounds")):
         session.Config(mode="guided", constraints=session.Constraints(**constraints)).save()
@@ -264,7 +240,7 @@ def test_a_silent_sound_is_named_and_the_others_are_checked(home, monkeypatch):
 
 @needs_field
 def test_a_sound_of_the_real_field_is_known_again(home):
-    first = srv.soundcheck(["synth 1"], wait=True)["checked"]["synth 1"]
+    first = srv.soundcheck(["synth 1"], wait=True, hear=False)["checked"]["synth 1"]
     assert first["measured"] and first["how_to_write"], first
-    again = srv.soundcheck(["synth 1"], wait=True)["checked"]["synth 1"]["slot_holds"]
-    assert again.endswith("known by one note") and "not met before" in srv.soundcheck(["synth 2"], wait=True)["checked"]["synth 2"]["slot_holds"]
+    began = time.monotonic()
+    assert srv.soundcheck(["synth 1"], wait=True, hear=False)["checked"]["synth 1"]["measured"] == first["measured"] and time.monotonic() - began < 12, "read, and not played again"

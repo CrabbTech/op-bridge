@@ -10,6 +10,7 @@ import soundfile as sf
 from mcp import Client
 from mcp.server.mcpserver.exceptions import ToolError
 from mcp.types import ElicitResult
+from scipy.signal import correlate
 
 from op_bridge import analysis as an, server as srv, session
 from op_bridge.device import CC, Field
@@ -46,6 +47,13 @@ def _wav(home, silence=0.0):
     path = os.path.join(home, f"voice-{silence:g}.wav")
     sf.write(path, np.concatenate([np.zeros(int(silence * SR)), level * np.sin(2 * np.pi * 300 * np.arange(len(level)) / SR)]).astype(np.float32), SR)
     return path
+
+
+def _lies_at(clip, wav):
+    """Where on the tape a clip has the first sample of a file, in seconds."""
+    _, _, place, there = clip
+    sent = sf.read(wav, always_2d=True)[0][:, 0]
+    return place + float(np.argmax(np.abs(correlate(there[:, 0], sent, mode="valid", method="fft")))) / SR
 
 
 def _when_sent(monkeypatch, f, is_it, nth, do):
@@ -216,8 +224,12 @@ def test_a_recording_is_reported_also_when_the_tape_cannot_be_played_back(home, 
 
 def test_a_field_that_is_busy_is_not_taken_for_an_old_one(home, monkeypatch):
     f = _field(monkeypatch)
-    with srv._device_lock, pytest.raises(ToolError, match="the Field is busy"):
-        srv.record_to_tape(LINE)
+    assert srv._device_lock.acquire()
+    try:
+        with pytest.raises(ToolError, match="the Field is busy"):
+            srv.record_to_tape(LINE)
+    finally:
+        srv._device_lock.release()
     assert _transport(f) == [] and not f.sent("note_on"), "it was not played without being recorded"
 
 
@@ -304,20 +316,47 @@ def test_audio_from_the_mac_is_recorded_from_a_bar_on(home, monkeypatch):
     f, wav = _field(monkeypatch), _wav(home)
     out = srv.stream_to_tape(wav_path=wav, bar=2)
     assert out["on_tape"]["found"] and out["tape_track"] == 1 and "started_by_hand" not in out and "hint" not in out["analysis"]
-    clip = f.tape.clips[0]
-    heard = np.nonzero(np.abs(clip[3][:, 0]) > 0.01)[0][0] / SR + clip[2]
-    assert out["starts_on_tape_at_s"] == pytest.approx(heard, abs=0.02) and heard > 3.0
+    assert out["starts_on_tape_at_s"] == 3.0 == pytest.approx(_lies_at(f.tape.clips[0], wav), abs=0.001), "its first sample is on the bar"
+    assert out["input"]["delay_ms"] == pytest.approx(200, abs=2) and out["analysis"]["live_usb_channels"] == [1, 2], "the track itself is silent meanwhile"
     with pytest.raises(ToolError, match="already plays something"):
         srv.stream_to_tape(wav_path=wav, bar=2)
     assert "the tape at 360 s" in srv.stream_to_tape(wav_path=wav, bar=200)["problems"][0]
     late = srv.stream_to_tape(wav_path=wav, bar=5, tempo=120)
-    assert late["starts_on_tape_at_s"] == pytest.approx(out["starts_on_tape_at_s"] + 9.0, abs=0.02), "the bars are those of the Field's tempo, whatever is asked for"
+    assert late["starts_on_tape_at_s"] == 12.0, "the bars are those of the Field's tempo, whatever is asked for"
     stem = _wav(home, silence=7.0)
-    assert srv.stream_to_tape(wav_path=stem, bar=7)["on_tape"]["found"], "a voice cut out of a song comes in late"
+    assert srv.stream_to_tape(wav_path=stem, bar=7, wait=True)["on_tape"]["found"], "a voice cut out of a song comes in late"
     with pytest.raises(ToolError, match=r"already plays something where the part begins \(bar 9\)"):
-        srv.stream_to_tape(wav_path=stem, bar=7)
+        srv.stream_to_tape(wav_path=stem, bar=7, wait=True)
     old = _field(monkeypatch, firmware="1.7.3")
     assert "1.7.3" in srv.stream_to_tape(wav_path=wav)["started_by_hand"] and _transport(old) == [STOP]
+
+
+def test_the_stems_of_a_song_lie_together_on_the_tape_in_stereo(home, monkeypatch):
+    """Four passes, and yet one song: each begins on the same bar to the millisecond, with its own left and right side."""
+    f, rng = _field(monkeypatch), np.random.default_rng(2)
+    f.clock_bpm = 109.0
+    for track in (1, 2):
+        stem = os.path.join(home, f"stem-{track}.wav")
+        t = np.arange(3 * SR) / SR
+        level = np.repeat(rng.uniform(0.05, 0.4, (30, 2)), SR // 10, axis=0)
+        sf.write(stem, (level * np.stack([np.sin(2 * np.pi * 220 * track * t), np.sin(2 * np.pi * 330 * track * t)], axis=1)).astype(np.float32), SR)
+        f.track = track
+        out = srv.stream_to_tape(wav_path=stem, bar=2, track=track)
+        made, on, place, clip = f.tape.clips[-1]
+        assert out["on_tape"]["found"] and on == track and _lies_at(f.tape.clips[-1], stem) == pytest.approx(240 / 109, abs=0.001)
+        sent, first = sf.read(stem)[0], round((240 / 109 - place) * SR)
+        for side in (0, 1):
+            there = clip[first - 60: first + len(sent) + 60]
+            fit = [max(np.abs(correlate(there[:, side], sent[:, other], mode="valid", method="fft"))) / np.sqrt((sent[:, other] ** 2).sum() * (there[:, side] ** 2).sum()) for other in (0, 1)]
+            assert fit[side] > 0.99 and fit[1 - side] < 0.3, "left is left and right is right"
+
+
+def test_nothing_is_recorded_when_the_field_does_not_hear_the_mac(home, monkeypatch):
+    """A minute of silence on the tape would be found out only by listening."""
+    f = _field(monkeypatch, input_on=False)
+    with pytest.raises(ToolError, match="does not hear the Mac: its input is off, or not on usb audio. Nothing was recorded"):
+        srv.stream_to_tape(wav_path=_wav(home), bar=2)
+    assert not f.tape.clips and RECORD not in _transport(f) and _transport(f)[-1] == STOP
 
 
 @pytest.mark.skipif(shutil.which("say") is None, reason="macOS speech is not available here")
@@ -355,8 +394,9 @@ async def test_nobody_is_asked_for_a_take_that_cannot_go_ahead(home, monkeypatch
     async with Client(srv._server, elicitation_callback=answer) as c:
         for tool, args in (("record_to_tape", {"score": LINE, "track": 2}), ("stream_to_tape", {"wav_path": wav})):
             assert "the tape at 360 s" in (await c.call_tool(tool, {**args, "bar": 200})).structured_content["problems"][0]
-        with srv._device_lock:
-            busy = await c.call_tool("stream_to_tape", {"wav_path": wav})
+        assert srv._device_lock.acquire()
+        busy = await c.call_tool("stream_to_tape", {"wav_path": wav})
+        srv._device_lock.release()
         assert busy.is_error and "the Field is busy" in busy.content[0].text
         Config(mode="guided", constraints=Constraints(allow_tempo_change=False)).save()
         out = (await c.call_tool("play_drums", {"pattern": {**BEAT, "tempo": 100}, "to_tape": True, "track": 2})).structured_content

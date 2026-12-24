@@ -13,17 +13,29 @@ import numpy as np
 import soundfile as sf
 
 RATE = 44100                # samples per second of everything spoken here
+PATIENCE = 8.0              # seconds that say gets beside what a long text takes; it needs one or two
 
 
 def available_voices(language: str | None = None) -> list[dict[str, str]]:
     """The voices `say` offers, all of them or those of a language ("en") or a country's ("en_GB")."""
-    try:
-        out = subprocess.run(["say", "-v", "?"], capture_output=True, text=True, timeout=20).stdout
-    except Exception as e:
-        raise RuntimeError(f"the macOS say command is not available: {e}")
+    out = _say(["-v", "?"], PATIENCE).stdout
     lines = [re.match(r"(.+?)\s+([a-z]{2,3}(?:_\w+)+)\s+#", line.strip()) for line in out.splitlines()]      # "Eddy (English (UK)) en_GB    # Hello! ..."
     wanted = (language or "").replace("-", "_").lower()
     return [{"name": m[1], "language": m[2]} for m in lines if m and (not wanted or f"{m[2]}_".lower().startswith(wanted + "_"))]
+
+
+def _say(args: list[str], seconds: float) -> subprocess.CompletedProcess:
+    """Run `say`, which takes about a hundredth of the seconds it speaks for. When the Mac's list of audio devices changes meanwhile, as
+    it does when an iPad nearby comes or goes, it never ends, though its file is written (60 of 60 times on 2026-12-22, and none
+    of 72 without a change). So it is given `seconds`, and then a second one is asked, with more time."""
+    for patience in (seconds, 4 * seconds):
+        try:
+            return subprocess.run(["say", *args], capture_output=True, text=True, timeout=patience)
+        except subprocess.TimeoutExpired:
+            continue
+        except OSError as e:
+            raise RuntimeError(f"the macOS say command is not available: {e}") from e
+    raise RuntimeError("macOS's say did not come to an end, twice; try again in a moment")
 
 
 @functools.lru_cache(maxsize=16)
@@ -38,12 +50,12 @@ def speak(text: str, voice: str | None = None, rate: int | None = None) -> np.nd
         raise ValueError(f"this Mac has no voice called {voice!r}, and say would use another one without a word; list_voices names them")
     with tempfile.TemporaryDirectory() as folder:
         path = os.path.join(folder, "speech.wav")
-        cmd = ["say", "-o", path, "--file-format=WAVE", f"--data-format=LEI16@{RATE}"]
+        args = ["-o", path, "--file-format=WAVE", f"--data-format=LEI16@{RATE}"]
         if voice:
-            cmd += ["-v", voice]
+            args += ["-v", voice]
         if rate:
-            cmd += ["-r", str(int(rate))]
-        r = subprocess.run([*cmd, text], capture_output=True, text=True, timeout=120)
+            args += ["-r", str(int(rate))]
+        r = _say([*args, text], PATIENCE + len(text) / 50)
         if r.returncode != 0 or not os.path.exists(path):
             raise RuntimeError(f"say failed: {r.stderr.strip() or r.stdout.strip() or 'no output'}; list_voices names the voices")
         x, _ = sf.read(path, dtype="int16")

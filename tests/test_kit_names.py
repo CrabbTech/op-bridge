@@ -8,9 +8,8 @@ import pytest
 
 from mcp.server.mcpserver.exceptions import ToolError
 
-from op_bridge import kits as KT, server as srv, session
-from tests.test_preset_authoring import field_file
-from tests.virtual_field import VirtualField, bell, connect, drum
+from op_bridge import kits as KT, library as LB, presets as P, server as srv, session
+from tests.virtual_field import VirtualField, bell, connect, preset
 
 
 @pytest.fixture
@@ -20,13 +19,22 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
-    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
     return str(d)
 
 
+def _in_slot(home, slot, name):
+    """Have the bridge know a kit in a drum slot, as if it had read it, and return the key of its card."""
+    known = LB.load(home)
+    card = LB.add(home, known, P.preset_bytes(preset("drum", name)), name, "the Field")
+    known["slots"][f"drum {slot}"] = {"key": card["key"], "at": LB.when(), "octave": 0}
+    LB.save(home, known)
+    return card["key"]
+
+
 def _kit(home, slot, labels, roles=None, name="a kit"):
+    """A kit in a drum slot that has been read and listened to."""
     keys = {m: KT.KitKey(midi=m, field_name=KT.field_key_name(m), label=label, source="audio", confidence=0.8) for m, label in labels.items()}
-    km = KT.KitMap(kit_name=name, slot=slot, keys=keys, roles=roles or {})
+    km = KT.KitMap(kit_name=name, slot=slot, keys=keys, roles=roles or {}, sound=_in_slot(home, slot, name))
     if roles is None:
         km.set_roles({})
     KT.save_kit_map(home, slot, km)
@@ -35,6 +43,11 @@ def _kit(home, slot, labels, roles=None, name="a kit"):
 def _soundcheck(slot, **kw):
     """What a soundcheck says about the kit in a drum slot."""
     return srv.soundcheck([f"drum {slot}"], wait=True, **kw)["checked"][f"drum {slot}"]
+
+
+def _playing(monkeypatch, **kits):
+    """A Field with kits in its drum slots, named like d2="cherry"."""
+    return connect(monkeypatch, srv, VirtualField({f"drum {d[1:]}": preset("drum", name) for d, name in kits.items()}, {"bells": bell}))
 
 
 def _keys(pattern, kit_map=None, **kw):
@@ -46,7 +59,7 @@ def _keys(pattern, kit_map=None, **kw):
 def test_a_pattern_plays_the_keys_of_the_kit_it_is_for(home):
     _kit(home, 5, {57: "kick", 66: "snare", 70: "closed hat", 71: "open hat"})
     keys, source, warnings = _keys({"BD": "x...", "SN": "..x.", "CH": "x.x.", "OH": "...x"}, kit_slot=5)
-    assert keys == {"BD": 57, "SN": 66, "CH": 70, "OH": 71} and "drum slot 5" in source and warnings == []
+    assert keys == {"BD": 57, "SN": 66, "CH": 70, "OH": 71} and source == "the map of a kit, the kit in drum slot 5" and warnings == []
     keys, source, _ = _keys({"BD": "x...", "SN": "..x."}, kit_slot=6)
     assert keys == {"BD": 53, "SN": 55} and "default layout" in source and 'soundcheck(["drum 6"])' in source
     assert "guesses" in _keys({"CB": "x..."}, kit_slot=6)[2][0], "a cowbell key is a guess on a kit nobody mapped"
@@ -65,81 +78,41 @@ def test_what_a_key_is_called_is_what_a_pattern_finds_it_by(home):
     assert _keys({"SH": "x.x.", "cowbell": "..x.", "RS": "x...", "CY": "x...", "ride": "xxxx"}, kit_slot=5)[0] == {"SH": 72, "cowbell": 73, "RS": 74, "CY": 66, "ride": 70}
 
 
-def test_a_kit_picked_for_another_slot_takes_its_map_along(home):
-    """The human swaps kits after they were mapped; the names a pattern uses then follow the kit, as a copy of the disk shows it."""
+def test_a_kit_picked_for_another_slot_takes_its_map_along(home, monkeypatch):
+    """The human swaps kits after they were mapped: the names a pattern uses follow the kit once the slots have been read."""
     for slot, name, kick in ((1, "hard spunch", 53), (6, "aeroplane", 60), (2, "some kit", 55)):
         _kit(home, slot, {kick: "kick"}, name=name)
-    field_file(home, "2030-01-01-100000-disk/drum/user/1", "drum", "aeroplane"); field_file(home, "2030-01-01-100000-disk/drum/user/2", "drum", "vinyl", octave=1)
-    for slot in (4, 6):                             # the aeroplane's file twice more; the vinyl's is another one, by its octave
-        field_file(home, f"2030-01-01-100000-disk/drum/user/{slot}", "drum", str(slot))
+    _playing(monkeypatch, d1="aeroplane", d2="vinyl", d6="aeroplane")
+    srv._read_slots(srv._cfg(), None, ["drum 1", "drum 2", "drum 6"])
     keys, source, warnings = _keys({"BD": "x..."}, kit_slot=1)
-    assert keys == {"BD": 60} and "'aeroplane'" in source and "in slot 6" in source and warnings == []
-    assert _keys({"BD": "x..."}, kit_slot=4)[0] == {"BD": 60}, "a kit is known by its file, also where the Field calls it by its slot"
-    here, there = srv.sounds("drum", 1), srv.sounds("drum", 6)
-    assert here["sound"] == there["sound"] == "aeroplane" and here["kit"]["map_from"] == source and there["kit"]["map_from"] == "the map saved for drum slot 6 (aeroplane)"
-    assert here["kit"]["roles"] == {"BD": 60}
-    keys, _, warnings = _keys({"BD": "x..."}, kit_slot=2)
-    assert keys == {"BD": 55} and "holds the kit 'vinyl'" in warnings[0] and 'soundcheck(["drum 2"])' in warnings[0], "nobody has mapped that kit: the old map serves, with a warning"
-    table = srv.sounds("drum")["slots"]
-    assert table["drum 1"]["keys"] == {"BD": "C3"} and 'soundcheck(["drum 2"])' in table["drum 2"]["keys"], "the table names no keys of another kit"
+    assert keys == {"BD": 60} and source == "the map of aeroplane, the kit in drum slot 1" and warnings == []
+    assert srv.sounds("drum 1")["kit"] == srv.sounds("drum 6")["kit"] and srv.sounds("aeroplane")["in_slots"] == ["drum 1", "drum 6"]
+    assert "no map is saved for drum slot 2" in _keys({"BD": "x..."}, kit_slot=2)[1], "nobody has listened to that kit, and the names of another are not lent to it"
+    table = srv.sounds(kind="drum")["slots"]
+    assert table["drum 1"]["keys"] == {"BD": "C3"} and "keys" not in table["drum 2"] and 'soundcheck(["drum 2"])' in table["drum 2"]["not_heard_yet"]
     srv.describe_kit_key(1, "C3", label="thud", by_human=True)
-    assert "drum-slot-1-aeroplane" in KT.load_kit_map(home, 1).path and srv.sounds("drum", 1)["kit"]["keys"]["60"]["label"] == "thud"
+    assert srv.sounds("drum 6")["kit"]["keys"]["60"]["label"] == "thud", "a name belongs to the kit"
+    with pytest.raises(ToolError, match="no kit map saved for drum slot 2"):
+        srv.describe_kit_key(2, others_right=True)
 
 
-def test_names_are_refused_while_the_map_is_of_another_kit(home, monkeypatch):
-    """A copy of the folder may date every file today: that does not say which kit a map is of."""
-    _kit(home, 2, {55: "kick"}, name="some kit")
-    field_file(home, "2026-10-01-100000-disk/drum/user/2", "drum", "vinyl")
-    os.utime(KT.load_kit_map(home, 2).path)
-    doubt = srv.sounds("drum", 2)["doubt"]
-    assert "drum slot 2 holds the kit 'vinyl'" in doubt and doubt.endswith('soundcheck(["drum 2"]) makes the right one') and doubt == srv.sounds("drum")["slots"]["drum 2"]["doubt"]
-    for names in ({"key": 60, "label": "thud"}, {"others_right": True}):
-        with pytest.raises(ToolError, match="onto the wrong kit.*vinyl"):
-            srv.describe_kit_key(2, **names)
-    connect(monkeypatch, srv, VirtualField())
-    _soundcheck(2)
-    assert srv.describe_kit_key(2, 60, label="thud")["key"]["label"] == "thud"
+def test_a_map_of_a_slot_that_was_never_read_comes_with_a_doubt(home):
+    """Which kit the slot holds now is not known then."""
+    KT.save_kit_map(home, 2, KT.KitMap(kit_name="some kit", slot=2, keys={55: KT.KitKey(midi=55, field_name="G2", label="kick")}, roles={"BD": 55}))
+    keys, _, warnings = _keys({"BD": "x..."}, kit_slot=2)
+    assert keys == {"BD": 55} and "nobody has read which kit drum slot 2 holds" in warnings[0]
+    with pytest.raises(ToolError, match="onto the wrong kit"):
+        srv.describe_kit_key(2, "G2", label="thud")
 
 
-def test_a_mapped_kit_is_shown_with_every_key_before_any_copy_of_the_disk_has_shown_it(home):
-    _kit(home, 5, {57: "kick", 66: "snare"}, name="hard spunch")
-    kit = srv.sounds("drum", 5)["kit"]
-    assert kit["map_from"] == "the map saved for drum slot 5 (hard spunch)" and kit["keys"]["66"]["label"] == "snare" and kit["roles"]["SN"] == 66
-
-
-def test_a_kit_mapped_anew_is_called_what_the_disk_calls_it(home, monkeypatch):
-    for slot, name, kick in ((1, "hard spunch", 53), (6, "aeroplane", 60), (2, "some kit", 55)):
-        _kit(home, slot, {kick: "kick"}, name=name)
-    srv.describe_kit_key(6, 61, label="ping", by_human=True)
-    field_file(home, "2030-01-01-100000-disk/drum/user/1", "drum", "aeroplane"); field_file(home, "2030-01-01-100000-disk/drum/user/2", "drum", "vinyl", octave=1)
-    connect(monkeypatch, srv, VirtualField())
-    out = _soundcheck(1)
-    assert out["sound"] == "aeroplane" and "C#3: ping" in out["keys"] and srv.sounds("drum", 1)["kit"]["keys"]["61"]["source"] == "human", "a label by ear belongs to the kit"
-    assert "doubt" in srv.sounds("drum", 2) and _soundcheck(2)["sound"] == "vinyl" and "doubt" not in srv.sounds("drum", 2), "nobody had mapped that one"
-    assert _soundcheck(1, kit_name="mine")["sound"] == "mine"
-
-
-def test_the_kit_the_human_names_is_the_kit_in_the_slot_from_then_on(home, monkeypatch):
-    field_file(home, "2026-10-01-100000-disk/drum/user/1", "drum", "aeroplane")
-    srv.describe_sound("drum", 1, "airy, for the verses")
-    connect(monkeypatch, srv, VirtualField())
-    assert _soundcheck(1, kit_name="mine")["sound"] == "mine"
-    row = srv.describe_sound("drum", 1, "dry and close")["drum 1"]
-    assert row["sound"].startswith("mine") and row["human"] == "dry and close" and "doubt" not in row and row["keys"]
-    assert [w["text"] for w in srv.sounds("drum", name="aeroplane")["human"]] == ["airy, for the verses"], "nothing said of the new kit lands on the old one"
-
-
-def test_labels_by_ear_follow_a_kit_to_another_slot_and_back(home, monkeypatch):
-    _kit(home, 6, {60: "kick", 61: "perc", 62: "perc"}, name="aeroplane")
-    srv.describe_kit_key(6, 61, label="ping", by_human=True)
-    field_file(home, "2030-01-01-100000-disk/drum/user/1", "drum", "aeroplane")
-    srv.describe_kit_key(1, 62, label="thud", by_human=True)
-    field_file(home, "2030-01-02-100000-disk/drum/user/6", "drum", "6"); field_file(home, "2030-01-02-100000-disk/drum/user/1", "drum", "vinyl", octave=1)
-    said = lambda: {key["label"] for key in srv.sounds("drum", 6)["kit"]["keys"].values() if key["source"] == "human"}
-    assert said() == {"ping", "thud"}, "the slot's own map is older than what was said of the kit since"
-    connect(monkeypatch, srv, VirtualField())
+def test_labels_by_ear_follow_a_kit_through_its_slots_and_names(home, monkeypatch):
+    field = _playing(monkeypatch, d6="aeroplane")
     _soundcheck(6)
-    assert said() == {"ping", "thud"} and srv.sounds("drum", 6)["kit"]["map_from"] == "the map saved for drum slot 6 (aeroplane)"
+    srv.describe_kit_key(6, 61, label="ping", by_human=True)
+    field.slots = {"drum 1": field.slots["drum 6"], "drum 6": VirtualField({"drum 1": preset("drum", "bells")}).slots["drum 1"]}
+    assert "C#3: ping" in _soundcheck(1, again=True)["keys"] and "ping" not in _soundcheck(6)["keys"], "also when it is listened to once more"
+    os.rename(home + "/library/drum/aeroplane.aif", home + "/library/drum/plane.aif")
+    assert srv.sounds("plane")["kit"]["keys"]["61"]["label"] == "ping" and srv.sounds(kind="drum")["slots"]["drum 1"]["sound"] == "plane"
 
 
 def test_a_drum_part_of_an_arrangement_plays_the_keys_of_its_slot(home, monkeypatch):
@@ -201,7 +174,7 @@ def test_a_key_tied_to_one_role_leaves_the_others_to_the_other_keys(home):
     """The factory positions would make F2 the kick, G2 the snare, and the three toms low, middle and high by their pitch."""
     keys = {m: KT.KitKey(midi=m, field_name=KT.field_key_name(m), label=label, source="audio", confidence=0.8, features={"f0_hz": hz, "pitchedness": 1.0})
             for m, label, hz in ((53, "kick", 50), (54, "kick", 60), (55, "snare", 200), (56, "snare", 210), (70, "tom", 90), (71, "tom", 120), (72, "tom", 160), (68, "cymbal", 5000))}
-    km = KT.KitMap(kit_name="a kit", slot=3, keys=keys)
+    km = KT.KitMap(kit_name="a kit", slot=3, keys=keys, sound=_in_slot(home, 3, "a kit"))
     km.set_roles({})
     assert {r: km.roles[r] for r in ("BD", "BD2", "SN", "SN2", "TOM_LOW", "TOM_MID", "TOM_HIGH")} == {"BD": 53, "BD2": 54, "SN": 55, "SN2": 56, "TOM_LOW": 70, "TOM_MID": 71, "TOM_HIGH": 72}
     KT.save_kit_map(home, 3, km)
@@ -215,7 +188,7 @@ def _write_old_map(home, slot, name, keys, roles):
     """A map as the bridge wrote it before it recorded which roles were tied to a key by name."""
     os.makedirs(KT.kits_dir(home), exist_ok=True)
     with open(KT.kit_map_path(home, slot, name), "w") as f:
-        json.dump({"kit_name": name, "slot": slot, "keys": keys, "roles": roles}, f)
+        json.dump({"kit_name": name, "slot": slot, "keys": keys, "roles": roles, "sound": _in_slot(home, slot, name)}, f)
 
 
 def test_an_old_file_shows_which_roles_were_tied_by_hand(home):
@@ -276,7 +249,7 @@ def test_labels_given_while_the_kit_is_mapped_again_are_all_kept(home):
 
 
 def test_a_new_mapping_leaves_no_clip_of_the_last_one(home, monkeypatch):
-    connect(monkeypatch, srv, VirtualField())
+    _playing(monkeypatch, d5="cherry")
     folder = os.path.join(session.session_dir("default"), "kits", "drum-5")
     os.makedirs(folder)
     open(os.path.join(folder, "53_F3.wav"), "w").close()        # what a bridge that named keys an octave higher left there
@@ -284,69 +257,23 @@ def test_a_new_mapping_leaves_no_clip_of_the_last_one(home, monkeypatch):
 
 
 def test_mapping_a_kit_again_keeps_what_the_human_said(home, monkeypatch):
-    field = connect(monkeypatch, srv, VirtualField())
-    assert _soundcheck(5, kit_name=" hard spunch ")["sound"] == "hard spunch"
+    _playing(monkeypatch, d5="hard spunch")
+    _soundcheck(5)
     srv.describe_kit_key(5, 66, label="cowbell", by_human=True)
     srv.describe_kit_key(5, 70, role="ZAP")
     srv.describe_kit_key(5, 59, description="too loud, keep it under velocity 60", by_human=True)
     srv.describe_kit_key(5, 60, description="works as the off-beat hat")
     again = _soundcheck(5, again=True)
-    keys = srv.sounds("drum", 5)["kit"]["keys"]
-    assert keys["59"]["notes"].startswith("too loud") and keys["60"]["pilot"].startswith("works as"), "words about a key that nobody has named stay as well"
-    assert again["sound"] == "hard spunch" and again["roles"]["ZAP"] == "A#3" and "F#3: cowbell" in again["keys"], "nobody named the kit this time: it is known by its sound"
-    assert KT.load_kit_map(home, 5).keys[66].human and KT.load_kit_map(home, 5).keys[66].label == "cowbell"
-    assert "cowbell" in _soundcheck(5, kit_name="Hard Spunch")["keys"], "however the name is written"
-    field.kit = bell
-    other = _soundcheck(5, kit_name="another kit")
-    assert other["sound"] == "another kit" and "ZAP" not in other["roles"] and "cowbell" not in other["keys"], "a kit that sounds different starts afresh"
+    keys = srv.sounds("drum 5")["kit"]["keys"]
+    assert keys["59"]["notes"].startswith("too loud") and keys["60"]["agents_noted"].startswith("works as"), "words about a key that nobody has named stay as well"
+    assert again["roles"]["ZAP"] == "A#3" and "F#3: cowbell" in again["keys"] and KT.load_kit_map(home, 5).keys[66].human
 
 
-def test_another_kit_in_the_slot_is_noticed_by_how_its_keys_sound(home, monkeypatch):
-    """Nobody tells the bridge when the human picks another kit; its key names must not end up on that one. The new one can be
-    played at once, whether it gets a name or not."""
-    field = connect(monkeypatch, srv, VirtualField())
-    _soundcheck(2, kit_name="cherry")
-    srv.describe_kit_key(2, "B2", label="tambourine", by_human=True)
-    field.kit = bell
-    heard = _soundcheck(2)
-    assert "not cherry any more" in heard["slot_holds"] and "tambourine" not in heard["keys"] and heard["sound"] == "a kit without a name"
-    row = srv.sounds("drum")["slots"]["drum 2"]
-    assert row["keys"] == heard["roles"] and "doubt" not in row and row["sound"].startswith("heard in drum 2"), row
-    srv.describe_kit_key(2, "B2", label="ping", by_human=True)
-    assert "the map saved for drum slot 2" in _keys({"PERC": "x..."}, kit_slot=2)[1] and _soundcheck(2)["slot_holds"] == "still the same kit, known by six keys"
-    assert _soundcheck(6)["slot_holds"].endswith("it is the kit heard in drum 2") and srv.sounds("drum", 6)["kit"]["keys"]["59"]["label"] == "ping", "it is known in another slot as well"
-    assert _soundcheck(2, kit_name="bells")["sound"] == "bells" and "B2: ping" in _soundcheck(2, again=True)["keys"]
-    field.kit = drum
-    back = _soundcheck(4)
-    assert back["sound"] == "cherry" and back["slot_holds"] == "it is cherry" and "B2: tambourine" in back["keys"], "it is known again in another slot, with its names"
-
-
-def test_a_kit_that_gets_another_name_stays_the_same_kit(home, monkeypatch):
-    connect(monkeypatch, srv, VirtualField())
-    _soundcheck(2, kit_name="chery")
-    srv.describe_sound("drum", 2, "my favourite kit, dusty")
-    srv.describe_kit_key(2, "B2", label="tambourine", by_human=True)
-    assert "B2: tambourine" in _soundcheck(2, kit_name="cherry")["keys"]
-    row = srv.sounds("drum")["slots"]["drum 2"]
-    assert row["sound"].startswith("cherry ") and row["human"] == "my favourite kit, dusty" and _soundcheck(2)["slot_holds"].startswith("still cherry")
-
-
-@pytest.mark.parametrize("name", ["ドラム", "Ö", "!!!"])
-def test_a_kit_may_have_a_name_that_no_file_can_have(home, monkeypatch, name):
-    connect(monkeypatch, srv, VirtualField())
-    assert _soundcheck(1, kit_name=name)["sound"] == name
-    assert srv.describe_kit_key(1, "B2", label="tambourine", by_human=True)["key"]["label"] == "tambourine" and "SH" in srv.sounds("drum")["slots"]["drum 1"]["keys"]
-
-
-def test_a_map_from_before_does_not_say_which_of_two_namesakes_it_is_of(home, monkeypatch):
-    field = connect(monkeypatch, srv, VirtualField())
-    field_file(home, "2026-10-01-100000-disk/drum/user/1", "drum", "hard spunch"); field_file(home, "2026-10-01-100000-disk/drum/user/2", "drum", "hard spunch", octave=1)
-    _write_old_map(home, 1, "hard spunch", {"53": "kick", "59": "tambourine"}, {"BD": 53})
-    assert "several kits called 'hard spunch'" in srv.sounds("drum", 1)["doubt"]
-    with pytest.raises(ToolError, match="several kits"):
-        srv.describe_kit_key(1, others_right=True)
-    _soundcheck(1)
-    assert "doubt" not in srv.sounds("drum", 1) and field.sent("note_on")
+@pytest.mark.parametrize("name", ["ドラム", "Ö", "a/b: c"])
+def test_a_kit_may_have_a_name_that_is_hard_on_file_names(home, monkeypatch, name):
+    _playing(monkeypatch, d1=name.replace("/", "-"))
+    assert _soundcheck(1)["sound"] == name.replace("/", "-").replace(":", "-") + "" and name.replace("/", "-").replace(":", "-") + ".aif" in os.listdir(home + "/library/drum")
+    assert srv.describe_kit_key(1, "B2", label="tambourine", by_human=True)["key"]["label"] == "tambourine" and "SH" in srv.sounds(kind="drum")["slots"]["drum 1"]["keys"]
 
 
 def test_a_shaker_is_taken_before_a_tambourine(home):
@@ -356,23 +283,23 @@ def test_a_shaker_is_taken_before_a_tambourine(home):
 
 
 def test_two_kits_of_one_name_keep_their_own_key_names(home, monkeypatch):
-    field = connect(monkeypatch, srv, VirtualField())
-    field_file(home, "2026-10-01-100000-disk/drum/user/1", "drum", "hard spunch"); field_file(home, "2026-10-01-100000-disk/drum/user/2", "drum", "hard spunch", octave=1)
+    field = connect(monkeypatch, srv, VirtualField({"drum 1": preset("drum", "hard spunch"), "drum 2": preset("drum", "hard spunch", start=[7] * 24, original_folder=None, stereo=False)}))
     _soundcheck(1)
     srv.describe_kit_key(1, "B2", label="tambourine", by_human=True)
-    assert "kit" not in srv.sounds("drum", 2) and 'soundcheck(["drum 2"])' in srv.sounds("drum")["slots"]["drum 2"]["keys"], "its keys are not those of its namesake"
     field.kit = bell
-    assert "tambourine" not in _soundcheck(2)["keys"] and "doubt" not in srv.sounds("drum", 2)
-    assert srv.sounds("drum", 1)["kit"]["keys"]["59"]["label"] == "tambourine" and len(KT.saved_maps(home)) == 2, "neither map was written over the other"
+    _soundcheck(2)
+    assert [srv.sounds(kind="drum")["slots"][f"drum {n}"]["sound"] for n in (1, 2)] == ["hard spunch", "hard spunch"] and srv.sounds("drum 2")["variant_of"] == "hard spunch"
+    assert srv.keep_sound("drum 2", "soft spunch")["sound"] == "soft spunch"
+    assert "tambourine" not in _soundcheck(2, again=True)["keys"] and srv.sounds("drum 1")["kit"]["keys"]["59"]["label"] == "tambourine", "neither map was written over the other"
 
 
 def test_a_pilots_words_about_a_key_stand_beside_the_humans(home, monkeypatch):
-    connect(monkeypatch, srv, VirtualField())
-    _soundcheck(2, kit_name="cherry")
+    _playing(monkeypatch, d2="cherry")
+    _soundcheck(2)
     srv.describe_kit_key(2, "B2", label="tambourine", description="bright, for the off-beats", by_human=True)
     srv.describe_kit_key(2, "B2", description="probably a hat")
-    key = srv.sounds("drum", 2)["kit"]["keys"]["59"]
-    assert (key["label"], key["notes"], key["pilot"]) == ("tambourine", "bright, for the off-beats", "probably a hat")
+    key = srv.sounds("drum 2")["kit"]["keys"]["59"]
+    assert (key["label"], key["notes"], key["agents_noted"]) == ("tambourine", "bright, for the off-beats", "probably a hat")
 
 
 def test_the_choke_warning_does_not_depend_on_how_the_keys_are_written(home):

@@ -23,7 +23,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
-    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
     return str(d)
 
 
@@ -86,10 +85,10 @@ def test_damaged_settings_never_open_the_field(home, capsys, damage):
 
 def test_a_repair_keeps_the_limits_that_can_be_read(home, capsys):
     with open(os.path.join(home, "config.json"), "w") as f:
-        json.dump({"mode": "guided", "palette": {"synth 1": {"description": "glass"}}, "constraints": {"key": "D minor", "allow_mixer": False, "tempo_range": [120, 100]}, "an_old_setting": 3}, f)
+        json.dump({"mode": "guided", "constraints": {"key": "D minor", "allow_mixer": False, "tempo_range": [120, 100]}, "an_old_setting": 3}, f)
     assert cli.main(["mode", "guided"]) == 0 and "tempo_range low 120 is above high 100" in capsys.readouterr().err
     cfg = Config.load()
-    assert (cfg.constraints.key, cfg.constraints.allow_mixer, cfg.constraints.tempo_range, cfg.palette["synth 1"]["description"]) == ("D minor", False, None, "glass")
+    assert (cfg.constraints.key, cfg.constraints.allow_mixer, cfg.constraints.tempo_range) == ("D minor", False, None)
     assert cli.main(["constraints", "clear"]) == 0 and Config.load().constraints == Constraints() and Config.load().guided()
 
 

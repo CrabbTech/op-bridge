@@ -8,7 +8,9 @@ from __future__ import annotations
 
 import collections
 import contextlib
+import ctypes
 import functools
+import subprocess
 import sys
 import threading
 import time
@@ -21,7 +23,7 @@ import numpy as np
 import rtmidi
 import sounddevice as sd
 
-from . import analysis as an
+from . import analysis as an, mtp
 from .session import read_state, update_state
 
 DEFAULT_NAME = "OP-1"
@@ -29,12 +31,66 @@ DEFAULT_NAME = "OP-1"
 
 # --------------------------------------------------------------------------- discovery
 
+_midi_lock = threading.Lock()
+_midi_client = False            # whether this process is a client of the Mac's MIDI server, which it stays until it ends
+
+# It becomes a client by CoreMIDI's own call, where a refusal is a number, says so, and stays one until its input closes.
+_USHER = """import ctypes, sys
+midi, cf = (ctypes.CDLL(f"/System/Library/Frameworks/{name}.framework/{name}") for name in ("CoreMIDI", "CoreFoundation"))
+cf.CFStringCreateWithCString.restype = ctypes.c_void_p
+cf.CFStringCreateWithCString.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_uint32]
+midi.MIDIClientCreate.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint32)]
+if midi.MIDIClientCreate(cf.CFStringCreateWithCString(None, b"op-bridge usher", 0x08000100), None, None, ctypes.byref(ctypes.c_uint32(0))) == 0:
+    print("in", flush=True)
+    sys.stdin.read()
+"""
+
+
+def meet_midi_server() -> None:
+    """Make this process a client of the Mac's MIDI server, which every way to a MIDI port needs first.
+
+    That server ends five seconds after its last client has left. A process that asks to be one in the last 0.17 s of these is
+    refused, and refused for good. RtMidi answers a refusal by ending the process, which Python cannot prevent: 25 test programs
+    died of it on 2026-12-21 and 22, and a bridge could, at its first MIDI call. So a small process goes first, and one that is
+    refused is followed by another, for which the server starts anew. While it is in, the server stays, and this process gets in too.
+    Asked at the worst moment, 16 of 16 bridges died without it and none of 16 with it. It takes a tenth of a second, once."""
+    global _midi_client
+    with _midi_lock:
+        if _midi_client or sys.platform != "darwin":
+            return
+        for _ in range(5):
+            usher = subprocess.Popen([sys.executable, "-c", _USHER], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+            try:
+                if usher.stdout.readline():
+                    asked = threading.Event()
+                    threading.Thread(target=_listen_for_ports, args=(asked,), name="op-bridge-ports", daemon=True).start()
+                    _midi_client = asked.wait(10.0)
+                    return
+            finally:
+                usher.stdin.close()
+                usher.wait()
+        raise RuntimeError("the Mac's MIDI service refused the bridge five times; try again in a moment")
+
+
+def _listen_for_ports(asked: threading.Event) -> None:
+    """Be the first thread of this process to ask for MIDI, and then listen for ever. macOS tells that a port has come or gone to that
+    thread alone, and every call of a tool runs on another: a Field switched on after the first call was never seen (2026-12-22)."""
+    rtmidi.MidiOut()                            # the client it makes outlives it
+    asked.set()
+    listen = ctypes.CDLL("/System/Library/Frameworks/CoreFoundation.framework/CoreFoundation").CFRunLoopRun
+    while True:
+        listen()                                # comes back only when there is nothing to listen to
+        time.sleep(1.0)
+
+
 def midi_output_names() -> list[str]:
-    return list(mido.get_output_names())
+    meet_midi_server()
+    return [name for name in mido.get_output_names() if name]       # one that goes just now has none any more
 
 
 def midi_input_names() -> list[str]:
-    return list(mido.get_input_names())
+    meet_midi_server()
+    return [name for name in mido.get_input_names() if name]
 
 
 def find_midi_output(hint: str = DEFAULT_NAME) -> str | None:
@@ -51,7 +107,7 @@ def find_midi_input(hint: str = DEFAULT_NAME) -> str | None:
     return None
 
 
-# PortAudio keeps one device list per initialisation. After the Field re-enumerates (disk mode, USB mode change, replug)
+# PortAudio keeps one device list per initialisation. After the Field re-enumerates (file mode, USB mode change, replug)
 # stream opening fails until PortAudio is re-initialised, but re-initialising it under a live stream tears that stream
 # down. So every stream is counted from before it is opened until it is closed, and the refresh runs only at a count of
 # zero. A job thread opens streams while tool calls (get_status, find_audio_input) ask for a refresh, hence the lock.
@@ -94,7 +150,7 @@ def _close_counted(stream) -> None:
 
 
 def refresh_audio_devices() -> bool:
-    """Re-scan CoreAudio. Needed after the Field re-enumerates (disk mode, USB mode change, replug);
+    """Re-scan CoreAudio. Needed after the Field re-enumerates (file mode, USB mode change, replug);
     PortAudio otherwise keeps a stale device list and stream opening fails with an internal error.
     Returns whether the list is fresh: False when any stream is opening or open (re-initialising PortAudio would tear it
     down, so the re-scan is skipped) and when PortAudio would not start again."""
@@ -115,7 +171,10 @@ def refresh_audio_devices() -> bool:
 def audio_devices() -> list[dict]:
     with _streams_lock:     # no refresh from another thread between the re-scan and the query
         refresh_audio_devices()
-        devices = list(sd.query_devices())
+        try:
+            devices = list(sd.query_devices())
+        except sd.PortAudioError:       # it would not start again just now
+            devices = []
     out = []
     for i, d in enumerate(devices):
         out.append(
@@ -215,18 +274,51 @@ class Recording:
         return None
 
 
+class Watch:
+    """The cancel flag of something that is played or recorded, which also looks twice a second whether the Field is still there and
+    heard, and raises when it is not. MIDI does not tell: what is sent to nobody is taken without a word."""
+    def __init__(self, cancel=None, stream: "_CountedStream | None" = None):
+        self.cancel, self.stream, self.next = cancel, stream, 0.0
+        self.tells = not mtp.gone()             # on this computer, and with this Field, USB says when it is gone
+
+    def is_set(self) -> bool:
+        if (now := time.perf_counter()) >= self.next:
+            self.next = now + 0.5
+            if self.tells and mtp.gone():
+                raise RuntimeError(GONE)
+            if self.stream:
+                self.stream.still_heard()
+        return self.cancel is not None and self.cancel.is_set()
+
+
+GONE = "the Field is gone: its cable came out, it was switched off, or it shows its files. If it is still on, a note may go on sounding and its tape may go on recording: ask the human to press stop on it, and to plug it in again"
+
+
 class _CountedStream:
     """What the recorders share: one PortAudio input stream, counted from before it is opened until it is closed."""
     device: int
     _stream = None
+    _heard_at: float | None = None      # when the last block came
+    _tells = False                      # USB said that the Field is there when the stream was opened, so it will say when it is gone
+
+    def still_heard(self) -> None:
+        """Raises when no more sound comes in."""
+        if self._heard_at is not None and time.perf_counter() - self._heard_at > 2.0:
+            raise RuntimeError("no more sound comes from the Field, though it is there: try again, and if that does not help, ask the human to pull its cable and plug it in again")
 
     def _make_stream(self):
         return sd.InputStream(device=self.device, channels=self.channels, samplerate=self.samplerate, blocksize=self.blocksize, dtype="float32", callback=self._callback)
 
     def _open_stream(self) -> None:
-        """Open the stream. After a re-enumeration the Field is looked up again by name."""
+        """Open the stream. Devices are numbered as they come and go, so the number may stand for another one by now, like the Mac's own
+        microphone: then, and when it will not open, the Field is looked up again by name."""
+        def make():                     # counted by now, so nothing changes the numbers any more
+            if DEFAULT_NAME.lower() not in sd.query_devices(self.device)["name"].lower():
+                raise sd.PortAudioError("another device has the Field's number")
+            return self._make_stream()
+        self._tells = not mtp.gone()
         try:
-            self._stream = _open_counted(self._make_stream)
+            self._stream = _open_counted(make)
         except sd.PortAudioError:
             refresh_audio_devices()
             dev = find_audio_input()
@@ -242,13 +334,19 @@ class _CountedStream:
             self._close_stream()
             raise
 
-    def _close_stream(self) -> bool:
+    def _close_stream(self) -> None:
         """Close the stream on the first call (its count goes back once it is closed); later calls do nothing."""
         stream, self._stream = self._stream, None
-        if stream is None:
-            return False
-        _close_counted(stream)
-        return True
+        if stream is not None:
+            _close_counted(stream)
+            self._stayed()
+
+    def _stayed(self) -> None:
+        """Raises when the Field went away while it was recorded: nothing of that is to be used. When a device goes, macOS hands the
+        recording over to another, the Mac's own microphone. Both times the cable was pulled on 2026-12-22 the stream broke off 22 ms
+        later, before anything came of it, but nobody promises that."""
+        if self._tells and mtp.gone():
+            raise RuntimeError(GONE)
 
 
 class Recorder(_CountedStream):
@@ -273,6 +371,7 @@ class Recorder(_CountedStream):
 
     def _callback(self, indata, frames, time_info, status):
         # over- and underruns (status) are not acted on: a take with a gap is still worth keeping
+        self._heard_at = time.perf_counter()
         with self._lock:
             if self._t0_adc is None:            # the first block sets the clock origin
                 adc = float(time_info.inputBufferAdcTime) if time_info is not None else 0.0
@@ -302,6 +401,16 @@ class Recorder(_CountedStream):
     def sample_at(self, t: float) -> int:
         assert self._t0_adc is not None
         return int(round((t - self._t0_adc) * self.samplerate))
+
+    def since(self, first: int) -> np.ndarray:
+        """What has been recorded so far from sample `first` on, every channel, while the recording goes on."""
+        with self._lock:
+            blocks, before = list(self._blocks), 0
+        for i, block in enumerate(blocks):
+            if before + len(block) > first:
+                return np.concatenate(blocks[i:], axis=0)[max(0, first - before):]
+            before += len(block)
+        return np.zeros((0, self.channels), np.float32)
 
     def mark(self, label: str) -> int:
         idx = self.sample_at(self.now())
@@ -391,6 +500,7 @@ class Ear:
     DELAY = 0.5         # for this long an opened port delivers nothing; then what waited in it, from before, comes all at once
 
     def __init__(self, port: str):
+        meet_midi_server()
         self._in = rtmidi.MidiIn(queue_size_limit=4096)
         names = self._in.get_ports()
         if port not in names:
@@ -447,6 +557,11 @@ def te_greeting(device: int) -> tuple[int, ...]:
     return (*TE, device, 0x40, 0x40 | 0x20, 1, GREET)
 
 
+def te_file_mode(device: int) -> tuple[int, ...]:
+    """The data of the message that opens MTP, as shift + COM and T4 do: TE's command 4 with 1, 2. Field Kit's button does the same."""
+    return (*TE, device, 0x40, 0x40 | 0x20, 5, 4, 0, 1, 2)
+
+
 def te_answer(data: tuple[int, ...]) -> dict[str, str] | None:
     """What a device answered to the greeting, None when the message is something else. The text comes in groups of seven bytes
     behind one that holds their top bits."""
@@ -490,7 +605,8 @@ class Field:
         self.channel = channel  # mido channels are 0-based; this is MIDI channel 1
         self._out: mido.ports.BaseOutput | None = None
         self._open_notes: set[tuple[int, int]] = set()   # (channel, note) started by this connection and not yet released
-        self._held: set[tuple[str, int]] = set()         # ("pedal" or "bend", channel) it left down or away from the centre
+        self._held: set[tuple[str, int]] = set()         # ("pedal", "bend" or "tape", channel) it left down, away from the centre or running
+        self.begun: set[tuple[str, int, int]] = set()    # all that it ever set going: ("note", channel, note), or one of the above with 0
         self._state: dict = {}                           # what messages have set on the Field and the state file does not say yet
         self._told: dict | None = None                   # what the state file said, read once: a lane of a score turns a knob many times between notes
         self._state_held = False
@@ -505,6 +621,7 @@ class Field:
     def open(self) -> "Field":
         if self.midi_out_name is None:
             raise RuntimeError("no OP-1 field MIDI output found; connect it over USB-C and leave it in normal mode")
+        meet_midi_server()
         self._out = mido.open_output(self.midi_out_name)
         return self
 
@@ -516,8 +633,26 @@ class Field:
         for what, ch in sorted(self._held):
             if what == "pedal":
                 self.cc("sustain_pedal", 0, ch)
-            else:
+            elif what == "bend":
                 self.pitch_bend(0, ch)
+
+    def end(self, begun: set[tuple[str, int, int]]) -> None:
+        """End what another connection had set going when the Field was unplugged. It may have ended some of it, but nobody knows what
+        still reached the Field; ending a thing twice does no harm."""
+        if any(what == "tape" for what, _, _ in begun):
+            self.cc("tape_stop", 127)
+        self._open_notes |= {(ch, note) for what, ch, note in begun if what == "note"}
+        self._held |= {(what, ch) for what, ch, _ in begun if what in ("pedal", "bend")}
+        self.release()
+
+    def let_go(self) -> None:
+        """End what this connection has begun, for a thread that will not come to it any more: a tape it has set going too. Whoever
+        still plays on it finds it closed."""
+        for what, ch in sorted(self._held):
+            if what == "tape":
+                self.cc("tape_stop", 127, ch)
+        self.release()
+        self._out = None
 
     def close(self) -> None:
         if self._out is not None:
@@ -567,15 +702,28 @@ class Field:
             bpm = float(round(bpm))
         return {**told, "tempo_bpm": bpm}
 
+    def show_files(self) -> None:
+        """Open the Field's file mode (mtp.py). MIDI and audio are gone about a second later, until the file session is closed."""
+        self.send(mido.Message("sysex", data=te_file_mode(2)))
+
     # ---- the tape
+    def tape_runs(self) -> bool | None:
+        """Whether the tape is running, told in silence: then the pairs of all tracks carry a trace of noise. None in stereo mode,
+        where the tracks have no pairs of their own."""
+        return None if self.audio and self.audio["inputs"] < 8 else len(self._lit_pairs()) > 1
+
+    def _lit_pairs(self) -> list[int]:
+        """The tracks whose pairs are not digital zero."""
+        with self.recorder() as rec:
+            time.sleep(0.15)
+        audio = rec.stop().audio
+        return [int(name[-1]) for name, (a, b) in usb_layout(audio.shape[1]).items() if name != "main" and audio[:, a - 1: b].any()]
+
     def selected_track(self) -> int | None:
         """The selected tape track, told in silence: the live sound's pair carries a trace of noise (-126 dB) while nothing plays,
         and the pairs of the other tracks are digital zero while the tape stands still. None when that does not tell: the tape
         runs, or USB audio is in stereo."""
-        with self.recorder() as rec:
-            time.sleep(0.15)
-        audio = rec.stop().audio
-        lit = [int(name[-1]) for name, (a, b) in usb_layout(audio.shape[1]).items() if name != "main" and audio[:, a - 1: b].any()]
+        lit = self._lit_pairs()
         return lit[0] if len(lit) == 1 else None
 
     def wind(self, bar: int = 1) -> None:
@@ -613,11 +761,13 @@ class Field:
     # ---- what the messages set
     def _hold(self, what: str, channel: int, held: bool) -> None:
         (self._held.add if held else self._held.discard)((what, channel))
+        if held:
+            self.begun.add((what, channel, 0))
 
     def _note_turned(self, knob: str, value: int) -> None:
-        """What a message turned on the loaded sound. It stays turned when another sound is loaded, and nothing reads it back, so
-        this is the only trace of it. The octave is a step from where it was, a roll of the dice changes everything, and a reset
-        brings everything back."""
+        """What a message turned on the loaded sound. It stays turned when another sound is loaded, and only a visit to the Field's
+        files shows it, so until then this is the trace of it. A roll of the dice changes everything, a reset brings everything back,
+        and the octave is no part of the sound."""
         told = self._told = self._told or read_state()
         mode = self._state.get("mode") or told.get("mode")
         slot = self._state.get(f"{mode}_slot") or told.get(f"{mode}_slot")
@@ -625,9 +775,7 @@ class Field:
             return
         place = f"{mode} {slot}"
         turned = self._state.setdefault("turned", {}).setdefault(place, dict((told.get("turned") or {}).get(place, {})))
-        if knob == "octave":
-            turned["octave"] = turned.get("octave", 0) + (1 if value >= 64 else -1)
-        elif knob in ("randomize", "reset"):
+        if knob in ("randomize", "reset"):
             turned.clear()
             turned.update({"randomized": True} if knob == "randomize" else {})
         else:
@@ -664,6 +812,7 @@ class Field:
         ch = self.channel if channel is None else channel
         self.send(mido.Message("note_on", note=note, velocity=velocity, channel=ch))
         self._open_notes.add((ch, note))
+        self.begun.add(("note", ch, note))
         if self.armed:
             self.armed, self.recording_since = False, time.perf_counter()
 
@@ -678,8 +827,10 @@ class Field:
         self.send(mido.Message("control_change", control=control, value=int(value), channel=ch))
         if control == CC["sustain_pedal"]:
             self._hold("pedal", ch, value > 0)
-        elif control in KNOBS or control in (CC["octave"], CC["randomize"], CC["reset"]):
-            self._note_turned(KNOBS.get(control) or {CC["octave"]: "octave", CC["randomize"]: "randomize"}.get(control, "reset"), int(value))
+        elif control in (CC["tape_play"], CC["tape_record"], CC["tape_stop"]):
+            self._hold("tape", ch, control != CC["tape_stop"])
+        elif control in KNOBS or control in (CC["randomize"], CC["reset"]):
+            self._note_turned(KNOBS.get(control) or ("randomize" if control == CC["randomize"] else "reset"), int(value))
         elif control == CC["tempo"]:
             self._note_state(tempo_bpm=cc_value_to_tempo(int(value)))
         elif control == CC["mode"] and value in MODE_VALUES.values():
@@ -724,7 +875,7 @@ class Field:
 
     # ---- recording
     def duplex_recorder(self, playback: np.ndarray, gain: float = 1.0, blocksize: int = 256) -> "DuplexRecorder":
-        """Record the Field while playing `playback` (frames x 2 at the device rate) into its USB input."""
+        """Record the Field while playing `playback` (mono or frames x 2, at the device rate) into its USB input."""
         if self.audio is None:
             raise RuntimeError("no OP-1 field audio input found")
         return DuplexRecorder(device=self.audio["index"], channels=self.audio["inputs"], playback=playback, samplerate=int(self.audio["samplerate"]), blocksize=blocksize, gain=gain)
@@ -762,6 +913,7 @@ class StreamRecorder(_CountedStream):
         self._lock = threading.Lock()
 
     def _callback(self, indata, frames, time_info, status):
+        self._heard_at = time.perf_counter()
         self._q.put(indata.copy())
         with self._lock:
             self.frames += frames
@@ -781,6 +933,7 @@ class StreamRecorder(_CountedStream):
         # the writer (which creates the file) starts only once the stream exists, so a failed open leaves no thread behind
         self._writer = threading.Thread(target=self._write_loop, daemon=True)
         self._writer.start()
+        self._heard_at = time.perf_counter()        # a stream may also open and never deliver
         try:
             self._start_stream()
         except BaseException:
@@ -802,36 +955,50 @@ class StreamRecorder(_CountedStream):
 
     def stop(self) -> tuple[str, int]:
         """Close the stream, finish the file and return its path and frame count; a second call only returns them."""
-        if self._close_stream():
-            self._q.put(None)
-            if self._writer is not None:
-                self._writer.join(timeout=30)
+        if self._stream is not None:
+            try:
+                self._close_stream()
+            finally:
+                self._q.put(None)
+                if self._writer is not None:
+                    self._writer.join(timeout=30)
         return self.path, self.frames
 
 
 class DuplexRecorder(Recorder):
     """Records the Field's USB input while playing audio into its USB output through one full-duplex stream.
     Two separate streams on the same device stall each other on macOS; one stream does both and keeps
-    the playback and the recording sample-aligned. `playback` is a frames x 2 float32 array."""
+    the playback and the recording sample-aligned: frame 0 of both is the same. `playback` begins there, and `cue` adds more
+    while the stream runs. Audio is mono or frames x 2."""
 
     def __init__(self, device: int, channels: int, playback: np.ndarray, samplerate: int = 44100, blocksize: int = 256, gain: float = 1.0):
         super().__init__(device, channels, samplerate, blocksize)
-        pb = np.asarray(playback, dtype=np.float32)
-        if pb.ndim == 1:
-            pb = pb[:, None]
-        if pb.shape[1] == 1:
-            pb = np.repeat(pb, 2, axis=1)
-        self._playback = np.clip(pb[:, :2] * gain, -1.0, 1.0)
-        self._pos = 0           # frames of it already sent; it starts with the recording, so sample 0 is its first frame
+        self.gain = gain
+        self.sent = 0           # frames it has played so far
+        self._cues: list[tuple[int, np.ndarray]] = []
+        self.cue(playback, 0)
+
+    def cue(self, audio: np.ndarray, at: int) -> None:
+        """Play `audio` from frame `at` of the stream on, over whatever else is cued there. What lies before the frame the stream
+        has reached is not heard."""
+        pb = np.asarray(audio, dtype=np.float32)
+        pb = pb[:, None] if pb.ndim == 1 else pb
+        pb = np.repeat(pb, 2, axis=1) if pb.shape[1] == 1 else pb[:, :2]
+        self._cues = [*self._cues, (int(at), np.clip(pb * self.gain, -1.0, 1.0))]       # a new list: the stream reads the old one meanwhile
+
+    def played(self, first: int, last: int) -> np.ndarray:
+        """What is cued for the frames from `first` to `last`, left and right."""
+        out = np.zeros((last - first, 2), np.float32)
+        for at, audio in self._cues:
+            a, b = max(first, at), min(last, at + len(audio))
+            if b > a:
+                out[a - first: b - first] += audio[a - at: b - at]
+        return out
 
     def _make_stream(self):
         return sd.Stream(device=(self.device, self.device), channels=(self.channels, 2), samplerate=self.samplerate, blocksize=self.blocksize, dtype="float32", callback=self._duplex_callback)
 
     def _duplex_callback(self, indata, outdata, frames, time_info, status):
         self._callback(indata, frames, time_info, status)
-        end = self._pos + frames
-        chunk = self._playback[self._pos:end]
-        outdata[: len(chunk)] = chunk
-        if len(chunk) < frames:
-            outdata[len(chunk):] = 0.0
-        self._pos = end
+        outdata[:] = self.played(self.sent, self.sent + frames)
+        self.sent += frames

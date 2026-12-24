@@ -7,8 +7,10 @@ Everything lives under OP_BRIDGE_HOME (default ~/Music/op-bridge):
     sessions/<name>/seeds/      captured seeds: <id>.json, <id>.wav
     sessions/<name>/samples/    regions cut from takes by sample_from_take: <name>.wav (listed in get_status)
     sessions/<name>/backups/    tape stem backups
-    staging/synth/<n>.aif       presets authored by the model, waiting for disk mode
-    staging/drum/<n>.aif
+    library/synth, drum/        every sound that can go into a slot, one preset file each (library.py)
+    library/cards.json          what is known about them, and which sound each slot held when it was last read
+    library/checks/             the recording of each sound's last soundcheck
+    kits/                       what the keys of each drum kit are
 """
 from __future__ import annotations
 
@@ -35,28 +37,70 @@ except ImportError:             # Windows has none; there two servers are on the
 HOME = os.environ.get("OP_BRIDGE_HOME", os.path.expanduser("~/Music/op-bridge"))
 
 MODES = ("freeform", "guided")
-JUDGES = ("auto", "local", "jev")
+
+
+def _locked(path: str, until: float):
+    """A file, locked against other servers until it is closed. None where there are no such locks: no such folder yet, nobody may
+    write in it, or the system has none. TimeoutError when another server has it up to a moment (time.monotonic)."""
+    try:
+        file = open(path, "w") if fcntl else None
+    except OSError:
+        return None
+    while file:
+        try:
+            fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            break
+        except BlockingIOError:
+            if time.monotonic() >= until:
+                file.close()
+                raise TimeoutError from None
+            time.sleep(0.02)
+        except OSError:
+            file.close()
+            return None
+    return file
 
 
 class _OwnFiles:
     """Held while a file the bridge keeps for itself (settings, device state, kit maps, sound cards) is read, changed and written.
     Of two that change one file at once the second would undo the first: two tool calls, which run side by side, or two servers,
     because every client starts one of its own."""
+    wait = 30.0                 # seconds to wait for whoever has them. A visit to the Field's files holds them, and the longest takes 15 (16 MB at 1.2 MB/s)
+
     def __init__(self):
         self._thread, self._depth, self._file = threading.RLock(), 0, None
 
-    def __enter__(self) -> "_OwnFiles":
-        self._thread.acquire()
-        self._depth += 1
+    def _take(self, seconds: float) -> None:
+        until = time.monotonic() + seconds
         try:
-            if self._depth == 1 and fcntl:
-                with contextlib.suppress(OSError):          # there is no such folder yet, or nobody may write in it
-                    self._file = open(os.path.join(HOME, ".lock"), "w")
-                    fcntl.flock(self._file, fcntl.LOCK_EX)
-        except BaseException:                               # Ctrl-C while another server holds it
-            self.__exit__()
-            raise
+            if not self._thread.acquire(timeout=seconds):
+                raise TimeoutError
+            self._depth += 1
+            try:
+                if self._depth == 1:
+                    self._file = _locked(os.path.join(HOME, ".lock"), until)
+            except BaseException:                       # another server has them, or Ctrl-C meanwhile
+                self.__exit__()
+                raise
+        except TimeoutError:
+            raise TimeoutError("another op-bridge server or call has the bridge's files, most likely because it is reading the Field; retry in a moment") from None
+
+    def __enter__(self) -> "_OwnFiles":
+        self._take(self.wait)
         return self
+
+    @contextlib.contextmanager
+    def if_free(self):
+        """Hold them only when nobody else does, and say whether. Enough for a look at what is there, because every file is replaced whole."""
+        try:
+            self._take(0.0)
+        except TimeoutError:
+            yield False
+            return
+        try:
+            yield True
+        finally:
+            self.__exit__()
 
     def __exit__(self, *_) -> None:
         self._depth -= 1
@@ -67,6 +111,41 @@ class _OwnFiles:
 
 
 OWN_FILES = _OwnFiles()
+
+
+class DeviceLock:
+    """Held while the Field is played or its files are read: by one call of this server at a time, and by one server, because a
+    message from another would cut MIDI and audio off in the middle of a take."""
+    def __init__(self):
+        self._thread, self._file = threading.Lock(), None
+        self.elsewhere = False                  # whether it was another server that had it when somebody asked last
+        self.holder = None                      # the work of this server that has it, if that said so
+
+    def acquire(self, timeout: float = 0.0) -> bool:
+        until, self.elsewhere = time.monotonic() + timeout, False
+        if not self._thread.acquire(timeout=timeout):
+            return False
+        try:
+            self._file = _locked(os.path.join(HOME, ".device.lock"), until)
+        except TimeoutError:
+            self.elsewhere = True
+            self.release()
+            return False
+        except BaseException:
+            self.release()
+            raise
+        return True
+
+    def release(self) -> None:
+        self.holder = None
+        if self._file:
+            self._file.close()                  # which lets go of it
+            self._file = None
+        self._thread.release()
+
+    def locked(self) -> bool:
+        return self._thread.locked()
+
 
 SCALES: dict[str, list[int]] = {
     "major": [0, 2, 4, 5, 7, 9, 11],
@@ -231,9 +310,7 @@ class Config:
     constraints: Constraints = field(default_factory=Constraints)
     midi_channel: int = 1               # the Field's configured MIDI channel (device setting)
     latency_ms: float = 8.0             # measured note-on to audio onset
-    palette: dict[str, dict[str, Any]] = field(default_factory=dict)  # notes by slot from before there were cards (cards.py reads them)
     current_session: str = "default"
-    judge: str = "auto"                 # auto: Jev when TYPESAFE_API_KEY is set, else local rules; local: never call out; jev: require Jev
 
     @classmethod
     def load(cls, repair: bool = False) -> "Config":
@@ -247,8 +324,7 @@ class Config:
             raw = read_object(path)
         except ValueError as e:
             raw, wrong = {}, [str(e)]
-        takes = {"mode": lambda v: v in MODES, "judge": lambda v: v in JUDGES, "midi_channel": lambda v: v in range(1, 17), "palette": lambda v: isinstance(v, dict),
-                 "current_session": lambda v: isinstance(v, str), "latency_ms": lambda v: isinstance(v, (int, float)) and math.isfinite(v)}
+        takes = {"mode": lambda v: v in MODES, "midi_channel": lambda v: v in range(1, 17), "current_session": lambda v: isinstance(v, str), "latency_ms": lambda v: isinstance(v, (int, float)) and math.isfinite(v)}
         for k, v in raw.items():                # one this version does not know, from an older one, is passed over
             if k in takes and takes[k](v):
                 setattr(cfg, k, v)

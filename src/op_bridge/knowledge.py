@@ -66,13 +66,16 @@ on Tyler's Field, see get_guide("device"); the rest is TE's documentation, not y
   instrument; stream_to_tape streams any WAV or spoken text into the Field's USB input for TE's external-audio
   recording procedure (input key toggled in tape mode, record + play; human_steps input_to_tape) or for the
   Field's own sampler; and vocals can be added outside the Field, mixed with the stem backups
-- author presets as files (engine type, FX type, LFO type, octave, envelope) and install them into
-  slots when the human puts the Field in disk mode * (a composed cluster preset loaded and played *).
-  The Field rejects files whose values are out of range for the engine and turns them into samples *,
-  so the bridge composes files only from values the Field itself has written; after loading, set the
-  engine knobs live with set_parameters
+- put any sound of the library into any slot *: load_sounds, with nobody at the device. The bridge opens the Field's
+  file mode (MTP) for some seconds, in which the Field is silent; from firmware 1.7.3 on. The library holds every sound
+  the bridge has met on the Field, and what it has made; the human adds preset files by putting them into its folder
+- read what a slot holds, every knob as it stands *: soundcheck does it, and keep_sound saves a sound that you or
+  the human have shaped, also a random one. So try things out: what is good can be kept, and what a slot held before
+  is never lost
+- make a sound with another engine, effect or LFO *: author_synth_preset, because no MIDI message changes those.
+  Its knobs go as far as the Field's own (measured); a value beyond would make the Field take it for a plain sample *
 - sample: turn any WAV, or a region cut from a recorded take, into a synth sampler preset * (a cut
-  from a take played at its root, chromatically and through its loop) and install it the same way
+  from a take played at its root, chromatically and through its loop) and load it the same way
   (get_guide("sampler") has the resampling loop and the limits)
 - play into the sequencer the human has switched on and catch the notes it makes, which the Field sends
   back *: run_sequencer, then score_from_take turns a caught run into a score to edit and play on any sound.
@@ -91,7 +94,7 @@ harmonic tracking, modulation rate, onsets, spectrograms): run `uv run --directo
 instead of building a separate environment.
 
 What MIDI cannot do (the human does it on the device when you ask): choose engine/FX/LFO types
-of the loaded sound (use preset files instead), select the tape track to record on, lift/drop/split/join,
+of the loaded sound (author_synth_preset makes another), load a factory preset that is not in the library, select the tape track to record on, lift/drop/split/join,
 tape undo, load or make a tape and pick its style, change sync mode, start a mixdown, sample from an
 input, select and enable a sequencer, turn its encoders or fill it with notes.
 
@@ -102,6 +105,9 @@ the bridge listens first and records nothing over an earlier take unless layer=t
 audio in stereo it cannot see that: then it records, and says so.) It listens to the first four seconds of the part.
 Before firmware 1.7.6, or when the Field sends no clock, the human also arms the recording (shift +
 record); the first incoming note then starts it *.
+A song that exists as audio goes on through the USB input, in stereo (stream_to_tape): up to four stems of one length that
+together are the mix, one call each with the same bar, from 2 on, at the song's tempo, T1 to T4 pressed in between *. Ask
+the human at the beginning for all their hands have to do: a new tape, the input on (human_steps input_to_tape), then the tracks.
 
 Listening: the Field's USB audio carries the tape tracks as stereo pairs (8-channel mode) or the
 main mix plus the tracks (10-channel mode, set in system settings). The bridge records these while
@@ -113,9 +119,10 @@ set_master_effect changed is heard in a take's main mix (main_mix_id), never on 
 What the Field tells: its firmware *, the tempo of the clock it sends on beat match *, the keys somebody
 plays and the notes of its sequencers *, and the start and stop of its tape *. The selected tape track
 shows as a trace of noise on its USB channels *. get_status reads the firmware, the tempo and the track.
-The Field does not tell its mode, the loaded sound or any encoder *: get_status shows
-what the bridge last set, and changes by hand are unknown until set_device_state records them or
-detect_mode guesses by ear. Name the sound you need (kind and slot in play and record_to_tape, kit_slot in
+Its files tell which sound each slot holds and where its knobs stand *; reading them takes some seconds of silence,
+so soundcheck, load_sounds and keep_sound do it, and nothing else. The Field does not tell its mode or the selected
+slot *: get_status shows what the bridge last set, and changes by hand are unknown until set_device_state records
+them or detect_mode guesses by ear. Name the sound you need (kind and slot in play and record_to_tape, kit_slot in
 play_drums) rather than assuming the mode.
 
 Effects, ten of them with named knobs: get_guide("effects"). Choosing sounds: get_guide("sounds"). Building a piece from
@@ -140,13 +147,13 @@ regions, MIDI 53 to 76 (F2 to E4 on the Field's screen), each with tuning, in/ou
 direction, pan, fade amount and gain. Both are AIFF-C preset files (16-bit 44.1 kHz PCM plus TE's JSON) the bridge writes.
 
 Authoring from the computer:
-- author_sampler_preset(slot, wav_path, name, root_note, region) turns any WAV on this Mac into a
-  synth sampler preset. It stages a file; install_presets copies it onto the Field in disk mode;
-  select_sound loads it and set_parameters shapes it live (engine1-4: start, loop in, loop out, end
-  on the sampler; pitch, in, out, play mode of the active drum key).
+- author_sampler_preset(wav_path, name, slot, root_note, region) turns any WAV on this Mac into a
+  synth sampler preset. It goes into the library, and with slot onto the Field at once; later,
+  load_sounds puts it into any slot. set_parameters shapes it live (engine1-4: start, loop in, loop
+  out, end on the sampler; pitch, in, out, play mode of the active drum key).
 - The resampling loop: play a sound (play, audition or run_sequencer) or
   record_to_tape a part; the take is the Field's USB audio; sample_from_take cuts a faded region of
-  it into the session's samples folder; author_sampler_preset turns the cut into a preset; install_presets puts it on the Field. Level: the Field plays a sample at its recorded
+  it into the session's samples folder; author_sampler_preset turns the cut into a sound. Level: the Field plays a sample at its recorded
   level (a -22 dBFS cut came out 16 dB quiet): cut with normalize_db=-1.0 or raise the gain; the
   tools warn below -6 dBFS.
 - The Field's own sampling (input key, then shift + input to choose microphone, line in, FM radio,
@@ -169,10 +176,9 @@ Units and limits, from the sampler files the Field wrote (docs/device.md):
   tools report changes). Every other value comes from a Field-written file, because the Field
   demotes a preset with out-of-range values to a plain sample.
 
-The Field names a preset copied onto its disk after the file: slot 7 comes back as "7", with or
-without the factory marker original_folder, and sounds the same. Confirm a slot by its engine
-(sounds) and by audition, not by its name. Open question: the human saw such a slot look like a
-sample file while shift + its key opened the browser at the intended engine.
+The Field calls a sound by the name of the file it came in as, so what load_sounds puts there shows under its
+name in the library. A file that the Field has demoted comes back with the engine sampler and no key where you
+set one: load_sounds reads it back and says so. A preset of the Field's own marks its folder in original_folder.
 """
 
 def engines_catalog() -> dict:
@@ -187,7 +193,7 @@ def engines_catalog() -> dict:
 DRUMS_WORKFLOW = """
 
 How to work with drums on the Field through this bridge.
-1. soundcheck(), with which a song starts, gives every kit a map of what its 24 keys are; sounds("drum", 2) shows all of one.
+1. soundcheck(), with which a song starts, gives every kit a map of what its 24 keys are; sounds("drum 2") shows all of one.
    What the human says of a key goes in with describe_kit_key. Kits hold far more than kick,
    snare and hats: shakers, brushes, toms, effects, vocal snips. Every key is usable in a pattern by role, by the name on
    the Field's screen (F2 ... E4) or by MIDI number (53 ... 76).
@@ -210,35 +216,43 @@ the part's track (human_steps select_track) and call play_arrangement_part with 
 part's sound, winds the tape and records it from `bar`, the same bar for every part. on_tape says whether it is there. Keep clips in beats relative to their section; reuse with {"as": "A"}; loop short clips.
 """
 
-SOUNDS_GUIDE = """Sounds: what the slots hold, what each sound is good for, and how to choose.
+SOUNDS_GUIDE = """Sounds: which there are, what each is good for, how to choose, and how to make one.
 
-1. Start every song with soundcheck(): it auditions what the slots hold now. The human loads other sounds and turns knobs, and
-   nothing but listening tells. A sound it has met is known again by one note, a kit by six keys; a new one gets the whole test.
-   All sixteen take a minute and a half, and half a minute more for each new one. Name the slots when you need only some:
-   soundcheck(["synth"]), soundcheck(["synth 3", "drum 2"]).
-2. What comes back, in the order to believe it. human: what the human said of this sound. measured, and how_to_write: does it play
-   chords, how fast does it speak, how long does it ring, where on the keyboard is it good, how dark or bright is it there.
-   a_model_heard: what Gemini heard, when a key is saved: what the sound resembles, its character, what it is good for, and which
-   drum each key is; believe_it says how far to go by it. Where two disagree the human is right. What is known of a sound stays
-   with it, also in another slot. sounds() has it all in one table, sounds("synth", 3) everything about one.
+1. Start every song with soundcheck(): it reads off the Field what the slots hold now, every knob as it stands, because the human
+   loads other sounds and turns knobs. That takes ten seconds for all sixteen. Only a sound that nobody has listened to is played,
+   which takes half a minute each. Name the slots when you need only some: soundcheck(["synth 3", "drum 2"]). play=false only reads
+   them: for a look at what is loaded, or while the human loads eight presets after another for the library.
+2. You are not limited to the sixteen. sounds() lists the library in one line each, sounds(find="warm bass") describes what
+   fits, sounds("mystic") says everything about one, and load_sounds({"synth 3": "mystic", "drum 2": "vinyl"}) puts them into
+   slots, in about ten seconds and without the human. Do it once, before the first take: it silences the Field. What a slot held
+   goes into the library first, so load_sounds with `before` from the reply undoes it. In the order to believe it, a sound has:
+   human: what the human said of it. measured, and how_to_write: does it play chords, how fast does it speak, how long does it
+   ring, where on the keyboard is it good, how dark or bright is it there. a_model_heard: what Gemini heard, when a key is saved:
+   what it resembles, its character, what it is good for, and which drum each key is; believe_it says how far to go by it.
+   The library knows the sounds that have once been in a slot or in a folder of the human's on the Field, and what was made here. One
+   that says "nobody has listened to it yet" is a name and an engine: soundcheck(sounds=["afterglow", "suitcase"]) listens to it in
+   a borrowed slot, half a minute each. Factory presets that are not in it, the human has to load once (human_steps load_preset).
 3. Choose for the song. One part per low band: a bass and a kick, not two basses. Chords need a sound that plays chords; a bass or
    a lead may play one note at a time. Short notes need a sound that speaks fast, long ones a sound that holds. A part lives inside
    its sound's good octaves. Where two parts share a band, move one by an octave or take another sound; even
    out levels with velocity or set_mixer. When two or three sounds are close, play the part itself on each,
    play(score, kind="synth", slot=3), and let the human pick.
-4. Write for the sound: sounds("synth", 3) says how under how_to_write. validate_score, play and record_to_tape say under fit
+4. Write for the sound: sounds("synth 3") says how under how_to_write. validate_score, play and record_to_tape say under fit
    what in a part will not work on its sound, the arrangement tools under warnings, and compile_arrangement under together which
    parts get in each other's way. These are measurements, and the ear of the human decides.
-5. What the human says about a sound goes in with describe_sound(kind, slot, words), as they said it. When they load another sound
-   into a slot, is_now names it. A doubt on a slot means it may hold another sound by now: ask, or soundcheck it.
+5. When no sound fits, make one, the quickest way first:
+   - shape one that is near: select_sound, set_parameters, audition; then keep_sound("synth 3", "dub bass") saves every knob.
+   - let the Field roll the dice: sound_search("synth 5", "a round bass for slow dub", "dub bass"). Gemini listens to the rolls and the
+     best go into the library; the slot gets its own sound back. The engine stays, so start from a slot whose engine can do it.
+   - another engine, effect or LFO: author_synth_preset("dub bass", engine="dsynth", slot="synth 3", fx="mother", knobs=[...]).
+   - your own audio: author_sampler_preset (get_guide("sampler")).
+   When the human has shaped a sound at the device, offer keep_sound: until then it lives in its slot only.
+6. What the human says about a sound goes in with describe_sound("synth 3", words), as they said it. It stays with the sound. A slot
+   that shows variant_of holds a library sound with some knobs turned; what is known of that sound mostly holds for it.
 - A sampler has a root note and keeps its character within an octave of it (a Rhodes sample rooted at C5 played at C3 is a slowed,
   muddy drone); synthesis engines pitch every note. play_arrangement_part moves a part by octaves into the range of its
   sound={"kind","slot"} when it has to (auto_transpose); play and record_to_tape send a score as written. Keep fundamentals
   between C1 and C7.
-- sound_search(slot, want): randomizes the loaded patch and auditions each roll, scoring rolls against the
-  request. The Field cannot recall an earlier roll; revert_sound brings the saved preset back. When a roll is right, ask
-  the human to hold the sound key for two seconds to snapshot it, then read the snapshot file in the next
-  disk-mode round to learn its parameters.
 - Drums: Gemini names about six keys of seven right, so write with its names, and do not make the human go through every kit. What
   they correct is kept with describe_kit_key; others_right=true confirms the rest of a kit they have gone through. A pattern
   finds a key by its name: SH is the shaker.
@@ -256,10 +270,10 @@ QUICKSTART = """Quickstart: a piece on the Field in five moves (about a minute o
 1. get_status: is the Field connected, which mode (freeform or guided) and constraints, what the bridge last
    set (slots, tempo), any running job. Read get_guide("score") before writing notes. Ask the human for nothing yet.
    A seed (capture_seed: what they played for you) comes first: build on its chords, key and tempo.
-2. Audition the sounds for this song: soundcheck() goes through all sixteen slots and says what each holds now, what it is good
-   for and how to write for it. Do it for every song, because the human changes the sounds. Choose from what comes back
-   (get_guide("sounds") says how), and play a part on the two or three sounds that fit best when it is not clear. Author a
-   preset only for a sound that does not exist yet: it costs the human a disk-mode round, so plan all of them for one.
+2. Choose the sounds for this song: soundcheck() reads what the sixteen slots hold now and says what each sound is good for and
+   how to write for it. Do it for every song, because the human changes the sounds. The library has more: sounds(find="...")
+   searches it, and load_sounds puts what the song needs into slots, all in one call before the first take. Play a part on the two
+   or three sounds that fit best when it is not clear. When none does, shape one and keep_sound it (get_guide("sounds")).
 3. Write each part as a score, drums as a grid (get_guide("drums")), the song as an arrangement when it has
    sections (get_guide("arrangement")). Rehearse with play or play_arrangement_part (record=true) and read the
    analysis: notes_heard, timing, peak and clipping, spectral movement; measure_take for bass, pitch or
@@ -269,12 +283,12 @@ QUICKSTART = """Quickstart: a piece on the Field in five moves (about a minute o
    play_drums(to_tape=true); on_tape in the reply says whether the part is there. Anything over 25 s comes back as a job:
    poll job_status until done. When four tracks are not enough, the human merges them (human_steps("tape_bounce")).
    For an arpeggio, a tombola or a pattern they switch the sequencer on, and run_sequencer catches what it makes.
+   A song that was mixed on the Mac goes onto the tape too: stream_to_tape with its stems, one track each, all from bar 2.
 5. Balance with set_mixer and set_master, keep stems with backup_tape, and stop. Words are optional: a
    piece needs no vocal, and when it wants one the overview lists the routes (vocoder is one of them).
 
-Rules of thumb: one device call at a time (a busy device says so; wait or cancel_job); the Field does not tell its knobs,
-so set every one you rely on and record hand changes with set_device_state; live edits stay on
-a slot until revert_sound; the device and manual guides are long, open them for a specific question.
+Rules of thumb: one device call at a time (a busy device says so; wait or cancel_job); live edits stay on a slot until
+revert_sound, and keep_sound saves them; the device and manual guides are long, open them for a specific question.
 """
 
 
@@ -283,7 +297,7 @@ You cannot hear. What tells you how the Field sounds, the surest first:
 1. The human's ears. Ask. What they say about a sound or a drum key is kept with it (describe_sound, describe_kit_key) and
    outranks everything below.
 2. Measurements. Every take says which notes came out and when. soundcheck lets each sound play one test and measures what it can
-   do: chords or one note at a time, how fast it speaks, how long it rings, where on the keyboard it is good. sounds() shows it.
+   do: chords or one note at a time, how fast it speaks, how long it rings, where on the keyboard it is good. sounds("synth 3") shows it.
    measure_take has more numbers for any recording.
 3. Pictures. view_spectrogram shows a recording as a person would look at it.
 4. A listening model. It has words for what nobody can measure: what a sound resembles, its character, what a drum key is,

@@ -14,8 +14,8 @@
 ## Requirements
 
 - An OP-1 field connected over USB-C, in normal mode.
-- macOS. Disk-mode installs look for the Field under `/Volumes` and eject with `diskutil`, and the
-  speech tools use the Mac's built-in `say`; the project has only been run on a Mac.
+- macOS. The bridge reaches the Field's files through Apple's IOKit, and the speech tools use the Mac's
+  built-in `say`; the project has only been run on a Mac. Loading and reading sounds takes firmware 1.7.3 or newer.
 - Python 3.11 or newer and [`uv`](https://docs.astral.sh/uv/).
 
 ## Install
@@ -42,13 +42,13 @@ On the Field (hold shift + COM, then T1 for system settings):
 - **system > usb audio**: **10 channel** (labelled 10CH; main stereo plus tape tracks 1-4) so the
   main mix is captured as well as the tracks. In 8-channel mode `get_status`
   says so in `notes_for_human`. In stereo the bridge cannot see which tape track is selected, nor whether it is free
-  where a part goes: it records all the same, and says so.
+  where a part goes: it records all the same, and says so. Nor can it see whether the tape is running, which reading the
+  Field's files would stop, so `soundcheck`, `load_sounds`, `keep_sound` and `sound_search` need 8 or 10 channels.
 - **tempo** (the metronome key, ochre encoder): sync mode **beat match**. The Field then keeps the time: its tape always
   runs at its own speed, and the bridge reads the tempo off its clock. In midi sync the tape follows the bridge's clock,
   and a take is recorded at the wrong speed when the two tempos differ.
-- Keep the Field in normal mode for playing and capture; the bridge only uses disk mode for preset
-  installs and disk backups. Whether MIDI and USB audio survive MTP or disk mode is unverified
-  (see [device.md](device.md)).
+- Keep the Field in normal mode. To read or load sounds the bridge opens its file mode itself for some seconds, in
+  which the Field shows its connect screen and is silent (see [device.md](device.md)). Close Field Kit first.
 
 The model can ask for any of these with `human_steps("midi_settings")` or
 `human_steps("usb_audio_mode")`, which return the exact key presses.
@@ -177,7 +177,6 @@ the mode the file names; where that is lost, the mode is guided.
 | `op-bridge mode freeform\|guided` | Set the mode. |
 | `op-bridge constraints set\|clear\|show [key=value ...]` | Human-side constraints. |
 | `op-bridge channel N` | Tell the bridge which MIDI channel the Field is set to. |
-| `op-bridge judge auto\|local\|jev` | Ranking judge for sound search (Jev only when its key is set). |
 | `op-bridge probe` | Characterize the connected Field. |
 | `op-bridge sessions` / `op-bridge use NAME` | List sessions; switch session. |
 
@@ -188,18 +187,18 @@ Run them with `uv run` from the checkout.
 Keys never live in the repository. They go in `~/Music/op-bridge/secrets.env`, an owner-only file:
 
 ```bash
-bash scripts/set-secret.sh TYPESAFE_API_KEY   # optional: Jev ranking for sound search
-bash scripts/set-secret.sh GEMINI_API_KEY     # optional: Gemini describes every new sound once, and a mix when asked to
+bash scripts/set-secret.sh GEMINI_API_KEY     # optional: Gemini describes every new sound once, picks among random ones, and judges a mix when asked to
 ```
 
 [`scripts/set-secret.sh`](../scripts/set-secret.sh) reads the value with hidden input, so it never
 appears in a chat or in shell history, and writes the file with mode 600 in a directory with mode
 700 (the script always writes to `~/Music/op-bridge`, even when `OP_BRIDGE_HOME` points
-elsewhere). The bridge reads a key from this file at the moment it uses it, and from nowhere else, so a new key needs no restart, and
-no other program the bridge starts gets to see it. `.gitignore` also excludes `secrets.env` and `*.env`.
+elsewhere). Type only the name after it and the key when it asks: it takes no other name than the one the bridge reads, so a key in
+the wrong place is refused. The bridge reads a key from this file at the moment it uses it, and from nowhere else, so a new key
+needs no restart, and no other program the bridge starts gets to see it. `.gitignore` also excludes `secrets.env` and `*.env`.
 
-Neither key is required. Without them, ranking uses local rules and listening uses the local model
-(or nothing, if it is not installed).
+The key is not required. Without it, random sounds are picked by rules from what was measured, and listening uses the
+local model (or nothing, if it is not installed).
 
 ## Files
 
@@ -207,7 +206,7 @@ Everything the bridge records lives under `~/Music/op-bridge` (override with `OP
 
 | Path | Contents |
 |---|---|
-| `config.json` | Mode, constraints, MIDI channel, latency, current session, judge mode. |
+| `config.json` | Mode, constraints, MIDI channel, latency, current session. |
 | `device-state.json` | What the bridge last set on the Field (mode, slots, tempo, master effect), with timestamps. |
 | `sessions/<name>/takes/` | Every take and audition: `<id>.wav`, `<id>.json` (score and analysis), `<id>.png` (spectrogram). |
 | `sessions/<name>/seeds/` | Captured seeds. |
@@ -217,10 +216,10 @@ Everything the bridge records lives under `~/Music/op-bridge` (override with `OP
 | `sessions/<name>/kits/` | What each key of a drum slot sounded like when `soundcheck` played it. |
 | `sessions/<name>/reviews/` | Audio-model reviews and the exact excerpts they heard. |
 | `kits/` | The saved kit map of each drum slot, your labels included. |
-| `sounds/` | `cards.json`: one card per sound with what you said about it, what a soundcheck measured and where it was seen; `checks/`: the recordings of the soundchecks. |
-| `staging/` | Presets waiting for disk mode. |
-| `field-backup/` | Copies of the Field's disk and of every slot file the bridge replaced. |
-| `engine-catalog.json` | The presets the Field itself wrote, by engine and effect, learned from those copies (`learn_engines`). |
+| `library/synth/`, `library/drum/` | Every sound the bridge can load, one preset file each, named as it is called. Files you put here are sounds too; rename or delete them as you like. |
+| `library/cards.json`, `library/checks/` | What is known of each sound: your words, what a soundcheck measured, what Gemini heard, and the recordings of the soundchecks. |
+| `library/removed/` | Sounds that `remove_sound` took out, and older ones that were set aside when their slot got another sound (the last eight of those stay in the library). |
+| `field-backup/`, `sounds/`, `staging/`, `engine-catalog.json` | From versions before December 2026; nothing reads them any more. |
 | `.lock` | Held for a moment by whichever server writes one of these files, because every client starts one of its own. |
 | `reference/` | Your copies of TE's manual and MIDI tables, for an installation without a checkout ([docs/reference](reference/README.md)). |
 | `secrets.env` | Optional API keys (above). |
