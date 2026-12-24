@@ -46,7 +46,9 @@ on Tyler's Field, see get_guide("device"); the rest is TE's documentation, not y
   patch *: live edits stay until revert_sound (63) brings the saved preset back, from firmware 1.7.6 on *.
   So try things out, and revert before you rely on a sound as it was saved
 - master bus: master FX encoders (70-73), master out (74-77, TE's "master compressor parameters";
-  left/right/drive/release is the bridge's reading of that page), EQ (90-92)
+  left/right/drive/release is the bridge's reading of that page), EQ (90-92). Drive narrows the difference between
+  loud and quiet and distorts when high, release sets how quickly, and long ones pump (TE's guide); set_master has
+  how to listen to it
 - mixer: per-track volume, pan, mute (CC 7/10/9 on MIDI channels 1-4 = tracks 1-4; mute *, and the
   USB pairs are post-mixer *)
 - tape transport: play, stop, jump to start (CC 105/104/84 *), next bar *, previous bar * (the first goes
@@ -284,8 +286,10 @@ QUICKSTART = """Quickstart: a piece on the Field in five moves (about a minute o
    poll job_status until done. When four tracks are not enough, the human merges them (human_steps("tape_bounce")).
    For an arpeggio, a tombola or a pattern they switch the sequencer on, and run_sequencer catches what it makes.
    A song that was mixed on the Mac goes onto the tape too: stream_to_tape with its stems, one track each, all from bar 2.
-5. Balance with set_mixer and set_master, keep stems with backup_tape, and stop. Words are optional: a
-   piece needs no vocal, and when it wants one the overview lists the routes (vocoder is one of them).
+5. Balance the tracks with set_mixer, then shape the whole with set_master (EQ, drive, the master effect): one change
+   at a time, and listen to the main mix after each (a take's main_mix_id, in 10-channel USB mode), because stems and
+   a take's own pair have none of the master bus. Keep stems and the main mix with backup_tape, and stop. Words are
+   optional: a piece needs no vocal, and when it wants one the overview lists the routes (vocoder is one of them).
 
 Rules of thumb: one device call at a time (a busy device says so; wait or cancel_job); live edits stay on a slot until
 revert_sound, and keep_sound saves them; the device and manual guides are long, open them for a specific question.

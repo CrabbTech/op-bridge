@@ -126,12 +126,12 @@ before and the model relays `human_steps`.
 | `remove_sound` | Take a sound the bridge has made or set aside out of the library; its file goes into `library/removed/`. |
 | `describe_sound` | Keep words about a sound; they stay with it, whatever slot it is in. |
 | `select_sound` | Device. Select synth or drum slot 1-8 (program change). |
-| `set_parameters` | Device. Turn encoders of the loaded sound by name (engine, envelope, FX, LFO), 0-127. `octave` is a step: below 64 one down, 64 or more one up. |
+| `set_parameters` | Device. Turn encoders of the loaded sound by name (engine, envelope, FX, LFO), 0-127. Also the tape record level and the metronome level. `octave` is a step: below 64 one down, 64 or more one up. |
 | `randomize_sound` | Device. CC 62, like shift + drop; `keep_sound` saves the roll, `revert_sound` brings the saved preset back. |
 | `revert_sound` | Device. Bring the loaded sound back to its saved preset, also after `randomize_sound` (CC 63, firmware 1.7.6). |
 | `audition` | Device. Play a note, a chord or, on a kit, keys by role or name while recording; returns level, brightness, attack, release, latency, notes heard and a spectrogram id. |
-| `set_effect` | Device. Turn the effect of the loaded sound by knob name, or by position `"1"` to `"4"` when the type is unknown; the fazer also takes a rate in Hz. With `kind` and `slot` that sound is loaded first. |
-| `set_master_effect` | Device, asks. Turn the master effect by knob name; when the type is unknown it asks the human which effect the mixer's T3 page shows and remembers the answer. |
+| `set_effect` | Device. Turn the effect of the loaded sound by knob name, or by position `"1"` to `"4"` when the type is unknown; the fazer also takes a rate in Hz. With `kind` and `slot` that sound is loaded first. Another effect, or this one on or off, takes `author_synth_preset`. |
+| `set_master_effect` | Device, asks. Turn the master effect by knob name; when the type is unknown it asks the human which effect the mixer's T3 page shows and remembers the answer. Heard on the main mix alone, and not recorded to tape. |
 | `sample_from_take` | Cut a faded, optionally normalised region of a take into the session's `samples/`. |
 
 </details>
@@ -169,9 +169,9 @@ before and the model relays `human_steps`.
 |---|---|
 | `tape` | Device. Transport: play, stop, start, end, bars, loop points. |
 | `set_tempo` | Device. Set the Field's tempo (CC 80, 40-180 BPM in the device's steps). |
-| `set_mixer` | Device. Tape track 1-4 volume, pan, mute. |
-| `set_master` | Device. Master FX encoders, left, right, drive, release, EQ. Heard on a take's main mix, not on its own pair. |
-| `backup_tape` | Device, job. Play the tape and record every USB channel, then split into stems. |
+| `set_mixer` | Device. Tape track 1-4 volume, pan, mute. The USB pairs come after the mixer, so takes and backup stems carry them; nothing reads them back. |
+| `set_master` | Device. Master EQ, drive and its release, left and right output levels, master FX encoders. Heard on a take's main mix alone (10-channel USB mode), not on its own pair, on stems or on the tape; nothing reads the values back. |
+| `backup_tape` | Device, job. Play the tape and record every USB channel, then split into stems, which have the mixer's levels, pans and mutes, and the main mix, which has the master bus as well. |
 
 </details>
 
@@ -237,7 +237,7 @@ and the modules it imports:
 | `drums` | Drum grid notation and the drum workflow. |
 | `arrangement` | The arrangement graph format and workflow. |
 | `sounds` | What is known about each sound, the soundcheck, and how to choose. |
-| `effects` | The ten effects: what each does, its knobs, what it is good for. |
+| `effects` | The ten effects: what each does, its knobs, what it is good for. LFOs and where their amount is at rest. The mixer and the master bus: what each control does, where it is heard, and what is not measured. |
 | `sampler` | Both samplers, the resampling loop, units and open questions. |
 | `sequencers` | Composing with the seven sequencers: who does what, recipes, what comes back as notes. |
 | `listening` | What tells how the Field sounds, the surest first, and what a listening model's words are worth. |

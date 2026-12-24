@@ -254,6 +254,12 @@ the time: channel 8 (then changed to 1), clock off, notes both, other both, SPP 
 - **Terminal FX** (new in 1.5.0): rate, bits, model, mix.
 - **Count-in**: pressing play while recording is armed gives a count-in at the current tempo.
 - **Tape undo and redo** exist since 1.7.0.
+- **Master out** (mixer, T4; read again 2026-12-23): its picture names master left, master right, drive, release and stereo link.
+  "adding drive narrows the difference between high and low audio levels" and "makes the output sound louder and more compact";
+  "at high levels of drive, the audio starts to sound distorted". Release "sets how quickly" it does so, and "at mid to long
+  release times, you'll start to notice the drive as a 'pumping' sound". The equalizer page (T2) has low, mid, high, an eq amount
+  and a toggle for each band and for the whole; TE's MIDI table has a CC for the three bands only, and none for the amount, the
+  toggles or stereo link. What the values of CC 74 to 77 and 90 to 92 do in dB nobody has measured yet.
 
 ## 11. Preset files, verified 2026-09-26
 
@@ -695,7 +701,7 @@ The same day, after the human had installed 1.7.6 and loaded an empty tape. The 
 - **CC 63 (reset active patch) works now.** On 1.7.3 it did nothing (section 17). On synth 5 (a pulse sound with delay and tremolo) the note
   C4 was 14 to 48 dB off, in 24 bands, after the envelope, all twelve engine, effect and LFO knobs, or everything by a randomize (CC 62)
   had been turned, and 0.0 dB off after CC 63, each time. It works on the loaded sound, also when another was loaded in between.
-- A knob set to the value from the preset file, divided by 258, does **not** bring it back: the sound stayed 15 to 22 dB off. CC values and
+- A knob set to the value from the preset file, divided by 258, does **not** bring it back (every knob has its own two ends in a file: section 22, `presets.RANGES`): the sound stayed 15 to 22 dB off. CC values and
   file values are not the same scale.
 - The octave step (CC 79) does not change what a note over MIDI sounds like, only the Field's own keys and sequencers.
 
