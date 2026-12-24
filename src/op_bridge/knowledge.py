@@ -391,9 +391,8 @@ levels, a buried part and a main mix at full scale, and turn what the model says
 thing, record again, and let them compare.
 
 ANY OTHER QUESTION: listen_to_take(id, question="...")
-A take, audition, seed, sample cut or backup stem by its id, or the path of a WAV (under OP_BRIDGE_HOME only when the server is
-confined; get_status says). 1 to 30 seconds, one concrete question. Name no instruments it could tick off: that made models
-invent them. A job by default: poll job_status, and cancel_job stops the model. The model hears 16 kHz mono, so nothing about
+A take, audition, seed, sample cut or backup stem by its id, or the path of a WAV. 1 to 30 seconds, one concrete question.
+Name no instruments it could tick off: that made models invent them. A job by default: poll job_status, and cancel_job stops the model. The model hears 16 kHz mono, so nothing about
 stereo or treble above 8 kHz; channels (1-based) picks others than the first pair, which on a 10-channel recording is the
 Field's main mix. It plays, records and changes nothing and does not touch the Field. It saves the excerpt and a review with the
 source's timestamps, measured levels and the model's observations, which can be wrong: it cannot verify exact chords, notes,

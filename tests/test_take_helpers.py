@@ -32,7 +32,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
-    monkeypatch.setattr(srv, "CONFINED", False)
     return str(d)
 
 
@@ -125,6 +124,21 @@ def test_any_audio_of_the_session_is_reachable_by_id(home, monkeypatch):
         srv.measure_take("../config")
     with pytest.raises(ToolError, match="no WAV at"):
         srv.sample_from_take(os.path.join(d, "takes", "missing.wav"), 0.0, 0.5)
+
+
+def test_a_wav_anywhere_on_this_computer_is_read_by_its_path(home, tmp_path):
+    """The only client is the program that started the server on this Mac, so a file outside the bridge's home is as good as one in it."""
+    outside = _tone(tmp_path / "outside.wav")
+    assert srv.sample_from_take(outside, 0.0, 0.5)["source"] == outside
+    assert srv.author_sampler_preset(outside, "free")["sound"] == "free"
+    with pytest.raises(ToolError, match="FileNotFoundError"):
+        srv.author_sampler_preset(str(tmp_path / "missing.wav"), "x")
+    # a take streamed from a file elsewhere keeps that file's path in its record
+    d = session_dir(Config.load().current_session)
+    inside = _tone(os.path.join(d, "takes", "take-in.wav"))
+    session.write_json(os.path.join(d, "takes", "take-in.json"), {"id": "take-in", "kind": "input", "score": {}, "analysis": {}, "wav": inside, "speech_wav": outside})
+    session.write_json(os.path.join(d, "takes", "take-out.json"), {"id": "take-out", "kind": "take", "score": {}, "analysis": {}, "wav": outside})
+    assert srv.measure_take("take-out")["wav"] == outside and srv.speech_intelligibility("take-in")["speech_wav"] == outside
 
 
 def test_the_cc80_inverse_is_one_function():
