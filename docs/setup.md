@@ -173,8 +173,8 @@ elsewhere). Type only the name after it and the key when it asks: it takes no ot
 the wrong place is refused. The bridge reads a key from this file at the moment it uses it, and from nowhere else, so a new key
 needs no restart, and no other program the bridge starts gets to see it. `.gitignore` also excludes `secrets.env` and `*.env`.
 
-The key is not required. Without it, random sounds are picked by rules from what was measured, and listening uses the
-local model (or nothing, if it is not installed).
+The key is not required. Without it, random sounds are picked by rules from what was measured, and no model listens:
+`listen_to_take` says that it needs the key.
 
 ## Files
 
@@ -206,4 +206,3 @@ Everything the bridge records lives under `~/Music/op-bridge` (override with `OP
 |---|---|---|
 | `OP_BRIDGE_HOME` | `~/Music/op-bridge` | Where config, sessions and backups live. Tests point it at a temp dir. |
 | `OP_BRIDGE_SYNC_LIMIT` | `25` | Seconds a tool call may take before the work becomes a background job. |
-| `OP_BRIDGE_LISTENER_HOME` | `$OP_BRIDGE_HOME/listener` | Where the optional local audio model is installed. |

@@ -316,7 +316,7 @@ bridge's own classifier has 31 right, and it said nearly the same when asked aga
 recording it still reported one in 6 of 8. So believe it about character, never about what a sound can do: that is measured.
 Keep what the human says to a description (describe_sound, describe_kit_key), but do not make them go through every sound.
 
-A MIX: listen_to_take(id, backend="gemini", intent="the new bass carries the chords and leaves the kick free")
+A MIX: listen_to_take(id, intent="the new bass carries the chords and leaves the kick free")
 For a take recorded over other tracks, or the -all file of a backup_tape. The model gets the main mix, your intent and
 what plays on each track, but not what was measured, and names at most three problems, each with its time and one change.
 No model passed our test on mixes: of four faults put into the owner's songs the best named two, three of the four asked did not
@@ -330,14 +330,10 @@ confined; get_status says). 1 to 30 seconds, one concrete question. Name no inst
 invent them. A job by default: poll job_status. The model hears 16 kHz mono, so nothing about stereo or treble above 8 kHz;
 channels picks others than the first pair.
 
-GOOGLE (backend="gemini", and soundcheck)
+GOOGLE (listen_to_take, and soundcheck)
 Sends the recording and the question to Google with the human's own key; usually one to two cents, ten at most. listen_to_take
 only with recordings the human wants to share; a soundcheck holds nothing but test notes. get_status says under listeners whether a key is saved, without asking Google. usable=false marks an answer that was
 blocked or cut off; estimated_cost is from published prices, not a bill. A cancelled request may still be billed.
-
-LOCAL (backend="local", the default of listen_to_take)
-Qwen2-Audio on this Mac, offline and free, when it is installed (python3 adapters/qwen_audio/setup.py: Apple Silicon, 6.6 GB). It
-tells broad timbres apart, and invented drums in a mix that had none. It judges no mix, and soundcheck does not ask it.
 
 """
 

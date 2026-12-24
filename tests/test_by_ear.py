@@ -241,29 +241,27 @@ def test_a_mix_is_judged_by_what_it_is_meant_to_do(home, monkeypatch, google):
     assert "mix" not in alone and any("track1" in fact for fact in over["mix"]) and any("track2" in fact for fact in over["mix"])
     question = HE.mix_question("", {})
     asked = google(lambda request: {**_filled(question.schema), "achieved": "partly"})
-    said = srv.listen_to_take(over["take_id"], backend="gemini", intent="the melody floats above the bass", wait=True)
+    said = srv.listen_to_take(over["take_id"], intent="the melody floats above the bass", wait=True)
     assert "the melody floats above the bass" in asked[0]["system"] and "track1 plays bass; track2 plays melody" in asked[0]["system"] and over["mix"][0] not in asked[0]["system"]
     assert said["measured_over"].startswith("the whole take") and asked[0]["seconds"] == pytest.approx(sf.info(said["evidence"]["source"]).duration, abs=0.1), "all of a short mix is listened to"
     assert said["answer"]["achieved"] == "partly" and said["measured"] == over["mix"] and said["evidence"]["source"].endswith("-mix.wav")
     assert said["believe_it"].startswith("no: ") and "ask the human" in said["believe_it"]
     _proven(home, question, gemini.DEFAULT_MODEL)
-    assert srv.listen_to_take(over["take_id"], backend="gemini", intent="the melody floats above the bass", wait=True)["believe_it"] == "as one opinion"
+    assert srv.listen_to_take(over["take_id"], intent="the melody floats above the bass", wait=True)["believe_it"] == "as one opinion"
     f.track = 1
     srv.record_to_tape(LINE, name="whistle", track=1, bar=4)
-    srv.listen_to_take(over["take_id"], backend="gemini", intent="the melody floats above the bass", wait=True)
+    srv.listen_to_take(over["take_id"], intent="the melody floats above the bass", wait=True)
     assert "track1 plays bass" in asked[-1]["system"], "what was recorded later is not in this mix"
     google(lambda request: {"heard": "x"})
-    assert srv.listen_to_take(over["take_id"], backend="gemini", intent="it floats", wait=True)["believe_it"] == "no: there is no usable answer"
+    assert srv.listen_to_take(over["take_id"], intent="it floats", wait=True)["believe_it"] == "no: there is no usable answer"
     for wrong, why in (({"intent": " "}, "300 characters"), ({"intent": "x" * 301}, "300 characters"), ({"intent": "it floats", "question": "Is there a kick?"}, "either with intent"), ({"intent": "it floats", "start_s": 60.0}, "less than a second")):
         with pytest.raises(ToolError, match=why):
-            srv.listen_to_take(over["take_id"], backend="gemini", wait=True, **wrong)
+            srv.listen_to_take(over["take_id"], wait=True, **wrong)
     google(lambda request: {"heard": "", "achieved": "unsure", "problems": []})
-    assert srv.listen_to_take(over["take_id"], backend="gemini", intent="it floats", wait=True)["believe_it"] == "no: it did not say what it hears"
+    assert srv.listen_to_take(over["take_id"], intent="it floats", wait=True)["believe_it"] == "no: it did not say what it hears"
     asked = google(lambda request: {**_filled(question.schema), "achieved": "yes"})
     everything = os.path.join(home, "from-elsewhere-all.wav")
     sf.write(everything, 0.1 * np.random.default_rng(3).standard_normal((3 * 44100, 10)), 44100)
-    assert srv.listen_to_take(everything, backend="gemini", intent="it floats", wait=True)["measured"] and "Tracks:" not in asked[0]["system"], "a mix can be named by its path"
+    assert srv.listen_to_take(everything, intent="it floats", wait=True)["measured"] and "Tracks:" not in asked[0]["system"], "a mix can be named by its path"
     with pytest.raises(ToolError, match="recorded over other tracks"):
-        srv.listen_to_take(alone["take_id"], backend="gemini", intent="it grooves", wait=True)
-    with pytest.raises(ToolError, match="backend='gemini'"):
-        srv.listen_to_take(over["take_id"], intent="it grooves", wait=True)
+        srv.listen_to_take(alone["take_id"], intent="it grooves", wait=True)

@@ -483,8 +483,7 @@ def get_status() -> dict[str, Any]:
         "sounds": _sounds_known(),
         "latency_ms": cfg.latency_ms,
         "notes_for_human": _human(audio, told),
-        "listeners": {"local": {k: v for k, v in LI.status(HOME).items() if k in ("available", "reason", "setup", "note")},
-                      "gemini": {**{k: v for k, v in LI.status(HOME, "gemini").items() if k in ("configured", "reason", "default_model", "models")},
+        "listeners": {"gemini": {**{k: v for k, v in GE.status(HOME).items() if k in ("configured", "reason", "default_model", "models")},
                                  "passed_our_test": {q.name: models for q in (HE.SOUND, HE.KIT) if (models := HE.proven(HOME, q))}}},
         "home": HOME,
         "file_access": ("confined: the tools that take a file path read only under OP_BRIDGE_HOME (--confine-paths)" if CONFINED
@@ -1364,7 +1363,7 @@ def _ask_model(cfg: Config, job: Job | None, wav: str, question: HE.Question, mo
     """Let one of Google's models listen to the recording of a soundcheck, and return its review."""
     from pathlib import Path
     return LI.listen(HOME, wav, Path(_sess_dir(cfg)) / "reviews", seconds=30.0, cancel=_cancel(job),
-                     progress=lambda text: _stage(job, text), backend="gemini", model=model, system=question.system, schema=question.schema)
+                     progress=lambda text: _stage(job, text), model=model, system=question.system, schema=question.schema)
 
 
 ONE_OPINION = "as one opinion"
@@ -1995,29 +1994,26 @@ def _take_png(cfg: Config, id: str) -> str:
 def listen_to_take(id: str, start_s: float = 0.0, seconds: Annotated[float | None, Param(description="1 to 30; without it 15, or for a mix as much as there is, up to 30")] = None,
                    question: str | None = None, channels: list[int] | None = None,
                    max_tokens: int | None = None, timeout_seconds: float = 300.0,
-                   wait: bool | None = False, backend: Literal["local", "gemini"] = "local",
-                   model: str | None = None, intent: Annotated[str | None, Param(description="for a mix: what it is meant to do, in a sentence, like \"the new bass should carry the chords without covering the kick\"")] = None) -> dict[str, Any]:
+                   wait: bool | None = False, model: str | None = None,
+                   intent: Annotated[str | None, Param(description="for a mix: what it is meant to do, in a sentence, like \"the new bass should carry the chords without covering the kick\"")] = None) -> dict[str, Any]:
     """Describe a saved take, seed, audition, sample cut or backup stem (by id), or an absolute WAV path (under OP_BRIDGE_HOME only when the server is confined), with an audio model.
-    Default backend='local' uses offline Qwen2-Audio. Explicit backend='gemini' uploads the
-    excerpt and question to Google, using the saved GEMINI_API_KEY; API charges may apply.
-    get_status lists the Gemini models under listeners. No automatic retries.
-    With intent (gemini only) it judges a mix: the id is a take recorded over other tracks, or the -all file of a backup_tape.
+    Uploads the excerpt and question to Google's Gemini, using the saved GEMINI_API_KEY; API charges may apply.
+    Without a saved key it refuses. get_status lists the Gemini models under listeners. No automatic retries.
+    With intent it judges a mix: the id is a take recorded over other tracks, or the -all file of a backup_tape.
     The model gets the main mix, what it is meant to do and what plays on each track, and says whether it works and what to
     change. measured tells how the tracks stand to each other, and is the surer of the two: believe_it says whether the model has
     passed our test on mixes.
-    max_tokens defaults to 256 locally or 2048 for Gemini (4096 with intent; including thinking; maximum 4096).
+    max_tokens defaults to 2048 (4096 with intent; including thinking; maximum 4096).
     Select 1–30 seconds; channels are 1-based (default: first stereo pair, the Field main mix).
     Returns a background job by default; poll job_status and use cancel_job to stop inference.
     Cancelling closes the local connection; Google may still bill a request already received.
     Saves an excerpt and review with source timestamps, measured levels and fallible observations.
-    Gemini reviews include usage, estimated cost and usable=false for blocked/truncated answers.
+    Reviews include usage, estimated cost and usable=false for blocked/truncated answers.
     Does not play, record, alter the source audio or access the Field. It cannot verify exact chords,
     notes, BPM or aesthetic quality. Compare stems/variants and combine observations with measurements.
     """
     from pathlib import Path
     if intent is not None:
-        if backend != "gemini":
-            raise ValueError("intent goes with backend='gemini': the local model cannot judge a mix")
         if question is not None:
             raise ValueError("ask either with intent, whether a mix does what it should, or a question of your own")
         if not 1 <= len(intent.strip()) <= 300:
@@ -2034,12 +2030,12 @@ def listen_to_take(id: str, start_s: float = 0.0, seconds: Annotated[float | Non
         source, seconds, table, over = _mix_to_judge({} if by_path else _take_json(cfg, id), id, source, start_s, seconds)
         asked, measured = HE.mix_question(intent, {} if by_path else _on_the_tracks(cfg, id)), {"measured": HE.mix_facts(table), "measured_over": over}
     seconds, question = seconds or 15.0, question or LI.DEFAULT_QUESTION
-    LI.validate_options(start_s, seconds, question, max_tokens, timeout_seconds, backend, model)
+    LI.validate_options(start_s, seconds, question, max_tokens, timeout_seconds, model)
 
     def work(job):
         review = LI.listen(HOME, source, report_dir, start_s=start_s, seconds=seconds,
                            question=question, channels=channels, max_tokens=max_tokens,
-                           timeout_seconds=timeout_seconds, cancel=_cancel(job), progress=lambda text: _stage(job, text), backend=backend, model=model,
+                           timeout_seconds=timeout_seconds, cancel=_cancel(job), progress=lambda text: _stage(job, text), model=model,
                            system=asked.system if asked else None, schema=asked.schema if asked else None)
         if asked:
             answer = review.get("answer")

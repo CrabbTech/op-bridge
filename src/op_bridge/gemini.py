@@ -40,7 +40,7 @@ def status(home):
     return {"backend": "gemini", "configured": configured, "authenticated": None,
             "local_only": False, "provider": "Google Gemini API", "default_model": DEFAULT_MODEL,
             "models": list(MODELS), "max_excerpt_seconds": 30, "reason": reason,
-            "note": "No network request made. Explicit backend='gemini' uploads the excerpt to Google and may incur charges."}
+            "note": "No network request made. listen_to_take, and a soundcheck that hears, upload the excerpt to Google and may incur charges."}
 
 
 def rates(model: str, today: datetime.date | None = None) -> tuple[float, float]:

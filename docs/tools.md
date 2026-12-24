@@ -41,8 +41,7 @@ this page summarises them.
   that the human also arms the recording, and the first note starts it.
 - **A listening model** (optional): once you have saved a Google key, Gemini hears the soundcheck of every sound that is new and says
   what it resembles, what it suits and what each drum key is. On request it also judges a mix by what it is meant to do. Its words stand beside the
-  measurements, and only once the model has passed a test on your own sounds. A local Qwen2-Audio answers questions
-  offline. See [listening.md](listening.md).
+  measurements, and only once the model has passed a test on your own sounds. See [listening.md](listening.md).
 - **Sampler**: turn any WAV, or a region cut from a recorded take (`sample_from_take`), into a
   synth sampler preset (`author_sampler_preset`, 6 s, positions on the Field's fixed 6 s timeline):
   play a sound, record it, cut it, load it as an instrument.
@@ -154,7 +153,7 @@ before and the model relays `human_steps`.
 | `hear_take` | An excerpt of a take's audio as an MCP audio block (16-bit WAV, 30 s at most) for clients and models that take audio input; the whole file, up to 100 MB or almost five minutes, is the resource `opbridge://takes/{id}.wav`. |
 | `measure_take` | Band levels, pitch track from E1 up with the vibrato of the longest note, harmonic levels, periodic movement, onsets, for a take, audition, seed, sample cut or backup stem by id. |
 | `speech_intelligibility` | STOI (0-1) of a vocoder or vocal take against the speech that was sent. |
-| `listen_to_take` | Job. Ask an audio model about 1-30 s of a saved take, seed, sample cut or backup stem, or with `intent` whether a mix does what it should. Local by default; Google only with `backend="gemini"`. |
+| `listen_to_take` | Job. Ask an audio model about 1-30 s of a saved take, seed, sample cut or backup stem, or with `intent` whether a mix does what it should. Sends that stretch to Google with your saved key. |
 
 </details>
 
