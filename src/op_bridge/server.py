@@ -176,10 +176,9 @@ def _shows_files() -> str | None:
 JOBS = Jobs()
 SYNC_LIMIT = float(os.environ.get("OP_BRIDGE_SYNC_LIMIT", "25"))   # seconds a tool call may take before the work becomes a job
 
-# Remote use: behind a tunnel (--public) the tools that take a file path read only what lives under OP_BRIDGE_HOME, where
-# every session's takes, seeds, samples and backups are, so a client that has the URL cannot read other files on this
-# computer through them. run() sets it from the command line (on with --public, off over stdio unless asked); get_status
-# reports it.
+# Over HTTP the tools that take a file path read only what lives under OP_BRIDGE_HOME, where every session's takes, seeds,
+# samples and backups are, so a client that has the URL cannot read other files on this computer through them. run() sets
+# it from the command line (on over HTTP, off over stdio, unless asked otherwise); get_status reports it.
 CONFINED = False
 
 
@@ -194,7 +193,7 @@ def _confine(path: str) -> str:
     if real != root and not real.startswith(root + os.sep):
         raise PermissionError(f"{path} is outside OP_BRIDGE_HOME ({HOME}): this server is confined to the takes, seeds, samples and "
                               "backups of its sessions (an id, or a path under that folder) because it serves remote clients "
-                              "(--confine-paths, on with --public)")
+                              "(--confine-paths, on over HTTP)")
     return real
 
 
@@ -2012,7 +2011,8 @@ def _find(cfg: Config, id: str, ext: str, folders: tuple[str, ...] = ("takes", "
 def _take_wav(cfg: Config, id: str) -> str:
     """The WAV behind an id in the current session: a take, audition or seed (its record's own wav field wins), a cut in
     samples/ or a stem in backups/; a .wav suffix on the id is allowed. A path to a WAV also works, under OP_BRIDGE_HOME
-    only when the server is confined."""
+    only when the server is confined, and so does the path a record names: a record is a file like any other, and one
+    that points out of home must not be the way around the limit."""
     if id.lower().endswith(".wav") and (os.sep in id or os.path.isfile(os.path.expanduser(id))):
         p = _confine(id)
         if os.path.isfile(p):
@@ -2026,6 +2026,7 @@ def _take_wav(cfg: Config, id: str) -> str:
         own = read_json(record).get("wav") if record else None
         wav = own if own and os.path.exists(own) else _find(cfg, tid, ".wav", (sub,))
         if wav:
+            _confine(wav)
             return wav
     raise FileNotFoundError(f"no WAV for {id!r} in session {cfg.current_session}: not in its takes, seeds, samples or backups (list_takes and list_seeds show the ids)")
 
@@ -2213,7 +2214,10 @@ def speech_intelligibility(id: str, speech_wav: str | None = None) -> dict[str, 
     """STOI score (0-1) of a vocoder or vocal take against the speech that was sent (the take's own speech file by default, or any WAV, under OP_BRIDGE_HOME only when the server is confined): the measure that ranks vocoder settings reliably. About 0.75 is clearly intelligible on the Field's vocoder, below 0.5 is mush."""
     import soundfile as sf
     cfg = _cfg()
-    ref = _confine(speech_wav) if speech_wav else _take_json(cfg, id).get("speech_wav")   # a given path: under OP_BRIDGE_HOME only when confined
+    ref = speech_wav or _take_json(cfg, id).get("speech_wav")
+    if ref:
+        _confine(ref)             # given or named by the take's record: under OP_BRIDGE_HOME only when confined
+        ref = os.path.expanduser(ref)
     if not ref or not os.path.exists(ref):
         raise ValueError("no speech file for this take; pass speech_wav")
     rec, rsr = sf.read(_take_wav(cfg, id), dtype="float32", always_2d=True)
@@ -3100,10 +3104,11 @@ def make_a_track(brief: str = "a short piece") -> str:
 
 def run(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, path_secret: str | None = None, public: bool = False,
         confine: bool | None = None) -> None:
-    """Serve. `confine` limits the tools that take a file path to OP_BRIDGE_HOME; None means on exactly when `public` is
-    (a tunnel hands the URL to remote clients), so stdio and local serving stay unconfined unless asked."""
+    """Serve. `confine` limits the tools that take a file path to OP_BRIDGE_HOME; None means on over HTTP, where whoever
+    has the URL is a client (a tunnel, a forwarded port, another program on this computer), and off over stdio, where the
+    only client is the program that started the server."""
     global CONFINED
-    CONFINED = bool(public) if confine is None else bool(confine)
+    CONFINED = transport != "stdio" if confine is None else bool(confine)
     try:
         _serve(transport, host, port, path_secret, public)
     finally:
@@ -3177,4 +3182,5 @@ def _serve(transport: str, host: str, port: int, path_secret: str | None, public
     import uvicorn
     app = _server.streamable_http_app(host=host, streamable_http_path=path, transport_security=sec)
     # as the SDK serves it, except that a call that is still at work when the server is told to end gets one second, and not all it wants
-    uvicorn.run(app, host=host, port=port, log_level=_server.settings.log_level.lower(), timeout_graceful_shutdown=1)
+    # and that no line is logged for each request when the URL holds the secret: the secret is the only key, and a log is read by others
+    uvicorn.run(app, host=host, port=port, log_level=_server.settings.log_level.lower(), timeout_graceful_shutdown=1, access_log=not path_secret)

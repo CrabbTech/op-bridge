@@ -125,16 +125,22 @@ connector, paste the URL, no OAuth. In ChatGPT: Settings > Connectors > Advanced
 add the URL.
 
 The secret path is the only access control, so treat the URL like a password and restart with a
-new one when done. Anyone with the URL can play your Field and read the session files, nothing
-more: `--public` also confines the tools that take a file path (`author_sampler_preset`,
-`sample_from_take`, `listen_to_take`, `stream_to_tape`, `speech_intelligibility`) to files under
-`~/Music/op-bridge` (`OP_BRIDGE_HOME`), that is the sessions' takes, seeds, samples and backups,
-where over stdio they read any WAV on the Mac. `--no-confine-paths` lifts that behind a tunnel and
-`--confine-paths` applies it to a local or stdio server; `get_status` reports which applies as
-`file_access`. `--public` makes the server accept any Host header (it turns off the MCP SDK's
-DNS-rebinding protection), which a tunnel such as cloudflared or ngrok needs; leave it off for
-local use. `--public` is refused without `--path-secret`, so a tunnel never exposes the Field
-without a secret in the URL.
+new one when done. Anyone with the URL can play your Field, change the sounds on it and read the
+session files, nothing more on the Mac. (With a Gemini key saved, they can also have Gemini listen,
+at your cost.) Over HTTP the tools that take a file path (`author_sampler_preset`,
+`sample_from_take`, `listen_to_take`, `stream_to_tape`, `speech_intelligibility`) read only files
+under `~/Music/op-bridge` (`OP_BRIDGE_HOME`), that is the sessions' takes, seeds, samples and
+backups, where over stdio they read any WAV on the Mac. `--no-confine-paths` lifts that over HTTP
+and `--confine-paths` applies it to a stdio server; `get_status` reports which applies as
+`file_access`.
+
+`--public` makes the server accept any Host header (it turns off the MCP SDK's DNS-rebinding
+protection), which a tunnel such as cloudflared or ngrok needs; leave it off for local use.
+A server that others can reach, with `--public` or with a `--host` other than `127.0.0.1`,
+`localhost` or `::1`, is refused without `--path-secret`, and with one typed by hand that is
+shorter than 16 characters, so the Field is never exposed without a secret in the URL that nobody
+could guess. With a secret in the URL the server logs no line for each request, so the secret
+does not end up in a log. Stop the tunnel when you are done.
 
 ## Modes and constraints
 
@@ -172,7 +178,7 @@ the mode the file names; where that is lost, the mode is guided.
 
 | Command | What it does |
 |---|---|
-| `op-bridge serve [--http --host --port --path-secret --public --confine-paths]` | Run the MCP server (stdio by default; `--confine-paths` is on with `--public`). |
+| `op-bridge serve [--http --host --port --path-secret --public --confine-paths]` | Run the MCP server (stdio by default; `--confine-paths` is on with `--http`). |
 | `op-bridge status` | Configuration and whether the Field is visible. |
 | `op-bridge mode freeform\|guided` | Set the mode. |
 | `op-bridge constraints set\|clear\|show [key=value ...]` | Human-side constraints. |
