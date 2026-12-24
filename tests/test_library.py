@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 from mcp.server.mcpserver.exceptions import ToolError
 
-from op_bridge import library as LB, presets as P, server as srv, session
+from op_bridge import hearing as HE, library as LB, presets as P, server as srv, session
 from op_bridge.sampler import SAMPLER_SPAN_FRAMES
 from tests.conftest import needs_field
 from tests.virtual_field import VirtualField, _Slot, connect, preset, shelve
@@ -297,6 +297,49 @@ def test_a_sound_is_found_by_words(home, field):
     assert found("a sound that is like a warm bass, for the slow parts") == ["big bottom"], "small words find nothing"
     assert found("drum", kind="synth") == [] and "nothing in the library" in srv.sounds(find="xylophone")["hint"]
     assert srv.sounds()["library"]["synth"]["mystic"] == "pulse: pulsing electric piano"
+
+
+def heard_as(home, name, family, good_for=("lead",), resembles="a synth", character=("clean", "soft"), avoid="", trusted=True):
+    """What a model that passed our test said of a sound of the library, as a soundcheck keeps it."""
+    session.write_json(HE.results_path(home), {"passed": {HE.SOUND.name: ["ears"]}})
+    known = LB.load(home)
+    LB.find(known, name)["heard"] = {"at": LB.when(), "model": "ears", "question": HE.SOUND.name, "controls": {"trusted": trusted, "right": 3 if trusted else 1, "scored": 3},
+                                     "answer": {"family": family, "resembles": resembles, "character": list(character), "good_for": list(good_for), "write": "", "avoid": avoid}}
+    LB.save(home, known)
+
+
+def test_a_search_puts_what_a_sound_is_before_what_was_measured_of_it(home, field):
+    """With two hundred sounds nearly every one has a warm register or a bass among the things to avoid, so a word counts by where it fits."""
+    shelve(home, *(preset(engine, name, fx_params=[8000 + i] * 4 + [0] * 4) for i, (engine, name) in enumerate([("sampler", "let tee bee"), ("fm", "drill sgt"), ("fm", "sub bass"), ("dsynth", "chronx"), ("sampler", "scanner")])))
+    heard_as(home, "let tee bee", "bass", ["bass"], "808 sub bass", ["dark", "warm"])
+    heard_as(home, "drill sgt", "pluck", ["bass", "lead"], "plucked synth horn", ["warm", "buzzy"])
+    heard_as(home, "sub bass", "lead", ["lead", "bass"], "pure flute whistle")
+    heard_as(home, "chronx", "pad", ["pad", "chords"], "soft flute pad", ["soft", "warm"], avoid="fast bass lines")
+    heard_as(home, "scanner", "bass", ["bass"], "formant synth bass", trusted=False)
+    found = lambda words: list(srv.sounds(find=words)["found"].get("synth", {}))
+    assert found("bass") == ["let tee bee", "drill sgt", "sub bass"], "the bass, then what is good for one; not what a model warned of, nor what the bridge does not believe"
+    assert found("warm bass") == ["let tee bee", "drill sgt", "sub bass"], "a warm pad fits less than half as well as the best, and is left out"
+    assert found("sub bass") == ["let tee bee", "sub bass", "drill sgt"] and found("pads for chords") == ["chronx"] and found("scanner") == ["scanner"]
+    assert found("warm") == ["chronx", "drill sgt", "let tee bee"], "alike, they come by name"
+    srv.describe_sound("chronx", "a flute, soft")
+    assert found("soft flute") == ["chronx", "sub bass"], "what fits as many of the words stays, however much better the human's own words fit"
+
+
+def test_a_large_library_is_listed_by_what_its_sounds_are(home, field, monkeypatch):
+    """A line for each of two hundred sounds is more than anybody reads: their names by class, and a search for the rest."""
+    names = shelve(home, *(preset("dimension", f"tone {i:02d}", fx_params=[8000 + i] * 4 + [0] * 4) for i in range(1, 8)), preset("vocoder", "droid"), CHERRY)
+    for name, family in zip(names, ("bass", "bass", "pad", "keys", "pad")):
+        heard_as(home, name, family)
+    heard_as(home, "tone 06", "lead", trusted=False)
+    srv.describe_sound("tone 03", "my favourite pad"); srv.describe_sound("droid", "a robot choir, words clear", by_human=False)
+    lines = srv.sounds()["library"]["synth"]
+    assert lines["tone 01"].startswith("dimension: bass, clean, soft") and lines["droid"] == "vocoder: a robot choir, words clear", "what an agent noted is better than nothing"
+    monkeypatch.setattr(srv, "LISTED", 7)
+    out = srv.sounds()
+    assert out["library"]["synth"] == {"sounds": 8, "by_what_they_are": {"bass": "tone 01, tone 02", "keys": "tone 04", "pad": "tone 03, tone 05", "not classified": "tone 06, tone 07", "vocoder": "droid"},
+                                       "in_the_humans_words": {"tone 03": "my favourite pad"}, "next": out["library"]["synth"]["next"]}
+    assert "sounds(find=" in out["library"]["synth"]["next"] and out["library"]["drum"] == {"cherry": "drum: nobody has listened to it yet"}, "kits keep their lines"
+    assert list(srv.sounds(find="pad")["found"]["synth"]) == ["tone 03", "tone 05"], "the human's words first"
 
 
 # --------------------------------------------------------------------------- the folder

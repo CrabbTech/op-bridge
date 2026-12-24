@@ -998,12 +998,20 @@ def _which(known: dict[str, Any], sound: str, kind: str | None = None) -> tuple[
 
 
 SHOWN = 25          # sounds a search describes in full
+LISTED = 60         # synth sounds that the list gives a line each; a larger library is listed by what its sounds are, with their names only
+_UNSORTED = ("vocoder", "not classified")
+
+
+def _class(card: dict[str, Any], about: dict[str, Any]) -> str:
+    """What a synth sound is, for the list of a large library: the class a model gave it, where the bridge believes the model."""
+    family = ((card.get("heard") or {}).get("answer") or {}).get("family") if about.get("a_model_heard") else None
+    return family or ("vocoder" if card["engine"] == "vocoder" else "not classified")
 
 
 @mcp.tool(annotations=RO)
 def sounds(name: Annotated[str | None, Param(description='everything about one sound: its slot like "synth 3", or its name in the library')] = None,
            find: Annotated[str | None, Param(description='search the library: words for the sound, an engine, an effect, like "warm bass" or "dimension"')] = None, kind: Kind | None = None) -> dict[str, Any]:
-    """The sounds there are, to choose from. Without a name or words: what each slot holds, and the library, which is every sound load_sounds can put into any slot, in one line each. With find: the sounds of the library that the words fit, with all it takes to choose. With name: everything about that sound: how to write for it, what was measured and heard, and for a kit every key by name (a pattern for its slot finds them by itself). What the human said comes first and outranks the rest; then come the words of a model that listened, and what a soundcheck measured (chords or one note at a time, how fast it speaks, how long it rings, where on the keyboard it is good). A sound of the library that nobody has listened to is known by its name and engine only: soundcheck(sounds=[...]) listens to it. read says when a slot was last read off the Field; the human may have loaded another sound since, which soundcheck() finds out."""
+    """The sounds there are, to choose from. Without a name or words: what each slot holds, and the library, which is every sound load_sounds can put into any slot: in one line each, or by what the sounds are (bass, pad, keys ...) with their names only once there are many. With find: the sounds of the library that the words fit, the best first, with all it takes to choose. With name: everything about that sound: how to write for it, what was measured and heard, and for a kit every key by name (a pattern for its slot finds them by itself). What the human said comes first and outranks the rest; then come the words of a model that listened, and what a soundcheck measured (chords or one note at a time, how fast it speaks, how long it rings, where on the keyboard it is good). A sound of the library that nobody has listened to is known by its name and engine only: soundcheck(sounds=[...]) listens to it. read says when a slot was last read off the Field; the human may have loaded another sound since, which soundcheck() finds out."""
     known = LB.load(HOME)
     if name:
         card, place = _which(known, name, kind)
@@ -1013,15 +1021,25 @@ def sounds(name: Annotated[str | None, Param(description='everything about one s
         hits, found = LB.matching(known, find, said_of, kind), {}
         for c in hits[:SHOWN]:
             found.setdefault(c["kind"], {})[c["id"]] = {"engine": c["engine"], "in_slots": LB.slots_of(known, c), **said_of[c["key"]]}
-        return {"found": found, **({"more": f"{len(hits) - SHOWN} others: use more words, or kind"} if len(hits) > SHOWN else {}), **({} if hits else {"hint": "nothing in the library is described so. sounds() lists it all"})}
+        return {"found": found, **({"more": f"{len(hits) - SHOWN} others fit no better: use more words, or kind"} if len(hits) > SHOWN else {}), **({} if hits else {"hint": "nothing in the library is described so. sounds() lists it all"})}
 
     def line(card: dict[str, Any]) -> str:
         about = _about(known, card)
-        words = [w for w in (about.get("human"), about.get("human_of_another_version"), about.get("a_model_heard"), about.get("measured")) if w][:1] or ["nobody has listened to it yet"]
+        words = [w for w in (about.get("human"), about.get("human_of_another_version"), about.get("a_model_heard"), about.get("measured"), about.get("agents_noted")) if w][:1] or ["nobody has listened to it yet"]
         return f"{card['engine']}: {words[0]}"
+
+    def listed(of_kind: list[dict[str, Any]]) -> dict[str, Any]:
+        if len(of_kind) <= LISTED or of_kind[0]["kind"] != "synth":
+            return {c["id"]: line(c) for c in of_kind}
+        classes: dict[str, list[str]] = {}
+        for c in of_kind:
+            classes.setdefault(_class(c, _about(known, c)), []).append(c["id"])
+        return {"sounds": len(of_kind), "by_what_they_are": {what: ", ".join(names) for what, names in sorted(classes.items(), key=lambda group: (group[0] in _UNSORTED, group[0]))},
+                "in_the_humans_words": {c["id"]: words for c in of_kind if (words := LB.newest(c, "said"))},
+                "next": "sounds(find=\"bass\") describes the sounds of a class, the best first; more words narrow it (\"warm bass\", \"pad dimension\"). sounds(name) tells everything about one"}
     cards = LB.in_library(known, kind)
     out = {"slots": {place: _row(known, place) for place in LB.places(kind)},
-           "library": {k: lines for k in LB.KINDS if (lines := {c["id"]: line(c) for c in cards if c["kind"] == k and not c.get("aside")})},
+           "library": {k: lines for k in LB.KINDS if (lines := listed([c for c in cards if c["kind"] == k and not c.get("aside")]))},
            "set_aside": {c["id"]: f"{c['name']} as it was {c['origin']}" for c in cards if c.get("aside")},
            "files_that_cannot_be_read": {f: about["error"] for f, about in known["files"].items() if "error" in about}}
     return {k: v for k, v in out.items() if v}
