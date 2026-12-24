@@ -1,5 +1,5 @@
-"""The human's rules and the bridge's own files: constraints from the model and from the command line pass the same checks,
-a value that would leave nothing allowed is refused, and a damaged file is set aside instead of overwritten."""
+"""The bridge's own files: settings that cannot be trusted stop it until they are repaired, and a damaged file is set
+aside instead of overwritten."""
 import contextlib
 import glob
 import json
@@ -12,7 +12,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from op_bridge import cli, server as srv, session
 from op_bridge.jobs import Jobs
-from op_bridge.session import Config, Constraints
+from op_bridge.session import Config
 from tests.virtual_field import VirtualField, connect
 
 
@@ -26,43 +26,10 @@ def home(tmp_path, monkeypatch):
     return str(d)
 
 
-def test_the_model_can_only_tighten(home):
-    Config(mode="guided", constraints=Constraints(tempo_range=[80, 120], allowed_slots=["synth 1", "synth 2"], max_polyphony=4, allow_master=False)).save()
-    out = srv.set_constraints({"tempo_range": [100, 200], "allowed_slots": ["synth 2", "drum 1"], "max_polyphony": 8, "allow_master": True, "key": "D minor"})
-    c = Config.load().constraints
-    assert c.tempo_range == [100, 120] and c.allowed_slots == ["synth 2"] and c.max_polyphony == 4 and c.allow_master is False and c.key == "D minor", out
-    for nothing_left in ({"tempo_range": [130, 140]}, {"allowed_slots": ["drum 8"]}, {"tempo": 90}):
-        with pytest.raises(ToolError):
-            srv.set_constraints(nothing_left)
-    for lifted in ({"key": None}, {"allowed_slots": None}, {"key": "C major"}, {"extra_pitch_classes": [1]}):
-        srv.set_constraints(lifted)
-    assert Config.load().constraints == c, "refused and lifted values change nothing"
-
-
-def test_the_command_line_checks_what_the_human_types(home, capsys):
-    assert cli.main(["constraints", "set", "key=D minor", "tempo_range=80,120", "allowed_slots=synth 1, drum 2", "allow_master=no", "max_polyphony=5"]) == 0
-    c = Config.load().constraints
-    assert c.key == "D minor" and c.tempo_range == [80.0, 120.0] and c.allowed_slots == ["synth 1", "drum 2"] and c.allow_master is False and c.max_polyphony == 5
-    capsys.readouterr()
-    for typo, words in {"alow_master=no": "unknown constraint", "key=H major": "cannot parse key", "max_polyphony=9": "1 to 8", "allow_master=maybe": "true or false",
-                        "allowed_slots=synth 9": "synth 1", "tempo=fast": "takes numbers", "tempo=nan": "takes numbers", "tempo_range=80,inf": "takes numbers"}.items():
-        assert cli.main(["constraints", "set", typo]) == 2
-        assert words in capsys.readouterr().err, typo
-    assert Config.load().constraints == c
-    assert cli.main(["constraints", "set", "key=none", "tempo_range=none", "max_polyphony=none"]) == 0
-    c = Config.load().constraints
-    assert c.key is None and c.tempo_range is None and c.max_polyphony == Constraints().max_polyphony and c.allowed_slots == ["synth 1", "drum 2"]
-
-
-def test_limits_that_leave_no_tempo_are_refused_on_the_command_line_too(home, capsys):
-    assert cli.main(["constraints", "set", "tempo_range=100,120", "tempo=96"]) == 2
-    assert "outside tempo_range 100 to 120" in capsys.readouterr().err and Config.load().constraints == Constraints()
-
-
-@pytest.mark.parametrize("damage", ['{"mode": "guided", "constraints": {"allow_master": fal', '{"mode": "Guided"}', '{"mode": "guided", "constraints": {"allow_master": "false"}}', '["guided"]', "",
-                                    '{"mode": "guided", "constraints": {"tempo": 96, "tempo_range": [100, 120]}}', '{"mode": "guided", "constraints": {"max_take_seconds": NaN}}'])
+@pytest.mark.parametrize("damage", ['{"midi_channel": 5, "current_session": "ta', '{"midi_channel": 17}', '{"midi_channel": "5"}', '["x"]', "", '{"latency_ms": NaN}', '{"current_session": 3}'])
 def test_damaged_settings_never_open_the_field(home, capsys, damage):
-    """The defaults lift every limit, so a settings file the bridge cannot trust stops it until the human repairs it."""
+    """The defaults may name another MIDI channel than the Field listens on, so a settings file the bridge cannot trust stops
+    it until the human repairs it."""
     path = os.path.join(home, "config.json")
     with open(path, "w") as f:
         f.write(damage)
@@ -70,43 +37,38 @@ def test_damaged_settings_never_open_the_field(home, capsys, damage):
         with contextlib.suppress(ToolError):            # these may answer or wait for the repair, but the file stays where it is
             look()
     for call in (lambda: srv.set_master({"drive": 1}), lambda: srv.play({"tempo": 100, "notes": []}), srv.get_status, lambda: srv.soundcheck(["synth 1"])):
-        with pytest.raises(ToolError, match="settings in .* are damaged.*op-bridge mode guided"):
+        with pytest.raises(ToolError, match="settings in .* are damaged.*op-bridge channel"):
             call()
-    assert cli.main(["constraints", "show"]) == 2 and "are damaged" in capsys.readouterr().err and open(path).read() == damage, "nothing wrote over it"
-    assert cli.main(["mode", "guided"]) == 0
-    cfg = Config.load()
-    assert cfg.guided() and all(getattr(cfg.constraints, k) for k in Constraints.__dataclass_fields__ if k.startswith("allow_"))
+    assert cli.main(["status"]) == 2 and "are damaged" in capsys.readouterr().err and open(path).read() == damage, "nothing wrote over it"
+    assert cli.main(["channel", "3"]) == 0
+    assert Config.load().midi_channel == 3
     kept = glob.glob(path + ".damaged-*")
     assert len(kept) == 1 and open(kept[0]).read() == damage and kept[0] in capsys.readouterr().err
-    with open(path, "w") as f:
-        f.write(damage)
-    assert cli.main(["constraints", "clear"]) == 0 and Config.load().guided(), "nobody asked for freeform"
 
 
-def test_a_repair_keeps_the_limits_that_can_be_read(home, capsys):
+def test_a_repair_keeps_the_settings_that_can_be_read(home, capsys):
     with open(os.path.join(home, "config.json"), "w") as f:
-        json.dump({"mode": "guided", "constraints": {"key": "D minor", "allow_mixer": False, "tempo_range": [120, 100]}, "an_old_setting": 3}, f)
-    assert cli.main(["mode", "guided"]) == 0 and "tempo_range low 120 is above high 100" in capsys.readouterr().err
+        json.dump({"midi_channel": 0, "latency_ms": 11.5, "current_session": "tape two"}, f)
+    assert cli.main(["channel", "4"]) == 0 and "midi_channel cannot be 0" in capsys.readouterr().err
     cfg = Config.load()
-    assert (cfg.constraints.key, cfg.constraints.allow_mixer, cfg.constraints.tempo_range) == ("D minor", False, None)
-    assert cli.main(["constraints", "clear"]) == 0 and Config.load().constraints == Constraints() and Config.load().guided()
+    assert (cfg.midi_channel, cfg.latency_ms, cfg.current_session) == (4, 11.5, "tape two")
 
 
-def test_a_repair_keeps_the_mode_the_file_names(home, capsys):
-    """Clearing a bad limit is no wish to be guided; only a mode nobody can read becomes guided."""
-    path = os.path.join(home, "config.json")
-    for mode, after in (("freeform", "freeform"), ("guided", "guided"), ("Freeform", "guided")):
-        with open(path, "w") as f:
-            json.dump({"mode": mode, "midi_channel": 5, "constraints": {"max_polyphony": 12}}, f)
-        assert cli.main(["constraints", "clear"]) == 0 and f"in {after} mode" in capsys.readouterr().err
-        cfg = Config.load()
-        assert (cfg.mode, cfg.midi_channel, cfg.constraints) == (after, 5, Constraints())
+def test_settings_from_an_older_version_still_load(home):
+    """Guided mode and its limits are gone; a file that still names them is read for what is left."""
+    with open(os.path.join(home, "config.json"), "w") as f:
+        json.dump({"mode": "guided", "midi_channel": 5, "latency_ms": 9.0, "current_session": "old", "constraints": {"key": "D minor", "allow_master": False}}, f)
+    cfg = Config.load()
+    assert (cfg.midi_channel, cfg.latency_ms, cfg.current_session) == (5, 9.0, "old")
+    assert srv.get_status()["session"] == "old"
+    cfg.save()
+    assert set(json.load(open(os.path.join(home, "config.json")))) == {"midi_channel", "latency_ms", "current_session"}
 
 
 def test_a_hanging_note_can_be_silenced_with_damaged_settings(home, monkeypatch):
     f = connect(monkeypatch, srv, VirtualField())
     with open(os.path.join(home, "config.json"), "w") as file:
-        file.write('{"mode": "guided", "constraints": {"max_polyphony": 12}}')
+        file.write('{"midi_channel": 99}')
     srv.panic()
     assert [m.channel for m in f.sent("control_change") if m.control == 123] == list(range(16))
     f.log.clear()

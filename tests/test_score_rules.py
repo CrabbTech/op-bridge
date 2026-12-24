@@ -1,5 +1,5 @@
-"""What a score plays and what is refused before anything sounds: swing, doubled notes, lanes, tempo, and the guided-mode
-rules, which must not depend on whether a control is given by name or by number."""
+"""What a score plays and what is refused before anything sounds: swing, doubled notes, lanes, tempo, and the groups of
+controls, which must not depend on whether a control is given by name or by number."""
 import json
 import re
 
@@ -10,7 +10,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 from op_bridge import drums as DR, server as srv, session
 from op_bridge.device import CC
 from op_bridge.score import Note, Score, cc_group, compile_events, played_notes, validate
-from op_bridge.session import Config, Constraints
 
 
 @pytest.fixture
@@ -21,12 +20,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
     return str(d)
-
-
-def _guided(**constraints):
-    cfg = Config(mode="guided", constraints=Constraints(**constraints))
-    cfg.save()
-    return cfg
 
 
 def _played(**score):
@@ -41,7 +34,7 @@ def _played(**score):
 def test_a_chord_is_let_go_before_the_next_one_goes_down(tempo, beats):
     """0.6 + 0.3 and 3 x 0.3 are the same beat, though not the same number: five voices are never ten."""
     score = Score(tempo=tempo, notes=[Note(start=i * beats, duration=beats, pitch=48 + i % 3 + p) for i in range(24) for p in (0, 4, 7, 11, 14)])
-    assert validate(score, Config()) == []
+    assert validate(score) == []
     down, most = set(), 0
     for e in compile_events(score):
         if e.kind in ("note_on", "note_off"):
@@ -138,51 +131,12 @@ def test_values_the_field_cannot_take_are_named(home):
         assert part in text, (part, text)
 
 
-def test_every_control_has_a_group_and_a_number_is_judged_like_its_name(home):
+def test_every_control_has_a_group_and_a_number_is_sent_to_the_tool_of_its_name(home):
     assert {name: cc_group(name) for name in CC if cc_group(name) == "unknown"} == {}
     assert all(cc_group(name) == cc_group(number) == cc_group(str(number)) for name, number in CC.items())
-    cfg = _guided(allow_sound_design=False, allow_master=False, allow_mixer=False, allow_transport=False, allow_sound_select=False)
-    for param, words in {"engine1": "sound design", 46: "sound design", "midi_lfo1": "sound design", "master_fx1": "master bus", "91": "master bus", "mixer_pan": "mixer",
-                         7: "mixer", "tape_play": "transport", 106: "transport", 107: "transport", 102: "selects a sound"}.items():
-        s = Score(tempo=100, notes=[], cc=[{"param": param, "points": [[0, 1]]}], length_beats=1, send_clock=False)
-        assert any(words in p for p in validate(s, cfg)), (param, validate(s, cfg))
-    pedal = Score(tempo=100, notes=[], cc=[{"param": 64, "points": [[0, 1]]}], length_beats=1, send_clock=False)
-    assert validate(pedal, cfg) == [], "the sustain pedal is part of playing"
-    for given in ({"engine2": 3}, {"47": 3}):
-        with pytest.raises(ToolError, match="reserved for the human"):
-            srv.set_parameters(given)
     for given, tool in (({"master_fx1": 3}, "set_master"), ({"70": 3}, "set_master"), ({"mixer_pan": 3}, "set_mixer"), ({"tempo": 3}, "set_tempo")):
         with pytest.raises(ToolError, match=f"use {tool}"):
             srv.set_parameters(given)
-
-
-def test_an_allowed_list_reads_names_and_numbers_alike(home):
-    cfg = _guided(allowed_cc_params=["fx1", "47"])
-    def verdict(param):
-        return validate(Score(tempo=100, notes=[], cc=[{"param": param, "points": [[0, 1]]}], length_beats=1, send_clock=False), cfg)
-    assert verdict("fx1") == verdict(CC["fx1"]) == verdict("engine2") == [] and "allowed list" in verdict("fx2")[0] and "allowed list" in verdict(CC["fx2"])[0]
-    assert "TE documents" in verdict(119)[0]
-
-
-def test_the_session_tempo_holds_for_scores_sweeps_and_set_tempo(home):
-    cfg = _guided(tempo_range=[80, 100])
-    note = [{"start": 0, "duration": 1, "pitch": 60}]
-    assert validate(Score(tempo=90, notes=note), cfg) == [] and any("80 to 100" in p for p in validate(Score(tempo=120, notes=note), cfg))
-    sweep = Score(tempo=90, notes=note, cc=[{"param": "tempo", "points": [[0, 0], [1, 127]]}])
-    assert any("automation of the tempo runs from 40 to 180" in p for p in validate(sweep, cfg))
-    with pytest.raises(ToolError, match="80 to 100"):
-        srv.set_tempo(120)
-    fixed = _guided(tempo=96)
-    assert any("must be 96" in p for p in validate(Score(tempo=97, notes=note), fixed))
-    locked = _guided(allow_tempo_change=False)
-    assert any("reserved for the human" in p for p in validate(sweep, locked))
-    assert any(p.startswith("send_clock: a clock at the score's tempo") for p in validate(Score(tempo=90, notes=note), locked)) and validate(Score(tempo=90, notes=note, send_clock=False), locked) == []
-    assert validate(Score(tempo=96, notes=note), _guided(allow_tempo_change=False, tempo=96)) == [], "the session's own tempo changes nothing"
-
-
-def test_a_score_does_not_reach_past_the_allowed_slots(home):
-    pick = Score(tempo=100, notes=[], cc=[{"param": "slot_select", "channel": 3, "points": [[0, 127]]}], length_beats=1, send_clock=False)
-    assert validate(pick, _guided()) == [] and any("use select_sound" in p for p in validate(pick, _guided(allowed_slots=["synth 1"])))
 
 
 # --------------------------------------------------------------------------- the examples in the guides

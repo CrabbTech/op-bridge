@@ -356,7 +356,7 @@ def test_words_are_spoken_once_and_laid_on_their_beats(home, monkeypatch):
     lines, words = [{"beat": 0, "text": "one two"}, {"seconds": 1.5, "text": "three"}], dict(chords=[["C3", "G3"], ["C3", "G3"], ["A2"]], beats_per_chord=1, tempo=120)
     SP.speak.cache_clear()
     assert srv._tape_for_words(False, None, None, lines, words["chords"], 1, 120, None, None, False, None, None, 1, None) is None and runs == [], "no form, no speech"
-    ready = srv._ready_words(srv._cfg(), None, None, lines, words["chords"], 1, 120, None, None, False, None)
+    ready = srv._ready_words(None, None, lines, words["chords"], 1, 120, None, None, False, None)
     out = srv.speak_through_vocoder(lines=lines, **words)
     assert len(runs) == 2, "two lines, each spoken once"
     x, sr = sf.read(out["speech_wav"], dtype="float32")

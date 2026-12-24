@@ -1,24 +1,11 @@
-"""Command line for humans: run the server, probe the device, set the mode and constraints."""
+"""Command line for humans: run the server, probe the device, set the MIDI channel and the session."""
 from __future__ import annotations
 
 import argparse
 import json
 import sys
 
-from .session import HOME, MODES, Config, Constraints
-
-
-def _constraint_value(key: str, text: str) -> object:
-    """The value typed after key= as the type Constraints.clean expects; "none" or nothing lifts the limit."""
-    if key.startswith("allow_"):
-        return {"true": True, "yes": True, "on": True, "1": True, "false": False, "no": False, "off": False, "0": False}.get(text.lower(), text)
-    if text.lower() in ("", "none"):
-        default = Constraints()
-        return getattr(default, key, None)
-    if key in ("allowed_slots", "allowed_cc_params", "tempo_range", "extra_pitch_classes"):
-        items = [x.strip() for x in text.split(",") if x.strip()]
-        return [int(x) for x in items] if key == "extra_pitch_classes" else items
-    return text
+from .session import HOME, Config
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -28,9 +15,6 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("serve", help="run the MCP server over stdio, for the client that starts it")
 
     st = sub.add_parser("status", help="show config and device presence")
-    m = sub.add_parser("mode", help="set freeform or guided mode"); m.add_argument("mode", choices=MODES)
-    c = sub.add_parser("constraints", help="set or clear constraints (human side; the model can only tighten)")
-    c.add_argument("action", choices=["set", "clear", "show"]); c.add_argument("pairs", nargs="*", help="key=value, e.g. key='D minor' tempo=96 allow_master=false allowed_slots='synth 1,synth 2'; tempo=none lifts one limit")
     ch = sub.add_parser("channel", help="tell the bridge which MIDI channel the Field is set to (1-16)"); ch.add_argument("channel", type=int, choices=range(1, 17), metavar="1-16")
     p = sub.add_parser("probe", help="characterize the connected Field"); p.add_argument("args", nargs="*")
     sub.add_parser("sessions", help="list sessions")
@@ -43,34 +27,16 @@ def main(argv: list[str] | None = None) -> int:
         run()
         return 0
     try:
-        cfg = Config.load(repair=a.cmd == "mode" or a.cmd == "constraints" and a.action == "clear")
+        cfg = Config.load(repair=a.cmd == "channel")
     except ValueError as e:
         print(e, file=sys.stderr); return 2
     if a.cmd == "status":
         from .device import find_midi_output, find_audio_input
-        print(json.dumps({"home": HOME, "mode": cfg.mode, "midi_channel": cfg.midi_channel, "session": cfg.current_session, "constraints": cfg.constraints.__dict__,
+        print(json.dumps({"home": HOME, "midi_channel": cfg.midi_channel, "session": cfg.current_session,
                           "field_midi": find_midi_output(), "field_audio": find_audio_input()}, indent=1))
         return 0
-    if a.cmd == "mode":
-        cfg.mode = a.mode; cfg.save(); print(f"mode: {a.mode}"); return 0
     if a.cmd == "channel":
         cfg.midi_channel = a.channel; cfg.save(); print(f"midi channel: {a.channel}"); return 0
-    if a.cmd == "constraints":
-        if a.action == "clear":
-            cfg.constraints = Constraints(); cfg.save(); print("constraints cleared"); return 0
-        if a.action == "set":
-            for pair in a.pairs:
-                k, _, v = pair.partition("=")
-                try:
-                    setattr(cfg.constraints, k, Constraints.clean(k, _constraint_value(k, v.strip())))
-                except (ValueError, TypeError) as e:
-                    print(f"{pair}: {e}; nothing was changed", file=sys.stderr); return 2
-            try:
-                cfg.constraints.check_together()
-            except ValueError as e:
-                print(f"{e}; nothing was changed", file=sys.stderr); return 2
-            cfg.save()
-        print(json.dumps(cfg.constraints.__dict__, indent=1)); return 0
     if a.cmd == "probe":
         from .probe import main as probe_main
         return probe_main(a.args)

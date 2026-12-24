@@ -84,7 +84,7 @@ def test_a_new_key_in_the_file_counts_at_once_and_one_in_the_environment_never(t
 def test_status_never_calls_network_or_exposes_key(tmp_path, monkeypatch):
     (tmp_path / "secrets.env").write_text("GEMINI_API_KEY=" + "secret-test-marker")
     monkeypatch.setattr(G, "generate", lambda *a: pytest.fail("status must not contact Google"))
-    status = L.status(tmp_path, backend="gemini")
+    status = G.status(tmp_path)
     assert status["configured"] and status["authenticated"] is None
     assert "secret-test-marker" not in json.dumps(status)
 
@@ -162,14 +162,14 @@ def test_provider_errors_redact_headers_and_body_without_retry(tmp_path, monkeyp
     assert len(calls) == 1
 
 
-def test_cloud_silence_skips_upload_without_local_install(tmp_path, monkeypatch):
+def test_silence_skips_the_upload_and_saves_evidence(tmp_path, monkeypatch):
     (tmp_path / "secrets.env").write_text("GEMINI_API_KEY=" + "test-key")
-    monkeypatch.setattr(L, "status", lambda *a: pytest.fail("cloud must not require local installation"))
     monkeypatch.setattr(L, "run_process", lambda *a: pytest.fail("silence must not upload"))
     source = tmp_path / "silence.wav"
     sf.write(source, np.zeros(16000), 16000)
-    result = L.listen(tmp_path, source, tmp_path / "reviews", seconds=1, backend="gemini")
-    assert not result["model_invoked"] and not result["cloud_upload"]
+    result = L.listen(tmp_path, source, tmp_path / "reviews", seconds=1)
+    assert not result["model_invoked"] and not result["cloud_upload"] and result["evidence"]["silent"]
+    assert Path(result["report"]).is_file()
 
 
 def test_cloud_dispatch_and_evidence_are_explicit(tmp_path, monkeypatch):
@@ -182,7 +182,7 @@ def test_cloud_dispatch_and_evidence_are_explicit(tmp_path, monkeypatch):
     monkeypatch.setattr(L, "run_process", run)
     source = tmp_path / "source.wav"
     sf.write(source, .2*np.sin(np.arange(16000)*.1), 16000)
-    result = L.listen(tmp_path, source, tmp_path / "reviews", seconds=1, backend="gemini", model="gemini-3.1-pro-preview")
+    result = L.listen(tmp_path, source, tmp_path / "reviews", seconds=1, model="gemini-3.1-pro-preview")
     assert result["usable"] and result["cloud_upload"] and result["model_invoked"]
     assert seen[0]["max_tokens"] == 2048
     assert result["evidence"]["model_input_subtype"] == "PCM_16"
@@ -191,7 +191,7 @@ def test_cloud_dispatch_and_evidence_are_explicit(tmp_path, monkeypatch):
 
 def test_a_sound_is_asked_about_blind_and_the_answer_comes_back_parsed(tmp_path, monkeypatch, recording):
     google = Google(monkeypatch, json.dumps(HEARD))
-    result = L.listen(tmp_path, recording, tmp_path / "reviews", seconds=2, backend="gemini", model="gemini-3.8-flash", system=H.SOUND.system, schema=H.SOUND.schema)
+    result = L.listen(tmp_path, recording, tmp_path / "reviews", seconds=2, model="gemini-3.8-flash", system=H.SOUND.system, schema=H.SOUND.schema)
     request, = google.sent
     body = json.loads(request.data)
     assert body["systemInstruction"] == {"parts": [{"text": H.SOUND.system}]}
@@ -217,7 +217,7 @@ def test_an_answer_that_comes_in_pieces_is_put_together_as_it_was():
     (json.dumps({**HEARD, "registers": {**HEARD["registers"], "high": True}}), "registers.high"), (json.dumps({**HEARD, "name": "big bottom"}), "'name'")])
 def test_an_answer_of_another_shape_is_kept_as_it_came_and_not_used(tmp_path, monkeypatch, recording, text, says):
     google = Google(monkeypatch, text)
-    result = L.listen(tmp_path, recording, tmp_path / "reviews", seconds=2, backend="gemini", schema=H.SOUND.schema)
+    result = L.listen(tmp_path, recording, tmp_path / "reviews", seconds=2, schema=H.SOUND.schema)
     assert not result["usable"] and result["answer"] is None and result["observations"] == text[:20_000] and says in result["assessment"], result["assessment"]
     assert len(google.sent) == 1 and result["estimated_cost"]["usd"] > 0, "it is neither mended nor asked for again, and it is paid for"
 
@@ -225,7 +225,7 @@ def test_an_answer_of_another_shape_is_kept_as_it_came_and_not_used(tmp_path, mo
 def test_silence_has_no_answer_and_is_not_sent(tmp_path, monkeypatch, recording):
     google = Google(monkeypatch, json.dumps(HEARD))
     sf.write(recording, np.zeros(32000), 16000)
-    result = L.listen(tmp_path, recording, tmp_path / "reviews", seconds=2, backend="gemini", schema=H.SOUND.schema)
+    result = L.listen(tmp_path, recording, tmp_path / "reviews", seconds=2, schema=H.SOUND.schema)
     assert not google.sent and result["answer"] is None and not result["usable"] and "silent" in result["observations"]
 
 
@@ -269,15 +269,13 @@ def test_pcm_conversion_preserves_source_measurements_and_avoids_clipping(tmp_pa
     assert np.max(np.abs(sf.read(dest)[0])) < 1
 
 
-def test_defaults_never_upload_and_invalid_routing_is_rejected():
-    assert L.validate_options(0, 15, "Describe", None, 60) == (256, None)
+def test_the_default_model_is_named_and_invalid_options_are_rejected():
+    assert L.validate_options(0, 15, "Describe", None, 60) == (2048, G.DEFAULT_MODEL)
     with pytest.raises(ValueError):
-        L.validate_options(0, 15, "Describe", None, 60, model="gemini-3.8-flash")
+        L.validate_options(0, 15, "Describe", None, 60, "arbitrary-url")
     with pytest.raises(ValueError):
-        L.validate_options(0, 15, "Describe", None, 60, "gemini", "arbitrary-url")
-    with pytest.raises(ValueError):
-        L.validate_options(0, 15, "Describe", 5000, 60, "gemini")
-    assert L.validate_options(0, 15, "Describe", None, 60, "gemini", schema=H.KIT.schema)[0] == 4096, "JSON that is cut short is lost"
+        L.validate_options(0, 15, "Describe", 5000, 60)
+    assert L.validate_options(0, 15, "Describe", None, 60, schema=H.KIT.schema)[0] == 4096, "JSON that is cut short is lost"
 
 
 def test_a_saved_key_is_found_when_it_is_used_and_reaches_no_other_program(tmp_path):

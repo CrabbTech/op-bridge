@@ -20,7 +20,6 @@ from PIL import Image as PILImage
 
 from op_bridge import server as srv, session
 from op_bridge.player import TakeResult
-from op_bridge.score import Automation, Note, Score, validate
 from op_bridge.session import Config, read_state, session_dir
 from tests.virtual_field import VirtualField, connect, preset, shelve
 
@@ -93,7 +92,7 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
     async with Client(srv._server) as c:
         res = await c.list_tools()
         tools = {t.name: t for t in res.tools}
-        assert len(tools) == 58 and "hear_take" in tools
+        assert len(tools) == 57 and "hear_take" in tools
         assert res.ttl_ms == 3_600_000 and res.cache_scope == "public", "the tool list never changes while the server runs"
         assert all(t.title for t in res.tools) and tools["record_to_tape"].title == "Record to tape"
         play = tools["play"].input_schema
@@ -124,7 +123,7 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
 # Many clients send the whole tool list to the model with every request, so its size is paid for in every conversation.
 # The count is the one a client can make: each tool as it comes over the wire, as JSON. When this fails, the list has grown:
 # move how-to and history from a description into the guide it names, or raise the budget on purpose.
-TOOL_LIST_BUDGET = 74_500       # characters; about 4 to a token
+TOOL_LIST_BUDGET = 73_000       # characters; about 4 to a token
 DESCRIPTION_LIMIT = 1_200       # of one tool: what it does, what it takes and what comes back. The rest is a guide's
 
 
@@ -154,7 +153,7 @@ def test_an_output_schema_stays_only_when_it_names_a_field():
 async def test_a_tool_without_a_published_schema_still_answers_with_structured_content(home):
     async with Client(srv._server) as c:
         assert _data(await c.call_tool("list_sessions", {})) == {"result": []}
-        assert _data(await c.call_tool("get_status", {}))["mode"] == "freeform"
+        assert _data(await c.call_tool("get_status", {}))["session"] == "default"
         assert isinstance(_data(await c.call_tool("job_status", {}))["jobs"], list)
 
 
@@ -362,23 +361,11 @@ async def test_master_effect_form_remembers_the_answer(home, field_log):
 
 # --------------------------------------------------------------------------- guards the review found open
 
-def test_guided_mode_gaps_are_closed(home):
-    cfg = Config.load(); cfg.mode = "guided"; cfg.constraints.allow_sound_select = False; cfg.constraints.allow_transport = False; cfg.save()
+def test_controls_that_have_their_own_tool_are_sent_there(home):
     with pytest.raises(ToolError, match="select_sound"):
         srv.set_parameters({"slot_select": 3})
     with pytest.raises(ToolError, match="set_tempo"):
         srv.set_parameters({"tempo": 60})
-    score = Score(tempo=100, notes=[Note(start=0, duration=1, pitch="C4")], cc=[Automation(param="slot_select", points=[[0, 3]])], send_clock=False)
-    assert any("selects a sound" in p for p in validate(score, cfg))
-    out = srv.compile_drum_pattern(BEAT)
-    assert out["problems"] == [] and out["score"]["send_clock"] is False, "transport is the human's: the clock is dropped and the beat still plays"
-    with pytest.raises(ToolError, match="list of strings"):
-        srv.set_constraints({"allowed_slots": "synth 1"})
-    with pytest.raises(ToolError, match="takes numbers"):
-        srv.set_constraints({"tempo": "fast"})
-    with pytest.raises(ToolError, match="true or false"):
-        srv.set_constraints({"allow_master": "no"})
-    assert Config.load().constraints.tempo is None and Config.load().constraints.allowed_slots is None
 
 
 def test_ids_stay_where_they_belong(home):

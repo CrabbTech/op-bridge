@@ -15,7 +15,7 @@ from scipy.signal import correlate
 from op_bridge import analysis as an, server as srv, session
 from op_bridge.device import CC, Field
 from op_bridge.score import Score
-from op_bridge.session import Config, Constraints, read_state
+from op_bridge.session import Config, read_state
 from tests.conftest import needs_field
 from tests.virtual_field import LATENCY, SR, VirtualField, connect
 
@@ -283,16 +283,11 @@ def test_a_part_that_does_not_fit_on_the_tape_is_refused(home, monkeypatch):
     f = _field(monkeypatch)
     out = srv.record_to_tape(LINE, bar=120)
     assert not out["recorded"] and "the tape at 360 s" in out["problems"][0] and _transport(f) == []
-    Config(mode="guided", constraints=Constraints(allow_tempo_change=False)).save()
-    out = srv.record_to_tape({**LINE, "tempo": 100, "send_clock": False})
-    assert not out["recorded"] and "write it at 80, or ask them to change it" in out["problems"][0] and _transport(f) == [], "it would not follow the bars of the tape"
 
 
-@pytest.mark.parametrize("why, kw, guided", [("1.7.3", {"firmware": "1.7.3"}, None), ("sends no MIDI clock", {"clock_bpm": None}, None), ("transport is reserved", {}, {"allow_transport": False})])
-def test_where_the_bridge_cannot_record_the_human_arms_the_tape(home, monkeypatch, why, kw, guided):
+@pytest.mark.parametrize("why, kw", [("1.7.3", {"firmware": "1.7.3"}), ("sends no MIDI clock", {"clock_bpm": None})])
+def test_where_the_bridge_cannot_record_the_human_arms_the_tape(home, monkeypatch, why, kw):
     f = _field(monkeypatch, **kw)
-    if guided:
-        Config(mode="guided", constraints=Constraints(**guided)).save()
     out = srv.record_to_tape({**LINE, "send_clock": False}, bar=4)
     assert out["recorded"] and why in out["armed_by_hand"] and "not at bar 4" in out["armed_by_hand"] and "on_tape" not in out
     assert _transport(f) == [STOP] and CC["tempo"] not in [n for n, _ in f.ccs()], "nothing that would cancel the arm"
@@ -398,9 +393,7 @@ async def test_nobody_is_asked_for_a_take_that_cannot_go_ahead(home, monkeypatch
         busy = await c.call_tool("stream_to_tape", {"wav_path": wav})
         srv._device_lock.release()
         assert busy.is_error and "the Field is busy" in busy.content[0].text
-        Config(mode="guided", constraints=Constraints(allow_tempo_change=False)).save()
-        out = (await c.call_tool("play_drums", {"pattern": {**BEAT, "tempo": 100}, "to_tape": True, "track": 2})).structured_content
-        assert "write it at 80, or ask them to change it" in out["problems"][0] and asked == []
+        assert asked == []
 
 
 # --------------------------------------------------------------------------- the real tape

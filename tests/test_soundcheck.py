@@ -211,23 +211,17 @@ def test_a_kit_is_listened_to_once(home, monkeypatch):
     assert notes == 24 and other["drum 2"]["sound"] == "bells" and other["drum 2"]["roles"] != first["drum 2"]["roles"]
 
 
-def test_without_names_it_goes_to_every_slot_that_is_not_the_humans(home, monkeypatch):
+def test_without_names_it_goes_to_every_slot(home, monkeypatch):
     field = connect(monkeypatch, srv, VirtualField(patches={2: ORGAN}, slots={"drum 1": preset("drum", "cherry")}))
     job = srv.soundcheck()
     assert job["expected_seconds"] == 5 + 16 * 0.5 + 8 * 23 + 8 * 28 and srv.cancel_job(job["job_id"])
     while srv.job_status(job["job_id"])["status"] == "running":
         time.sleep(0.01)
-    for allowed in (["synth 2", "drum 1"], ["synth 2"]):
-        session.Config(mode="guided", constraints=session.Constraints(allowed_slots=allowed)).save()
-        assert list(_auditioned(field, None)[0]) == allowed
+    assert list(_auditioned(field, ["synth 2", "drum 1"])[0]) == ["synth 2", "drum 1"]
     srv.select_sound("synth", 2)
     before = len(field.log)
-    _auditioned(field, None, again=True)
+    _auditioned(field, ["synth 2"], again=True)
     assert {m.program for _, m in field.log[before:] if getattr(m, "type", None) == "program_change"} == {1}, "nor does it load another one for a moment"
-    for slots, constraints, why in ((["synth 1"], {"allowed_slots": ["synth 2"]}, "not in allowed_slots"), (["drum"], {"allowed_slots": ["synth 2"]}, "none of these"), (None, {"allow_sound_select": False}, "Choose from sounds")):
-        session.Config(mode="guided", constraints=session.Constraints(**constraints)).save()
-        with pytest.raises(ToolError, match=why):
-            srv.soundcheck(slots)
 
 
 def test_a_silent_sound_is_named_and_the_others_are_checked(home, monkeypatch):

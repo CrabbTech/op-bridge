@@ -7,9 +7,8 @@ from typing import Annotated, Any
 
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
-from .device import CC, cc_number, cc_value_to_tempo
-from .notes import midi_to_name, pitch_to_midi
-from .session import Config, allowed_pitch_classes
+from .device import cc_number, cc_value_to_tempo
+from .notes import pitch_to_midi
 
 Point = Annotated[list[float], Field(min_length=2, max_length=2)]       # [beat, value]
 
@@ -215,17 +214,18 @@ def max_polyphony(score: Score) -> int:
     return best
 
 
-def validate(score: Score, cfg: Config, percussion: bool = False) -> list[str]:
-    """Return a list of problems (empty = ok). Enforces device limits always and constraints in guided mode. `percussion`
-    is for a score that plays a drum kit, whose keys are in no key."""
+VOICES = 8                      # the Field steals voices above this many
+LONGEST_TAKE = 600              # seconds
+
+
+def validate(score: Score) -> list[str]:
+    """Return a list of problems (empty = ok): what the Field cannot play."""
     problems: list[str] = []
-    cons = cfg.constraints
     poly = max_polyphony(score)
-    limit = cons.max_polyphony if cfg.guided() else 8
-    if poly > limit:
-        problems.append(f"{poly} simultaneous notes; the Field steals voices above {limit}")
-    if score.seconds() > (cons.max_take_seconds if cfg.guided() else 600):
-        problems.append(f"take is {score.seconds():.0f} s, longer than allowed")
+    if poly > VOICES:
+        problems.append(f"{poly} simultaneous notes; the Field steals voices above {VOICES}")
+    if score.seconds() > LONGEST_TAKE:
+        problems.append(f"take is {score.seconds():.0f} s, longer than the {LONGEST_TAKE} s a take can be")
     for n in score.notes:
         try:
             m = n.midi
@@ -246,11 +246,9 @@ def validate(score: Score, cfg: Config, percussion: bool = False) -> list[str]:
     for s in score.sustain:
         if s.end <= s.start:
             problems.append(f"the sustain pedal goes down at beat {s.start:g} and up at {s.end:g}: the end must come after the start")
-    refusal = clock_refusal(score, cfg) if score.send_clock else None
+    refusal = clock_refusal(score) if score.send_clock else None
     if refusal:
         problems.append(f"send_clock: {refusal}; set send_clock to false")
-    if cfg.guided():
-        problems += _guided_problems(score, cfg, percussion)
     return list(dict.fromkeys(problems))
 
 
@@ -266,74 +264,13 @@ def _lane_problems(what: str, points: list[list[float]], lo: int, hi: int) -> li
     return out
 
 
-def clock_refusal(score: Score, cfg: Config) -> str | None:
+def clock_refusal(score: Score) -> str | None:
     """Why a score may not go out with the MIDI clock, which sets how fast the Field runs, or None: the Field cannot run at its
-    tempo, or guided mode keeps transport or the tempo for the human."""
+    tempo."""
     low, high = cc_value_to_tempo(0), cc_value_to_tempo(127)
     if not low <= score.tempo <= high:
         return f"the Field's own tempo goes from {low:g} to {high:g} BPM, so it cannot follow a clock at {score.tempo:g}"
-    cons = cfg.constraints
-    if not cfg.guided():
-        return None
-    if not cons.allow_transport:
-        return "the MIDI clock is transport, reserved for the human"
-    if not cons.allow_tempo_change and (cons.tempo is None or abs(score.tempo - cons.tempo) > 0.01):
-        return "a clock at the score's tempo changes how fast the Field runs, and tempo change is reserved for the human (only the session's fixed tempo is allowed)"
     return None
-
-
-def key_problem(notes: list[int], cfg: Config) -> str | None:
-    """Which of these MIDI notes guided mode does not allow because they are outside the session's key, or None."""
-    cons = cfg.constraints
-    if not cfg.guided() or not cons.key:
-        return None
-    allowed = allowed_pitch_classes(cons.key) | set(cons.extra_pitch_classes)
-    bad = [midi_to_name(m) for m in sorted(set(notes)) if m % 12 not in allowed]
-    return f"notes outside {cons.key}: {', '.join(bad)}" if bad else None
-
-
-def tempo_problem(bpm: float, cfg: Config) -> str | None:
-    """Why guided mode does not allow a tempo, or None: the session's fixed tempo first, then its range."""
-    cons = cfg.constraints
-    if not cfg.guided():
-        return None
-    if cons.tempo is not None and abs(bpm - cons.tempo) > 0.01:
-        return f"tempo must be {cons.tempo:g} in this session"
-    if cons.tempo_range is not None and not cons.tempo_range[0] <= bpm <= cons.tempo_range[1]:
-        return f"tempo must be within {cons.tempo_range[0]:g} to {cons.tempo_range[1]:g} in this session"
-    return None
-
-
-def _guided_problems(score: Score, cfg: Config, percussion: bool) -> list[str]:
-    """What the session's constraints do not allow in a score."""
-    problems: list[str] = []
-    cons = cfg.constraints
-    wrong_tempo = tempo_problem(score.tempo, cfg)
-    if wrong_tempo:
-        problems.append(wrong_tempo)
-    if not percussion:
-        try:
-            outside = key_problem([n.midi for n in score.notes], cfg)
-        except ValueError:
-            outside = None      # an unreadable pitch is already reported
-        if outside:
-            problems.append(outside)
-    for a in score.cc:
-        try:
-            refusal = cc_refusal(a.param, cfg)
-        except ValueError:
-            continue        # already reported
-        if refusal:
-            problems.append(f"automation of {a.param} {refusal}")
-        elif a.cc_number() == CC["tempo"]:
-            if not cons.allow_tempo_change:
-                problems.append("automation of the tempo is reserved for the human (constraint allow_tempo_change=false)")
-            else:
-                bpms = [cc_value_to_tempo(int(round(v))) for _, v in a.points]
-                wrong = next(filter(None, (tempo_problem(b, cfg) for b in bpms)), None)
-                if wrong:
-                    problems.append(f"automation of the tempo runs from {min(bpms):g} to {max(bpms):g} BPM: {wrong}")
-    return problems
 
 
 _CC_GROUPS: dict[str, set[int]] = {
@@ -344,38 +281,13 @@ _CC_GROUPS: dict[str, set[int]] = {
     "transport": {*range(78, 89), 104, 105, 106, 107},              # record level, octave, tempo, metronome, tape, tape recording
     "playing": {64, 123},                                           # sustain pedal, all notes off: part of playing notes
 }
-_RESERVED = {"sound_design": "is sound design", "sound_select": "selects a sound", "master": "touches the master bus",
-             "mixer": "touches the mixer", "transport": "touches transport"}
 
 
 def cc_group(param: int | str) -> str:
-    """Which guided-mode permission a CC falls under, by name or number alike: sound_design, sound_select, master, mixer,
-    transport, playing (always allowed) or unknown (a number TE does not document for the Field)."""
+    """What a CC belongs to, by name or number alike: sound_design, sound_select, master, mixer, transport, playing, or unknown
+    (a number TE does not document for the Field). set_parameters sends each kind to the tool that is for it."""
     number = cc_number(param)
     return next((group for group, numbers in _CC_GROUPS.items() if number in numbers), "unknown")
-
-
-def cc_refusal(param: int | str, cfg: Config) -> str | None:
-    """Why guided mode does not allow the model to send a CC, worded to follow the parameter's name; None when it does."""
-    if not cfg.guided():
-        return None
-    cons, number, group = cfg.constraints, cc_number(param), cc_group(param)
-    if group == "unknown":
-        return "is not a CC TE documents for the Field, so guided mode does not send it"
-    if group in _RESERVED and not getattr(cons, f"allow_{group}"):
-        return f"{_RESERVED[group]}, reserved for the human (constraint allow_{group}=false)"
-    if group == "sound_select" and cons.allowed_slots is not None:
-        return f"selects a sound without a look at allowed_slots {cons.allowed_slots}: use select_sound"
-    if cons.allowed_cc_params is not None and group != "playing":
-        allowed = set()
-        for name in cons.allowed_cc_params:
-            try:
-                allowed.add(cc_number(name))
-            except ValueError:
-                pass            # a name the bridge does not know allows nothing
-        if number not in allowed:
-            return f"is not in the allowed list {cons.allowed_cc_params}"
-    return None
 
 
 SCORE_GUIDE = """Score format (JSON). Times are in beats; beat 0 is the first beat.

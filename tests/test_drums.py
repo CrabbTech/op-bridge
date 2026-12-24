@@ -7,7 +7,6 @@ import pytest
 from op_bridge import drums as D, kits as K
 from op_bridge.notes import field_key_name
 from op_bridge.score import Score, compile_events, validate
-from op_bridge.session import Config
 
 KIT_JSON = os.path.join(os.path.dirname(__file__), "fixtures", "kit1-owner-labels.json")
 FIELD_KITS = os.path.expanduser("~/Music/op-bridge/field-backup/2026-09-26-disk/drum/user")
@@ -58,8 +57,8 @@ def test_book_intro_compiles_to_the_expected_beats_and_events():
     assert sorted(ons) == sorted(expected)                                        # exactly those note_ons
     # simultaneous hits share a time to the microsecond; nothing else is a note_on
     assert {t for t, _, _ in ons} == {round(k * 0.5 * spb, 6) for k in range(8)}
-    # and the score passes the device validator in a free session
-    assert validate(score, Config()) == []
+    # and the score passes the device validator
+    assert validate(score) == []
 
 
 def test_parse_gives_a_validated_document():

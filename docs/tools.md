@@ -1,6 +1,6 @@
 # Tools and capabilities
 
-op-bridge exposes **58 MCP tools**, four resource templates (`opbridge://guide/{topic}`, the same
+op-bridge exposes **57 MCP tools**, four resource templates (`opbridge://guide/{topic}`, the same
 text as `get_guide`, and `opbridge://takes/{id}.json`, `.png` and `.wav`: a take's record, spectrogram
 and audio) and one prompt (`make_a_track`). Every client sees the same surface. The server carries
 its own instructions, so a new session needs no preamble: the model starts with
@@ -16,7 +16,7 @@ The authoritative descriptions are the docstrings in [`src/op_bridge/server.py`]
 this page summarises them.
 
 Many clients send the whole tool list to the model with every request, so its size is kept under a budget
-(74,500 characters, about 18,500 tokens; `tests/test_mcp_protocol.py` fails when the list outgrows it). A
+(73,000 characters, about 18,250 tokens; `tests/test_mcp_protocol.py` fails when the list outgrows it). A
 description says what a tool does, what it takes and what comes back, in 1,200 characters at most. How to use it
 well and what was measured on the way are in the guide the description names. A tool publishes an output schema
 only when the schema names a field of the result; the results themselves are structured either way.
@@ -47,8 +47,7 @@ only when the schema names a field of the result; the results themselves are str
   that the human also arms the recording, and the first note starts it.
 - **A listening model** (optional): once you have saved a Google key, Gemini hears the soundcheck of every sound that is new and says
   what it resembles, what it suits and what each drum key is. On request it also judges a mix by what it is meant to do. Its words stand beside the
-  measurements, and only once the model has passed a test on your own sounds. A local Qwen2-Audio answers questions
-  offline. See [listening.md](listening.md).
+  measurements, and only once the model has passed a test on your own sounds. See [listening.md](listening.md).
 - **Sampler**: turn any WAV, or a region cut from a recorded take (`sample_from_take`), into a
   synth sampler preset (`author_sampler_preset`, 6 s, positions on the Field's fixed 6 s timeline):
   play a sound, record it, cut it, load it as an instrument.
@@ -88,9 +87,6 @@ only when the schema names a field of the result; the results themselves are str
   gives, `cancel_job` stops it and releases the notes, and other device calls are refused as busy
   meanwhile. A call the client waits for stops the same way when the client cancels it. `wait=false` forces a job, `wait=true` insists on waiting. The threshold is
   `OP_BRIDGE_SYNC_LIMIT` (seconds, default 25).
-- **Two modes**: `freeform` (every tool) and `guided` (the human owns settings and sets
-  constraints: key, tempo, polyphony, allowed slots, which parameter groups the model may touch).
-  The model can only tighten constraints; the human loosens them with the CLI ([setup.md](setup.md#modes-and-constraints)).
 
 ## Tool reference
 
@@ -101,17 +97,16 @@ key presses from `human_steps`, and stops if they decline; in any other client t
 before and the model relays `human_steps`.
 
 <details open>
-<summary><b>Status, knowledge and session</b> (10)</summary>
+<summary><b>Status, knowledge and session</b> (9)</summary>
 
 | Tool | What it does |
 |---|---|
-| `get_status` | Connection state, the Field's firmware and, while it sends clock, its tempo, USB audio layout, mode and constraints, what the bridge last set, running jobs, session contents, how much is known about the sounds, and listener status. Called first. |
+| `get_status` | Connection state, the Field's firmware and, while it sends clock, its tempo, USB audio layout, what the bridge last set, running jobs, session contents, how much is known about the sounds, and listener status. Called first. |
 | `get_guide` | Reference text by topic (see [below](#guides-the-model-reads)); the two long ones come as contents, then by section. |
 | `search_manual` | Searches TE's user guide for a phrase, or for pages with all its words, with page numbers, if you added a local copy ([docs/reference](reference/README.md)); otherwise says how to add it. |
 | `human_steps` | Exact key presses for what only the human can do: select a tape track, USB audio mode, MIDI settings, sampling, sequencer setup, effect toggle, load a factory preset, and more. |
 | `list_engines` | Synth engines, FX and LFOs with what each of the four encoders does, the sounds of the library by engine, and the effects and LFOs a new sound can have. |
 | `list_sessions` / `use_session` | List sessions on disk; switch to or create one. |
-| `set_constraints` | Tighten the guided-mode constraints. Never loosens them. |
 | `set_device_state` | Tell the bridge what the human changed by hand: mode, slot, master effect type, or the tempo when `get_status` could not read it. |
 | `detect_mode` | Device. Guess synth vs drum mode by ear from two adjacent keys; reported as a guess with its evidence. |
 
@@ -147,7 +142,7 @@ before and the model relays `human_steps`.
 
 | Tool | What it does |
 |---|---|
-| `validate_score` | Check a score's format, then the Field's limits and the session constraints, without playing it. |
+| `validate_score` | Check a score's format, then the Field's limits, without playing it. |
 | `play` | Device, job. Play a score on the loaded sound; with `record=true` capture, analyse and save the take. |
 | `record_to_tape` | Device, job, asks. Record a part on the selected tape track from a given bar, in time with the tape, and check that it is there. |
 | `panic` | Device. Stops whatever plays, a take or a background job too, then all notes off, pedal up and pitch bend centred on every channel. |
@@ -164,7 +159,7 @@ before and the model relays `human_steps`.
 | `hear_take` | An excerpt of a take's audio as an MCP audio block for clients and models that take audio input: a mono MP3 at 64 kbit/s, about 13 s at most, which is what fits in one answer in Claude (150,000 characters), with a line of text that says which part it is and where to go on. `format="wav"` sends 16-bit WAV with the channels apart, 30 s at most and about 25 times the size; the whole file, up to 100 MB or almost five minutes, is the resource `opbridge://takes/{id}.wav`. |
 | `measure_take` | Band levels, pitch track from E1 up with the vibrato of the longest note, harmonic levels, periodic movement, onsets, for a take, audition, seed, sample cut or backup stem by id. |
 | `speech_intelligibility` | STOI (0-1) of a vocoder or vocal take against the speech that was sent. |
-| `listen_to_take` | Job. Ask an audio model about 1-30 s of a saved take, seed, sample cut or backup stem, or with `intent` whether a mix does what it should. Local by default; Google only with `backend="gemini"`. |
+| `listen_to_take` | Job. Ask an audio model about 1-30 s of a saved take, seed, sample cut or backup stem, or with `intent` whether a mix does what it should. Sends that stretch to Google with your saved key. |
 
 </details>
 

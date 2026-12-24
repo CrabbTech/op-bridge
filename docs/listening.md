@@ -14,7 +14,6 @@ The model cannot hear. op-bridge gives it evidence about what the Field really p
 - [Spectrograms](#spectrograms)
 - [Google's models](#googles-models)
 - [What their words are worth](#what-their-words-are-worth)
-- [Optional local listener](#optional-local-listener)
 
 ## Measurements on every take
 
@@ -116,8 +115,8 @@ is kept nowhere else. `get_status` says under `listeners` whether there is one, 
 
 ```python
 soundcheck()                                                    # what every sound is like, what the drum keys are
-listen_to_take(id, backend="gemini", intent="the new bass carries the chords and leaves the kick free")
-listen_to_take(id, backend="gemini", question="What happens in the last four seconds?")
+listen_to_take(id, intent="the new bass carries the chords and leaves the kick free")
+listen_to_take(id, question="What happens in the last four seconds?")
 ```
 
 - **A sound**: once a key is saved, every sound that no model has described yet goes to Gemini with its soundcheck; `hear=true` asks
@@ -169,31 +168,6 @@ Six of Google's models were tried on the same recordings that day. What came out
 A sound is shown with its opinion only when the model also got at least half of the questions right that the measurements answer
 too. That sorts out a model that heard next to nothing; how well it hears is for your ears to say. Its names for the keys of a kit count only when they lie on keys as dark or as bright as such drums usually are,
 better than when all are moved by a key: else it may have lost count. In all 15 answers of four models that day they did.
-
-## Optional local listener
-
-`listen_to_take` asks Qwen2-Audio on this Mac when no backend is named. With `uv` and the Hugging Face `hf` CLI installed, on
-Apple Silicon, run this from the checkout:
-
-```sh
-python3 adapters/qwen_audio/setup.py
-```
-
-This installs the pinned 4-bit `mlx-community/Qwen2-Audio-7B-Instruct-4bit` checkpoint and an isolated
-Python 3.11/MLX runtime under `~/Music/op-bridge/listener` (or `OP_BRIDGE_LISTENER_HOME`). The model
-files occupy about 6.6 GB. The bridge's Python dependencies do not change. Setup records model
-revision, package versions and file hashes in `runtime.json`; it can be rerun at the same pins.
-
-Inference runs offline, never downloads a model, runs one model process at a time and releases the memory after each
-request. `id` may be a take, seed or audition id or an absolute WAV path; a job is returned at once, `job_status` has the
-result and `cancel_job` stops it.
-
-The adapter includes a scoped correction for its pinned MLX-Audio revision: reference Whisper/Slaney
-features and valid audio lengths replace the port's HTK features and fixed padded-token count.
-[`adapters/qwen_audio/test_frontend.py`](../adapters/qwen_audio/test_frontend.py) checks the features
-and attention equivalence in the isolated runtime. On the real Field it told broad timbres apart with a neutral question, and
-invented instruments in layered audio; long questions and lists of possible sounds made that worse. It answers in plain words
-only, so it takes neither `hear` nor `intent`.
 
 ## What the listeners are not
 

@@ -5,7 +5,6 @@
 - [Settings on the Field](#settings-on-the-field)
 - [Connect a client](#connect-a-client): [Claude Desktop](#claude-desktop) ·
   [Claude Code](#claude-code) · [Codex CLI](#codex-cli)
-- [Modes and constraints](#modes-and-constraints)
 - [Command line](#command-line)
 - [Secrets](#secrets)
 - [Files](#files)
@@ -55,7 +54,7 @@ The model can ask for any of these with `human_steps("midi_settings")` or
 
 ## Connect a client
 
-Every client sees the same 58 tools and the same guides (a client that can show forms, MCP
+Every client sees the same 57 tools and the same guides (a client that can show forms, MCP
 elicitation, is also asked for the hand steps directly); the server carries its own instructions
 (`get_guide("quickstart")`, then `get_status`), so a new session needs no preamble beyond what you
 want made.
@@ -110,51 +109,22 @@ args = ["--directory", "/ABSOLUTE/PATH/op-bridge", "run", "op-bridge", "serve"]
 (or `codex mcp add op-bridge -- uv --directory /ABSOLUTE/PATH/op-bridge run op-bridge serve` on
 versions that have `codex mcp`). Any other stdio MCP client takes the same command and arguments.
 
-## Modes and constraints
-
-Two modes:
-
-- **freeform**: every tool is available.
-- **guided**: the human owns the settings and sets constraints, which the tools enforce: key
-  (the notes of scores, arrangements, chords and endless melodies must belong to it), tempo or tempo
-  range, maximum polyphony, maximum take length, allowed slots, and which groups the model may touch
-  (sound select, sound design, master, mixer, transport, tempo change, CC parameters in scores), plus
-  free-text notes. Drums are in no key, so the key leaves out drum patterns and what is played on a kit
-  that the bridge loaded itself; that the model says the Field is in drum mode is not enough. Auditions,
-  soundchecks and sound searches play their own test notes, which the key and the polyphony limit do not apply to.
-
-The model can only tighten constraints (`set_constraints`); the human loosens them from the CLI:
-
-```bash
-uv run op-bridge mode guided
-uv run op-bridge constraints set key="D minor" tempo=96 allow_master=false allowed_slots="synth 1,synth 3,drum 2"
-uv run op-bridge constraints show
-uv run op-bridge constraints clear
-uv run op-bridge mode freeform
-```
-
-A refused call comes back to the model as a readable tool error naming the constraint, for example
-`PermissionError: guided mode: master is reserved for the human (constraint allow_master=false)`.
-
-If the settings file cannot be read, or holds a value no setting takes, the bridge sends nothing to the
-Field, because falling back to the defaults would lift your limits; only `panic` still works. Correct the
-file, or run `uv run op-bridge mode guided` (or `freeform`): it names what was wrong, starts without it, and
-keeps the damaged file beside the new one. `uv run op-bridge constraints clear` repairs it as well and keeps
-the mode the file names; where that is lost, the mode is guided.
-
 ## Command line
 
 | Command | What it does |
 |---|---|
 | `op-bridge serve` | Run the MCP server over stdio, for the client that starts it. |
 | `op-bridge status` | Configuration and whether the Field is visible. |
-| `op-bridge mode freeform\|guided` | Set the mode. |
-| `op-bridge constraints set\|clear\|show [key=value ...]` | Human-side constraints. |
 | `op-bridge channel N` | Tell the bridge which MIDI channel the Field is set to. |
 | `op-bridge probe` | Characterize the connected Field. |
 | `op-bridge sessions` / `op-bridge use NAME` | List sessions; switch session. |
 
 Run them with `uv run` from the checkout.
+
+If the settings file (`config.json`) cannot be read, or holds a value no setting takes, the bridge sends nothing to the
+Field, because the defaults may send on another MIDI channel than the Field listens on, and it ignores those notes
+without a word; only `panic` still works. Correct the file, or run `uv run op-bridge channel N`: it names what was
+wrong, starts without it, and keeps the damaged file beside the new one.
 
 ## Secrets
 
@@ -171,8 +141,8 @@ elsewhere). Type only the name after it and the key when it asks: it takes no ot
 the wrong place is refused. The bridge reads a key from this file at the moment it uses it, and from nowhere else, so a new key
 needs no restart, and no other program the bridge starts gets to see it. `.gitignore` also excludes `secrets.env` and `*.env`.
 
-The key is not required. Without it, random sounds are picked by rules from what was measured, and listening uses the
-local model (or nothing, if it is not installed).
+The key is not required. Without it, random sounds are picked by rules from what was measured, and no model listens:
+`listen_to_take` says that it needs the key.
 
 ## Files
 
@@ -180,7 +150,7 @@ Everything the bridge records lives under `~/Music/op-bridge` (override with `OP
 
 | Path | Contents |
 |---|---|
-| `config.json` | Mode, constraints, MIDI channel, latency, current session. |
+| `config.json` | MIDI channel, latency, current session. |
 | `device-state.json` | What the bridge last set on the Field (mode, slots, tempo, master effect), with timestamps. |
 | `sessions/<name>/takes/` | Every take and audition: `<id>.wav`, `<id>.json` (score and analysis), `<id>.png` (spectrogram). |
 | `sessions/<name>/seeds/` | Captured seeds. |
@@ -204,4 +174,3 @@ Everything the bridge records lives under `~/Music/op-bridge` (override with `OP
 |---|---|---|
 | `OP_BRIDGE_HOME` | `~/Music/op-bridge` | Where config, sessions and backups live. Tests point it at a temp dir. |
 | `OP_BRIDGE_SYNC_LIMIT` | `25` | Seconds a tool call may take before the work becomes a background job. |
-| `OP_BRIDGE_LISTENER_HOME` | `$OP_BRIDGE_HOME/listener` | Where the optional local audio model is installed. |

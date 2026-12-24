@@ -1,8 +1,8 @@
-"""Configuration, modes, constraints and on-disk sessions.
+"""Configuration and on-disk sessions.
 
 Everything lives under OP_BRIDGE_HOME (default ~/Music/op-bridge):
 
-    config.json                 mode, constraints, midi channel, latency
+    config.json                 midi channel, latency, current session
     sessions/<name>/takes/      recorded takes: <id>.wav (live pair), <id>.json (score + analysis)
     sessions/<name>/seeds/      captured seeds: <id>.json, <id>.wav
     sessions/<name>/samples/    regions cut from takes by sample_from_take: <name>.wav (listed in get_status)
@@ -24,10 +24,8 @@ import sys
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field, asdict
+from dataclasses import dataclass, asdict
 from typing import Any
-
-from .notes import pitch_class
 
 try:
     import fcntl
@@ -35,8 +33,6 @@ except ImportError:             # Windows has none; there two servers are on the
     fcntl = None
 
 HOME = os.environ.get("OP_BRIDGE_HOME", os.path.expanduser("~/Music/op-bridge"))
-
-MODES = ("freeform", "guided")
 
 
 def _locked(path: str, until: float):
@@ -162,152 +158,8 @@ SCALES: dict[str, list[int]] = {
 }
 
 
-def parse_key(key: str) -> tuple[int, str]:
-    """'D minor', 'F#m', 'Bb major', 'A dorian' -> (root pitch class, scale name)"""
-    s = key.strip()
-    m = re.match(r"^([A-Ga-g])([#b]?)\s*(.*)$", s)
-    if not m:
-        raise ValueError(f"cannot parse key {key!r}")
-    root = pitch_class(m.group(1) + m.group(2))
-    rest = m.group(3).strip().lower().replace(" ", "_")
-    if rest in ("", "maj", "major"):
-        scale = "major"
-    elif rest in ("m", "min", "minor"):
-        scale = "minor"
-    elif rest in SCALES:
-        scale = rest
-    else:
-        raise ValueError(f"unknown scale {rest!r}; known: {sorted(SCALES)}")
-    return root, scale
-
-
-def allowed_pitch_classes(key: str) -> set[int]:
-    root, scale = parse_key(key)
-    return {(root + i) % 12 for i in SCALES[scale]}
-
-
-def _number(key: str, value: Any) -> float:
-    try:
-        n = float(value)
-    except (TypeError, ValueError):
-        n = math.nan
-    if not math.isfinite(n):
-        raise ValueError(f"{key} takes numbers, not {value!r}")
-    return n
-
-
-@dataclass
-class Constraints:
-    """What the model may do. In guided mode every field is enforced. Absent means unrestricted."""
-    key: str | None = None                      # e.g. "D minor": notes must belong to it
-    extra_pitch_classes: list[int] = field(default_factory=list)  # allowed on top of the key (e.g. seed notes)
-    tempo: float | None = None                  # fixed tempo
-    tempo_range: list[float] | None = None      # [min, max]
-    max_polyphony: int = 6
-    max_take_seconds: float = 240.0
-    allowed_slots: list[str] | None = None      # e.g. ["synth 1", "synth 3", "drum 2"]
-    allow_sound_select: bool = True             # program change
-    allow_sound_design: bool = True             # engine, envelope, FX, LFO CCs and preset authoring
-    allow_master: bool = True                   # master FX, EQ, drive and compressor
-    allow_mixer: bool = True                    # track level, pan, mute
-    allow_transport: bool = True                # tape play/stop/jump/loop, tempo CC, metronome
-    allow_tempo_change: bool = True
-    allowed_cc_params: list[str] | None = None  # names from device.CC the model may automate in scores
-    notes: str = ""                             # free-text instructions from the human
-
-    @classmethod
-    def clean(cls, key: str, value: Any) -> Any:
-        """One constraint's value, checked and converted: the rules behind both the model's set_constraints and the human's
-        `op-bridge constraints set`. None means no limit. ValueError says what the constraint takes."""
-        if key not in cls.__dataclass_fields__:
-            raise ValueError(f"unknown constraint {key!r}; known: {', '.join(cls.__dataclass_fields__)}")
-        if key.startswith("allow_"):
-            if not isinstance(value, bool):
-                raise ValueError(f"{key} must be true or false")
-            return value
-        if key == "notes":
-            return str(value or "")
-        if key == "max_polyphony":
-            n = int(_number(key, value))
-            if not 1 <= n <= 8:
-                raise ValueError(f"max_polyphony must be 1 to 8 (the Field has eight voices), not {n}")
-            return n
-        if key == "max_take_seconds":
-            s = _number(key, value)
-            if s <= 0:
-                raise ValueError(f"max_take_seconds must be above 0, not {s:g}")
-            return s
-        if key == "extra_pitch_classes":
-            if not isinstance(value or [], (list, tuple)) or not all(isinstance(x, int) and 0 <= x <= 11 for x in value or []):
-                raise ValueError("extra_pitch_classes must be a list of numbers 0 (C) to 11 (B)")
-            return list(value or [])
-        if value is None:
-            return None
-        if key == "key":
-            parse_key(str(value))               # raises for a key the bridge cannot read
-            return str(value)
-        if key == "tempo":
-            bpm = _number(key, value)
-            if not 20 <= bpm <= 300:
-                raise ValueError(f"tempo must be 20-300 BPM, not {bpm:g}")
-            return bpm
-        if key == "tempo_range":
-            if not isinstance(value, (list, tuple)) or len(value) != 2:
-                raise ValueError("tempo_range must be [low, high]")
-            lo, hi = _number(key, value[0]), _number(key, value[1])
-            if lo > hi:
-                raise ValueError(f"tempo_range low {lo:g} is above high {hi:g}")
-            return [lo, hi]
-        if not isinstance(value, (list, tuple)) or not all(isinstance(x, str) for x in value):        # allowed_slots, allowed_cc_params
-            raise ValueError(f'{key} must be a list of strings, like ["synth 1", "drum 2"]')
-        if key == "allowed_slots":
-            wrong = [x for x in value if not re.fullmatch(r"(synth|drum) [1-8]", x)]
-            if wrong:
-                raise ValueError(f'allowed_slots takes "synth 1" to "synth 8" and "drum 1" to "drum 8", not {wrong}')
-        return list(value)
-
-    def tighten(self, other: dict[str, Any]) -> list[str]:
-        """Apply changes that only make the constraints stricter. Returns a list of what changed. A value that leaves
-        nothing allowed (a tempo range or slot list that does not meet the one in force) is refused."""
-        changed: list[str] = []
-        for k, v in other.items():
-            v, cur = self.clean(k, v), getattr(self, k)
-            if k.startswith("allow_"):
-                new = cur and v
-            elif k in ("max_polyphony", "max_take_seconds"):
-                new = min(cur, v)
-            elif k == "notes":
-                new = (cur + "\n" + v).strip() if v else cur
-            elif v is None or k == "extra_pitch_classes":       # lifting a limit, or widening the key: the human's to do
-                continue
-            elif k in ("key", "tempo"):
-                new = v if cur is None else cur
-            elif cur is None:
-                new = v
-            elif k == "tempo_range":
-                new = [max(v[0], cur[0]), min(v[1], cur[1])]
-                if new[0] > new[1]:
-                    raise ValueError(f"tempo_range {v[0]:g} to {v[1]:g} does not meet the session's {cur[0]:g} to {cur[1]:g}; only the human can move it")
-            else:                                               # allowed_slots, allowed_cc_params
-                new = [x for x in cur if x in v]
-                if cur and not new:
-                    raise ValueError(f"{k} {v} shares nothing with the session's {cur}; only the human can change that list")
-            if new != cur:
-                setattr(self, k, new)
-                changed.append(k)
-        self.check_together()
-        return changed
-
-    def check_together(self) -> None:
-        """Raise ValueError when two constraints leave nothing that meets both."""
-        if self.tempo is not None and self.tempo_range is not None and not self.tempo_range[0] <= self.tempo <= self.tempo_range[1]:
-            raise ValueError(f"tempo {self.tempo:g} is outside tempo_range {self.tempo_range[0]:g} to {self.tempo_range[1]:g}; no tempo would be allowed")
-
-
 @dataclass
 class Config:
-    mode: str = "freeform"
-    constraints: Constraints = field(default_factory=Constraints)
     midi_channel: int = 1               # the Field's configured MIDI channel (device setting)
     latency_ms: float = 8.0             # measured note-on to audio onset
     current_session: str = "default"
@@ -315,8 +167,8 @@ class Config:
     @classmethod
     def load(cls, repair: bool = False) -> "Config":
         """The saved settings, or the defaults when there are none yet. A file that cannot be read, or says something no
-        setting takes, is an error, because the defaults would lift every limit the human set. With `repair` (the command
-        line) what is wrong is left out and named on stderr; the mode stays the file's own, or is guided when that is lost."""
+        setting takes, is an error, because the defaults may send on another MIDI channel than the Field listens on, and it
+        ignores those notes without a word. With `repair` (the command line) what is wrong is left out and named on stderr."""
         path, cfg, wrong = os.path.join(HOME, "config.json"), cls(), []
         if not os.path.exists(path):
             return cfg
@@ -324,64 +176,24 @@ class Config:
             raw = read_object(path)
         except ValueError as e:
             raw, wrong = {}, [str(e)]
-        takes = {"mode": lambda v: v in MODES, "midi_channel": lambda v: v in range(1, 17), "current_session": lambda v: isinstance(v, str), "latency_ms": lambda v: isinstance(v, (int, float)) and math.isfinite(v)}
+        takes = {"midi_channel": lambda v: v in range(1, 17), "current_session": lambda v: isinstance(v, str), "latency_ms": lambda v: isinstance(v, (int, float)) and math.isfinite(v)}
         for k, v in raw.items():                # one this version does not know, from an older one, is passed over
             if k in takes and takes[k](v):
                 setattr(cfg, k, v)
             elif k in takes:
                 wrong.append(f"{k} cannot be {v!r}")
-        limits = raw.get("constraints") or {}
-        if not isinstance(limits, dict):
-            limits, wrong = {}, [*wrong, f"constraints cannot be {limits!r}"]
-        for k, v in limits.items():
-            try:
-                if k in Constraints.__dataclass_fields__:
-                    setattr(cfg.constraints, k, Constraints.clean(k, v))
-            except ValueError as e:
-                wrong.append(str(e))
-        try:
-            cfg.constraints.check_together()
-        except ValueError as e:
-            wrong.append(str(e)); cfg.constraints.tempo = None
         if wrong and not repair:
             raise ValueError(f"the bridge's settings in {path} are damaged: {'; '.join(wrong)}. Until they are repaired nothing is sent to the Field: "
-                             "the human corrects the file, or runs `op-bridge mode guided` (or freeform), which leaves out what is wrong")
+                             "the human corrects the file, or runs `op-bridge channel N` with the Field's MIDI channel, which leaves out what is wrong")
         if wrong:
-            if raw.get("mode") not in MODES:
-                cfg.mode = "guided"
             aside = _set_aside(path, shutil.copy2)      # a copy: the damaged file goes on being refused until the new one replaces it
-            print(f"op-bridge: the settings start again in {cfg.mode} mode, without what was wrong in them ({'; '.join(wrong)}); the old file is kept as {aside}", file=sys.stderr)
+            print(f"op-bridge: the settings start again without what was wrong in them ({'; '.join(wrong)}); the old file is kept as {aside}", file=sys.stderr)
         return cfg
 
     def save(self) -> str:
         os.makedirs(HOME, exist_ok=True)
         path = os.path.join(HOME, "config.json")
         return write_json(path, asdict(self))
-
-    def guided(self) -> bool:
-        return self.mode == "guided"
-
-    def allows(self, capability: str) -> bool:
-        """False when guided mode keeps a capability (sound_select, sound_design, master, mixer, transport, tempo_change) for the human."""
-        return not self.guided() or getattr(self.constraints, f"allow_{capability}")
-
-    def check(self, capability: str) -> None:
-        """Raise PermissionError when guided mode forbids a capability."""
-        if not self.allows(capability):
-            raise PermissionError(f"guided mode: {capability.replace('_', ' ')} is reserved for the human (constraint allow_{capability}=false)")
-
-    def allows_slot(self, place: str) -> bool:
-        """Whether a slot, like "synth 3", is one the model may use."""
-        return not self.guided() or self.constraints.allowed_slots is None or place in self.constraints.allowed_slots
-
-    def check_slot(self, kind: str, slot: int | None, capability: str = "sound_select") -> None:
-        """Raise PermissionError when guided mode forbids the capability, or keeps this slot for the human. No slot stands for
-        the one the Field last used in that mode; a session with a list of allowed slots wants it named."""
-        self.check(capability)
-        allowed = self.constraints.allowed_slots
-        if not self.allows_slot(f"{kind} {slot}"):
-            raise PermissionError(f"guided mode: {kind} {slot} is not in allowed_slots {allowed}" if slot is not None
-                                  else f"guided mode: say which {kind} slot, out of allowed_slots {allowed}")
 
 
 @contextlib.contextmanager
@@ -499,8 +311,7 @@ def read_state() -> dict[str, Any]:
 
 def update_state(**fields: Any) -> dict[str, Any]:
     """Note what the Field is set to now. `source` says who says so: "bridge" set it, "human" is what the model was told,
-    "field" what the Field itself sent, "detected" a guess by ear. A mode keeps its own source, because guided mode takes only
-    the bridge's word for a drum kit. `turned` holds, slot by slot, the knobs messages have turned; the other slots keep theirs, and
+    "field" what the Field itself sent, "detected" a guess by ear. `turned` holds, slot by slot, the knobs messages have turned; the other slots keep theirs, and
     an empty entry clears its slot."""
     now = time.strftime("%Y-%m-%d %H:%M:%S")
     with OWN_FILES:
@@ -510,8 +321,6 @@ def update_state(**fields: Any) -> dict[str, Any]:
         for k, v in fields.items():
             st[k] = v
             st[k + "_at"] = now
-        if "mode" in fields:
-            st["mode_source"] = fields.get("source")
         os.makedirs(HOME, exist_ok=True)
         write_json(state_path(), st)
     return st

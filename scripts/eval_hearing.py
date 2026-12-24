@@ -51,7 +51,7 @@ class Purse:
             raise RuntimeError(f"stopped before asking {model} about {about}: that may cost up to ${most:.3f}, and ${self.spent:.3f} of ${self.budget:.2f} are spent. "
                                "Start this part again with a larger --budget: what this model said in it so far does not count")
         self.spent += most                                  # a request that fails on the way may be billed too
-        review = listener.listen(session.HOME, wav, os.path.join(session.HOME, "sounds", "reviews"), seconds=seconds, backend="gemini", model=model,
+        review = listener.listen(session.HOME, wav, os.path.join(session.HOME, "sounds", "reviews"), seconds=seconds, model=model,
                                  max_tokens=MAX_TOKENS, system=question.system, schema=question.schema)
         self.spent += (review.get("estimated_cost") or {"usd": most})["usd"] - most
         print(f"  {model}  {about:<34} {'' if review['usable'] else review['assessment'] + '  '}${self.spent:.4f} of ${self.budget:.2f}", flush=True)
