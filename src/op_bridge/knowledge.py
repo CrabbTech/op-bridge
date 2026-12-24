@@ -286,8 +286,9 @@ SOUNDS_GUIDE = """Sounds: which there are, what each is good for, how to choose,
    the sound that was selected is selected again afterwards. Name the slots when you need only some:
    soundcheck(["synth 3", "drum 2"]). play=false only reads them: for a look at what is loaded, or while the human loads eight
    presets after another for the library.
-2. You are not limited to the sixteen. sounds() lists the library in one line each, sounds(find="warm bass") describes what
-   fits, sounds("mystic") says everything about one, and load_sounds({"synth 3": "mystic", "drum 2": "vinyl"}) puts them into
+2. You are not limited to the sixteen. sounds() lists the library: a line for each sound, or once there are many, their names
+   by what they are (bass, pad, keys, lead ...). sounds(find="warm bass") describes what fits, the best first: a word counts
+   most where it says what a sound is or is good for. sounds("mystic") says everything about one, and load_sounds({"synth 3": "mystic", "drum 2": "vinyl"}) puts them into
    slots, in about ten seconds and without the human. Do it once, before the first take: it silences the Field. What a slot held
    goes into the library first, so load_sounds with `before` from the reply undoes it. In the order to believe it, a sound has:
    human: what the human said of it. measured, and how_to_write: does it play chords, how fast does it speak, how long does it

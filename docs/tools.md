@@ -117,7 +117,7 @@ before and the model relays `human_steps`.
 
 | Tool | What it does |
 |---|---|
-| `sounds` | What each slot holds and every sound of the library in one line; with `find`, the ones that fit your words; with `name`, everything about one: what the human said, how to write for it, its measurements, effect and, for a kit, every key. |
+| `sounds` | What each slot holds and every sound of the library, in one line each or by class once there are many; with `find`, the ones that fit your words, the best first; with `name`, everything about one: what the human said, how to write for it, its measurements, effect and, for a kit, every key. |
 | `soundcheck` | Device, job. The start of every song: read off the Field what the slots hold now, and listen to the sounds nobody has listened to, with a test of 20 s each or a kit's 24 keys; with a Google key saved Gemini describes them. `slots` names some, `sounds` listens to sounds of the library that are in no slot, `again=true` repeats the test, `hear=false` sends nothing to Google, `play=false` only reads the slots. |
 | `load_sounds` | Device, job. Put sounds of the library into slots, up to all sixteen, without anybody at the device, and read them back. What was there is kept in the library first. |
 | `keep_sound` | Device. Save the sound in a slot as it is right now, every knob, into the library under a name. |

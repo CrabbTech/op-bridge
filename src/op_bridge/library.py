@@ -286,23 +286,40 @@ def in_library(known: dict[str, Any], kind: str | None = None) -> list[dict[str,
     return sorted((c for c in known["cards"].values() if c["id"] and kind in (None, c["kind"])), key=lambda c: (c["kind"] != "synth", c["id"].lower()))
 
 
-def matching(known: dict[str, Any], words: str, said_of: dict[str, Any], kind: str | None = None) -> list[dict[str, Any]]:
-    """The sounds of the library that some of the words fit, the one with the most of them first. `said_of` has what else is said of
-    each, by its key."""
-    wanted, found = {w for w in re.findall(r"[a-z0-9#]+", words.lower()) if len(w) > 2 and w not in _SMALL_WORDS}, []
+_IS, _FOR, _NAME, _LIKE, _BESIDES = 5, 4, 3, 2, 1      # how much a word of a search counts, by where it fits
 
-    def texts(value: Any) -> Iterator[str]:
-        if isinstance(value, dict):
-            value = list(value.values())
-        yield from (t for v in value for t in texts(v)) if isinstance(value, list) else [str(value)]
+
+def _words(value: Any) -> set[str]:
+    if isinstance(value, dict):
+        value = list(value.values())
+    return set().union(*map(_words, value)) if isinstance(value, list) else set(re.findall(r"[a-z0-9#]+", str(value or "").lower()))
+
+
+def _fits(word: str, has: set[str]) -> bool:
+    forms = {word, word[:-1]} if len(word) > 3 and word.endswith("s") else {word}           # "pads" finds a pad
+    return any(h == w or len(w) > 3 and h.startswith(w) for w in forms for h in has)
+
+
+def matching(known: dict[str, Any], words: str, said_of: dict[str, Any], kind: str | None = None) -> list[dict[str, Any]]:
+    """The sounds of the library that the words fit, the best first. A word counts most where it says what a sound is, in the
+    human's words and in the class a model gave it; then in what it is good for, in its name, in what it resembles and is made
+    with, and least in what was measured or noted of it. So "warm bass" finds the basses before every sound with a warm
+    register. What a model advised against finds nothing, and none of its words do where `said_of`, which has what else is said
+    of each sound by its key, leaves them out because the bridge does not believe them. A sound that fits fewer of the words
+    than the best one, and less than half as well, is left out."""
+    wanted, found = {w for w in re.findall(r"[a-z0-9#]+", words.lower()) if len(w) > 2 and w not in _SMALL_WORDS}, []
     for card in in_library(known, kind):
-        fx, lfo = card["file"].get("fx") or {}, card["file"].get("lfo") or {}
-        said = " ".join(texts([card["id"], card["engine"], fx.get("type"), lfo.get("type"), [w["text"] for layer in ("said", "noted") for w in card.get(layer, [])], (card.get("heard") or {}).get("answer") or {}, said_of.get(card["key"]) or {}]))
-        has = set(re.findall(r"[a-z0-9#]+", said.lower()))
-        hits = sum(any(h == w or len(w) > 3 and h.startswith(w) for h in has) for w in wanted)
-        if hits:
-            found.append((-hits, card["id"].lower(), card))
-    return [card for _, _, card in sorted(found, key=lambda hit: hit[:2])]
+        about, fx, lfo = said_of.get(card["key"]) or {}, card["file"].get("fx") or {}, card["file"].get("lfo") or {}
+        answer = (card.get("heard") or {}).get("answer") or {} if about.get("a_model_heard") else {}
+        layers = [(_IS, _words([[w["text"] for w in card.get("said", [])], about.get("human_of_another_version"), answer.get("family")])),
+                  (_FOR, _words(answer.get("good_for"))), (_NAME, _words([card["id"], card["name"]])),
+                  (_LIKE, _words([answer.get("resembles"), answer.get("character"), about.get("a_model_heard"), card["engine"], fx.get("type"), lfo.get("type")])),
+                  (_BESIDES, _words([[w["text"] for w in card.get("noted", [])], about.get("measured"), about.get("play_mode"), about.get("keys"), answer.get("write")]))]
+        fit = [max((weight for weight, has in layers if _fits(w, has)), default=0) for w in wanted]
+        if any(fit):
+            found.append((-sum(fit), -sum(map(bool, fit)), card["id"].lower(), card))
+    found.sort(key=lambda hit: hit[:3])
+    return [card for score, count, _, card in found if count <= found[0][1] or 2 * score <= found[0][0]]
 
 
 _SMALL_WORDS = {"and", "are", "but", "for", "from", "like", "not", "some", "sound", "sounds", "that", "the", "this", "very", "with"}
