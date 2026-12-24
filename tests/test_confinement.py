@@ -1,5 +1,6 @@
-"""Path confinement for remote use: when the server is confined (on with --public), the tools that take a file path read
-only under OP_BRIDGE_HOME, where every session's takes, seeds, samples and backups live. Over stdio nothing changes.
+"""Path confinement: when the server is confined (on over HTTP), the tools that take a file path read only under
+OP_BRIDGE_HOME, where every session's takes, seeds, samples and backups live. Over stdio nothing changes. A server that
+others can reach needs a secret in its URL that nobody could guess, and logs no line that holds it.
 Real tool functions on a temporary home; no test opens the device."""
 import os
 
@@ -81,7 +82,32 @@ def test_unconfined_stdio_behaviour_is_unchanged(home, tmp_path):
         srv.author_sampler_preset(str(tmp_path / "missing.wav"), "x")
 
 
-def test_the_switch_follows_public_unless_set_on_the_command_line(monkeypatch):
+def test_a_record_that_points_out_of_home_is_no_way_around_the_limit(home, tmp_path, monkeypatch):
+    """A take streamed from a file elsewhere over stdio keeps that file's path in its record, and a record could be put there by hand."""
+    outside = _wav(tmp_path / "outside.wav")
+    d = session_dir(Config.load().current_session)
+    inside = _wav(os.path.join(d, "takes", "take-in.wav"))
+    session.write_json(os.path.join(d, "takes", "take-in.json"), {"id": "take-in", "kind": "input", "score": {}, "analysis": {}, "wav": inside, "speech_wav": outside})
+    session.write_json(os.path.join(d, "takes", "take-out.json"), {"id": "take-out", "kind": "take", "score": {}, "analysis": {}, "wav": outside})
+    os.symlink(outside, os.path.join(d, "takes", "take-link.wav"))          # an id whose file is a link out of home
+    assert srv.measure_take("take-out")["wav"] == outside and srv.speech_intelligibility("take-in")["speech_wav"] == outside, "unconfined, as before"
+    monkeypatch.setattr(srv, "CONFINED", True)
+    monkeypatch.setattr(L, "listen", lambda home_, source, report_dir, **kw: pytest.fail("the listener was given a file outside home"))
+    refused = [lambda: srv.measure_take("take-out"),
+               lambda: srv.hear_take("take-out"),
+               lambda: srv.sample_from_take("take-out", 0.0, 0.5),
+               lambda: srv.listen_to_take("take-out", seconds=1),
+               lambda: srv.view_spectrogram("take-out", log_frequency=True),
+               lambda: srv.speech_intelligibility("take-in"),
+               lambda: srv.measure_take("take-link")]
+    for call in refused:
+        with pytest.raises(ToolError, match="outside OP_BRIDGE_HOME"):
+            call()
+    assert srv.JOBS.running() == [] and os.listdir(os.path.join(d, "samples")) == [], "nothing was started or cut"
+    assert srv.measure_take("take-in")["seconds"] == 1.0 and srv.speech_intelligibility("take-in", speech_wav=inside)["stoi"] > 0.9, "what lies in home is read as before"
+
+
+def test_http_serving_is_confined_unless_set_on_the_command_line(monkeypatch):
     served = []
     monkeypatch.setattr(srv._server, "run", lambda **kw: served.append(kw))
     monkeypatch.setattr(srv._server, "streamable_http_app", lambda **kw: served.append(kw))
@@ -92,7 +118,14 @@ def test_the_switch_follows_public_unless_set_on_the_command_line(monkeypatch):
     assert srv.CONFINED is False
     srv.run("streamable-http", path_secret="s", public=True)
     assert srv.CONFINED is True and served[-1]["transport_security"] is not None and served[-1]["streamable_http_path"] == "/s/mcp" and served[-1]["timeout_graceful_shutdown"] == 1
+    assert served[-1]["access_log"] is False, "a line for each request would write the secret, the only key, into a log"
+    srv.CONFINED = False
+    srv.run("streamable-http")
+    assert srv.CONFINED is True, "a local HTTP server is confined too: a forwarded port or a tunnel that rewrites the Host header reaches it"
+    assert served[-1]["transport_security"] is None and served[-1]["streamable_http_path"] == "/mcp" and served[-1]["access_log"] is True
     srv.run("streamable-http", path_secret="s", public=True, confine=False)
+    assert srv.CONFINED is False
+    srv.run("streamable-http", confine=False)
     assert srv.CONFINED is False
     srv.run("stdio", confine=True)
     assert srv.CONFINED is True
@@ -101,6 +134,26 @@ def test_the_switch_follows_public_unless_set_on_the_command_line(monkeypatch):
     monkeypatch.setattr(srv, "run", lambda *a, **kw: calls.append((a, kw)))
     assert cli.main(["serve", "--http", "--public", "--path-secret", "auto"]) == 0 and calls[-1][1] == {"confine": None}
     assert cli.main(["serve", "--http", "--public", "--path-secret", "auto", "--no-confine-paths"]) == 0 and calls[-1][1] == {"confine": False}
+    assert cli.main(["serve", "--http"]) == 0 and calls[-1][0][:4] == ("streamable-http", "127.0.0.1", 8765, None) and calls[-1][1] == {"confine": None}
     assert cli.main(["serve", "--confine-paths"]) == 0 and calls[-1][0][0] == "stdio" and calls[-1][1] == {"confine": True}
     with pytest.raises(SystemExit):
         cli.main(["serve", "--http", "--public"])    # still refused without a secret
+
+
+def test_a_server_others_can_reach_needs_a_secret_nobody_could_guess(monkeypatch, capsys):
+    calls = []
+    monkeypatch.setattr(srv, "run", lambda *a, **kw: calls.append((a, kw)))
+    monkeypatch.setattr(srv, "end_well", lambda **kw: None)
+    for refused in (["--public"], ["--host", "0.0.0.0"], ["--host", "192.168.1.20"],             # no secret at all
+                    ["--public", "--path-secret", "field"], ["--host", "0.0.0.0", "--path-secret", "field"]):     # one that is guessed
+        with pytest.raises(SystemExit):
+            cli.main(["serve", "--http", *refused])
+        assert "--path-secret" in capsys.readouterr().err
+    assert calls == [], "nothing was served"
+    assert cli.main(["serve", "--http", "--host", "0.0.0.0", "--path-secret", "auto"]) == 0
+    secret = calls[-1][0][3]
+    assert len(secret) >= cli.MIN_SECRET and calls[-1][0][1] == "0.0.0.0" and f"/{secret}/mcp" in capsys.readouterr().err
+    assert cli.main(["serve", "--http", "--public", "--path-secret", "a-secret-of-my-own-making"]) == 0 and calls[-1][0][3] == "a-secret-of-my-own-making"
+    for local in ("127.0.0.1", "localhost", "::1"):          # only this computer reaches these, and the SDK checks the Host and Origin headers there
+        assert cli.main(["serve", "--http", "--host", local]) == 0 and calls[-1][0][3] is None
+    assert cli.main(["serve", "--http", "--path-secret", "field"]) == 0 and calls[-1][0][3] == "field"
