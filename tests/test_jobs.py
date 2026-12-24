@@ -47,7 +47,8 @@ def test_short_play_is_direct_and_long_play_is_a_job():
     res = st["result"]
     assert res["played"] is True and res["take_id"] and os.path.exists(res["wav"]) and res["analysis"]["notes_heard"] >= 1
     assert st["progress"] == 1.0 and st["remaining_seconds"] == 0
-    assert any(j["job_id"] == out["job_id"] and j["status"] == "done" for j in srv.list_jobs())
+    listed = [j for j in srv.job_status()["jobs"] if j["job_id"] == out["job_id"]]
+    assert [j["status"] for j in listed] == ["done"] and "result" not in listed[0], "without an id it lists the jobs, and leaves their results out"
 
 
 def _loudest_db(seconds: float) -> float:
@@ -79,5 +80,15 @@ def test_cancel_releases_the_notes():
 
 
 def test_job_status_unknown_id_is_a_tool_error():
-    with pytest.raises(ToolError):
+    with pytest.raises(ToolError, match="job_status\\(\\) without one shows the recent ones"):
         srv.job_status("nope")
+
+
+def test_job_status_without_an_id_lists_the_jobs_without_their_results():
+    """What list_jobs did before it was merged into job_status. A job that needs no Field, so this runs anywhere."""
+    started = srv._run_or_job("test", "listed", 100.0, False, lambda job: {"big": "x" * 1000})
+    done = _wait(started["job_id"], 10)
+    assert done["status"] == "done" and done["result"] == {"big": "x" * 1000}
+    listed = srv.job_status()
+    assert list(listed) == ["jobs"] and [j["status"] for j in listed["jobs"] if j["job_id"] == started["job_id"]] == ["done"]
+    assert not [j for j in listed["jobs"] if "result" in j], "a list of jobs must not carry what each of them returned"

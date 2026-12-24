@@ -195,7 +195,8 @@ in time (run_sequencer), catches the result and turns it into a score (score_fro
   offset notes, move section, play mode.
 - FINGER plays a stored pattern for each white key while it is held. Encoders: move cursor, swing, pattern length, hold; shift: erase notes, -,
   -, play mode.
-- SKETCH traces a drawn curve that bends the sound; it can be recorded, not caught as notes. Encoders: draw x, draw y, move x, move y; shift: erase, use divider, use grid, hold.
+- SKETCH traces a drawn curve that bends the sound; it can be recorded, not caught as notes: it sends one and the same note for
+  everything, so only its sound can be had. Encoders: draw x, draw y, move x, move y; shift: erase, use divider, use grid, hold.
 - HOLD keeps a chord sounding once its own hold is lit. Encoders: break point, mono-poly, transpose, hold; tapping orange clears; no shift page.
 Any of them runs on by itself with HOLD lit; run_sequencer without chords then only listens. list_sequencers has what each did
 on the real Field.
@@ -214,7 +215,10 @@ Recipes:
    for a second part that fits.
 6. Layers: catch once, then cut the same take twice with other start_beat, transpose or grid, on two sounds.
 
-Notes. A take made while a sequencer ran is judged by the notes that came back, and says so under played_by_the_field; a key
+Notes. The Field sends a sequencer's notes back with their strength and length, and play and record_to_tape catch them the
+same way as run_sequencer, whose reply holds the score up to 64 notes (score_from_take has all of them). Have the human switch
+the sequencer off before a caught score is played: its notes would go into the sequencer like any others. On a drum kit a chord names keys like a
+pattern row does. A take made while a sequencer ran is judged by the notes that came back, and says so under played_by_the_field; a key
 somebody touches during a take is only mentioned there. Without a tempo, run_sequencer leaves the Field's as it is.
 audition and soundcheck say when a running sequencer spoiled them. The tempo is the Field's own (CC 80, set_tempo).
 With the sync mode on beat match the Field keeps the time and the tape its speed (human_steps sync_mode); MIDI start, continue

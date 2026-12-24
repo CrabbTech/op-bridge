@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="docs/tools.md">All 61 tools</a> ·
+  <a href="docs/tools.md">All 58 tools</a> ·
   <a href="#making-a-finicky-device-reliable-and-honest">Engineering notes</a> ·
   <a href="docs/device.md">What was verified on the device</a>
 </p>
@@ -127,7 +127,7 @@ device, so two tool calls never drive it at once.
 | **Voices** | Speech through the Field's vocoder or onto tape through the USB input, scored for intelligibility. Optional; nothing assumes a vocal. |
 | **Seeds** | Listen while the human plays and build on their chords, key and tempo. |
 
-The full surface, 61 tools in ten groups, is in [docs/tools.md](docs/tools.md).
+The full surface, 58 tools in ten groups, is in [docs/tools.md](docs/tools.md).
 
 ## Making a finicky device reliable and honest
 
@@ -218,7 +218,7 @@ may use, and put its sound back, with every knob as it stood; one records on the
 ## Documentation
 
 - [docs/setup.md](docs/setup.md): install, Field settings, every client, modes, CLI, secrets, files.
-- [docs/tools.md](docs/tools.md): capabilities and all 61 tools, grouped.
+- [docs/tools.md](docs/tools.md): capabilities and all 58 tools, grouped.
 - [docs/listening.md](docs/listening.md): measurements, the soundcheck, spectrograms, and what a listening model's words are worth.
 - [docs/device.md](docs/device.md): the device brief and what was measured on a real Field (served to the model as `get_guide("device")`).
 - [docs/reference/](docs/reference/README.md): how to add your own copy of Teenage Engineering's user guide and MIDI tables; they are not distributed here.
