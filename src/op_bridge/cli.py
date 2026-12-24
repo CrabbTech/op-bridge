@@ -58,14 +58,15 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "serve":
         from .server import end_well, public_address, run
         secret = secrets.token_urlsafe(18) if a.path_secret == "auto" else a.path_secret
-        if a.public_url and a.public:
+        behind = a.public_url is not None               # also when it is empty, as an unset variable leaves it: that is an error, not a server without the checks
+        if behind and a.public:
             ap.error("--public-url checks the Host and Origin headers and --public turns the checks off: use one of them")
-        if a.allow_origin and not a.public_url:
+        if a.allow_origin and not behind:
             ap.error("--allow-origin adds to what --public-url lets through, and needs it")
-        if a.public_url and not a.http:
+        if behind and not a.http:
             ap.error("--public-url is for a server that a tunnel reaches, and needs --http")
         try:
-            address = a.public_url and public_address(a.public_url)
+            address = public_address(a.public_url) if behind else None
             origins = [public_address(o) for o in a.allow_origin]
         except ValueError as e:
             ap.error(str(e))
@@ -82,8 +83,8 @@ def main(argv: list[str] | None = None) -> int:
             if address:
                 print(f"the connector URL is {address}/{secret}/mcp; requests for any other host than {address.partition('://')[2]} or this computer are refused", file=sys.stderr)
         end_well(stdio=not a.http)
-        behind = {"public_url": address, "allow_origins": origins} if address else {}
-        run("streamable-http" if a.http else "stdio", a.host, a.port, secret, a.public, confine=a.confine_paths, **behind)
+        checked = {"public_url": address, "allow_origins": origins} if address else {}
+        run("streamable-http" if a.http else "stdio", a.host, a.port, secret, a.public, confine=a.confine_paths, **checked)
         return 0
     try:
         cfg = Config.load(repair=a.cmd == "mode" or a.cmd == "constraints" and a.action == "clear")
