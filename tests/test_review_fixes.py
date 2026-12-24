@@ -108,26 +108,12 @@ def test_quiet_cuts_are_reported_by_the_builder_and_by_sample_from_take(home, tm
 def test_midi_numbers_sent_as_strings_are_accepted_everywhere():
     assert pitch_to_midi("60") == 60 and pitch_to_midi(" 72 ") == 72 and pitch_to_midi("C4") == 60
     s = Score(tempo=100, notes=[Note(start=0, duration=1, pitch="60"), Note(start=0, duration=1, pitch=64)])
-    assert validate(s, Config()) == [] and [n.midi for n in s.notes] == [60, 64]
+    assert validate(s) == [] and [n.midi for n in s.notes] == [60, 64]
     with pytest.raises(ValueError, match="bad pitch"):
         pitch_to_midi("sixty")
     # nine string pitches: refused for polyphony, not for their spelling, before the device is touched
     out = srv.run_sequencer([[str(n) for n in (48, 52, 55, 59, 62, 65, 69, 72, 76)]], beats=1, tempo=120)
     assert out["played"] is False and all("bad pitch" not in p for p in out["problems"]) and any("simultaneous" in p for p in out["problems"])
-
-
-def test_guided_mode_gates_clock_and_cc80_like_set_tempo():
-    s = Score(tempo=100, notes=[Note(start=0, duration=1, pitch="D4")])
-    cfg = Config(); cfg.mode = "guided"
-    assert validate(s, cfg) == []
-    cfg.constraints.allow_transport = False
-    assert any("transport" in p and "send_clock" in p for p in validate(s, cfg))
-    assert validate(s.model_copy(update={"send_clock": False}), cfg) == []
-    cfg.constraints.allow_transport = True; cfg.constraints.allow_tempo_change = False
-    assert any("tempo change" in p for p in validate(s, cfg))
-    cfg.constraints.tempo = 100.0
-    assert validate(s, cfg) == [], "on the session's fixed tempo CC 80 changes nothing"
-    assert any("tempo must be" in p for p in validate(s.model_copy(update={"tempo": 96.0}), cfg))
 
 
 class _SentLog:

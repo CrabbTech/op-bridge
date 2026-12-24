@@ -5,7 +5,6 @@
 - [Settings on the Field](#settings-on-the-field)
 - [Connect a client](#connect-a-client): [Claude Desktop](#claude-desktop) ·
   [Claude Code](#claude-code) · [Codex CLI](#codex-cli) · [claude.ai and ChatGPT](#claudeai-and-chatgpt-remote-connector)
-- [Modes and constraints](#modes-and-constraints)
 - [Command line](#command-line)
 - [Secrets](#secrets)
 - [Files](#files)
@@ -142,51 +141,22 @@ shorter than 16 characters, so the Field is never exposed without a secret in th
 could guess. With a secret in the URL the server logs no line for each request, so the secret
 does not end up in a log. Stop the tunnel when you are done.
 
-## Modes and constraints
-
-Two modes:
-
-- **freeform**: every tool is available.
-- **guided**: the human owns the settings and sets constraints, which the tools enforce: key
-  (the notes of scores, arrangements, chords and endless melodies must belong to it), tempo or tempo
-  range, maximum polyphony, maximum take length, allowed slots, and which groups the model may touch
-  (sound select, sound design, master, mixer, transport, tempo change, CC parameters in scores), plus
-  free-text notes. Drums are in no key, so the key leaves out drum patterns and what is played on a kit
-  that the bridge loaded itself; that the model says the Field is in drum mode is not enough. Auditions,
-  soundchecks and sound searches play their own test notes, which the key and the polyphony limit do not apply to.
-
-The model can only tighten constraints (`set_constraints`); the human loosens them from the CLI:
-
-```bash
-uv run op-bridge mode guided
-uv run op-bridge constraints set key="D minor" tempo=96 allow_master=false allowed_slots="synth 1,synth 3,drum 2"
-uv run op-bridge constraints show
-uv run op-bridge constraints clear
-uv run op-bridge mode freeform
-```
-
-A refused call comes back to the model as a readable tool error naming the constraint, for example
-`PermissionError: guided mode: master is reserved for the human (constraint allow_master=false)`.
-
-If the settings file cannot be read, or holds a value no setting takes, the bridge sends nothing to the
-Field, because falling back to the defaults would lift your limits; only `panic` still works. Correct the
-file, or run `uv run op-bridge mode guided` (or `freeform`): it names what was wrong, starts without it, and
-keeps the damaged file beside the new one. `uv run op-bridge constraints clear` repairs it as well and keeps
-the mode the file names; where that is lost, the mode is guided.
-
 ## Command line
 
 | Command | What it does |
 |---|---|
 | `op-bridge serve [--http --host --port --path-secret --public --confine-paths]` | Run the MCP server (stdio by default; `--confine-paths` is on with `--http`). |
 | `op-bridge status` | Configuration and whether the Field is visible. |
-| `op-bridge mode freeform\|guided` | Set the mode. |
-| `op-bridge constraints set\|clear\|show [key=value ...]` | Human-side constraints. |
 | `op-bridge channel N` | Tell the bridge which MIDI channel the Field is set to. |
 | `op-bridge probe` | Characterize the connected Field. |
 | `op-bridge sessions` / `op-bridge use NAME` | List sessions; switch session. |
 
 Run them with `uv run` from the checkout.
+
+If the settings file (`config.json`) cannot be read, or holds a value no setting takes, the bridge sends nothing to the
+Field, because the defaults may send on another MIDI channel than the Field listens on, and it ignores those notes
+without a word; only `panic` still works. Correct the file, or run `uv run op-bridge channel N`: it names what was
+wrong, starts without it, and keeps the damaged file beside the new one.
 
 ## Secrets
 
@@ -212,7 +182,7 @@ Everything the bridge records lives under `~/Music/op-bridge` (override with `OP
 
 | Path | Contents |
 |---|---|
-| `config.json` | Mode, constraints, MIDI channel, latency, current session. |
+| `config.json` | MIDI channel, latency, current session. |
 | `device-state.json` | What the bridge last set on the Field (mode, slots, tempo, master effect), with timestamps. |
 | `sessions/<name>/takes/` | Every take and audition: `<id>.wav`, `<id>.json` (score and analysis), `<id>.png` (spectrogram). |
 | `sessions/<name>/seeds/` | Captured seeds. |

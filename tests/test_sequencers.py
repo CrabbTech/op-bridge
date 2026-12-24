@@ -9,7 +9,6 @@ from mcp.server.mcpserver.exceptions import ToolError
 from op_bridge import sequencers as SQ, server as srv, session
 from op_bridge.device import tempo_cc_value
 from op_bridge.score import Score, max_polyphony, validate
-from op_bridge.session import Config
 from tests.conftest import needs_field
 from tests.virtual_field import VirtualField, arpeggio, connect, loop, preset
 
@@ -249,7 +248,7 @@ def test_held_chords_score_is_a_valid_score_for_record_to_tape():
     s = SQ.held_chords_score([UP, ["A3", "C4", "E4"]], beats=4, tempo=96, gap_beats=0.5)
     assert isinstance(s, Score) and s.tempo == 96 and s.send_clock
     assert [n.start for n in s.notes] == [0, 0, 0, 4, 4, 4] and all(n.duration == 3.5 for n in s.notes), "let go half a beat before the next"
-    assert max_polyphony(s) == 3 and validate(s, Config()) == [] and s.end_beat() == 8
+    assert max_polyphony(s) == 3 and validate(s) == [] and s.end_beat() == 8
     for bad in ({"chords": []}, {"chords": [[]]}, {"chords": [[60]], "beats": 0}):
         with pytest.raises(ValueError):
             SQ.held_chords_score(**bad)

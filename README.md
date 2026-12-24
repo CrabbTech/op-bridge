@@ -16,7 +16,7 @@
 
 <p align="center">
   <a href="#quick-start">Quick start</a> ·
-  <a href="docs/tools.md">All 61 tools</a> ·
+  <a href="docs/tools.md">All 60 tools</a> ·
   <a href="#making-a-finicky-device-reliable-and-honest">Engineering notes</a> ·
   <a href="docs/device.md">What was verified on the device</a>
 </p>
@@ -33,7 +33,7 @@ model works from what came out of the device, not from what it meant to send.
 ## What happens when you ask it to play something
 
 1. **It orients itself.** The server's instructions send the model to `get_guide("quickstart")` and
-   `get_status`: is the Field connected, its firmware and tempo, which mode the human has set, what the
+   `get_status`: is the Field connected, its firmware and tempo, what the
    bridge last set on the device (the Field tells little else), and whether a job is already running.
 2. **It chooses the sounds for this song.** You load other sounds between two songs, so `soundcheck` reads off the Field
    what all sixteen slots hold now, with every knob you have turned. A sound nobody has listened to plays a 20-second
@@ -42,8 +42,7 @@ model works from what came out of the device, not from what it meant to send.
    sound outranks both. When the slots do not hold what the song needs, the model picks from the library and loads it, or
    makes a new sound; what was in the slot is kept.
 3. **It writes a score and checks it.** `validate_score` checks the notes against the Field's
-   voices and range, against the sound they are for and, in guided mode, the session's key, tempo and parameter limits, before
-   anything plays.
+   voices and range and against the sound they are for, before anything plays.
 4. **It plays and records.** `play(score, record=true)` sets the Field's tempo to the score's, sends
    notes, CC automation, pitch bend and MIDI clock, and records the USB audio at the same time. Anything
    longer than about 25 seconds returns a `job_id` at once; the model polls `job_status` for the
@@ -128,7 +127,7 @@ calls never drive it at once.
 | **Voices** | Speech through the Field's vocoder or onto tape through the USB input, scored for intelligibility. Optional; nothing assumes a vocal. |
 | **Seeds** | Listen while the human plays and build on their chords, key and tempo. |
 
-The full surface, 61 tools in ten groups, is in [docs/tools.md](docs/tools.md).
+The full surface, 60 tools in ten groups, is in [docs/tools.md](docs/tools.md).
 
 ## Making a finicky device reliable and honest
 
@@ -146,7 +145,6 @@ steps. These are the decisions that make the integration dependable, with the fi
 | The Field's software runs out of memory when files are copied one after another | Its files are read in small pieces, a few at a time, and only sounds: what it stalled and crashed on is written down and not done again. A stalled transfer is cancelled properly, and when the Field stays away the reply says what to do. | [`mtp.py`](src/op_bridge/mtp.py), [device.md §22](docs/device.md#22-the-file-mode-mtp-2026-12-22-firmware-176) |
 | Cables come out, chats are closed in the middle of a take, and macOS has its moods | Everything the bridge waits for has a limit. When the server ends, a call is cancelled or somebody calls `panic`, the notes and the tape are stopped first; a take ends about two seconds after the cable comes out, nothing of it is kept, and what it left sounding is ended when the cable is back. Each case was reproduced before it was fixed. | [`tests/test_server_end.py`](tests/test_server_end.py), [`tests/test_breakdowns.py`](tests/test_breakdowns.py), [device.md §23](docs/device.md#23-what-macos-does-to-a-program-that-plays-the-field-2026-12-22-macos-26) |
 | A model's opinion is not a measurement | Analysis numbers come from the audio; drum takes are judged by onsets, not pitch. A listening model's words stand apart from what was measured, are shown in the table of sounds only after the model has passed a test on your own sounds, and never replace what you said. | [`player.py`](src/op_bridge/player.py), [listening.md](docs/listening.md) |
-| The human stays in charge | Guided mode enforces key, tempo, polyphony, allowed slots and which parameter groups the model may touch. The model can only tighten constraints; the human loosens them from the CLI. Refusals come back as readable tool errors. | [`session.py`](src/op_bridge/session.py) (`Constraints.tighten`, `Config.check`) |
 | Secrets and data leaving the machine | API keys are typed with hidden input into an owner-only file outside the repo. Audio goes to Google only when you have saved a Google key: the test notes of a soundcheck, once per sound (`hear=false` keeps them here), and what `backend="gemini"` is asked about. TE's manual is not redistributed; the tools that use it explain how to add your own copy. | [`scripts/set-secret.sh`](scripts/set-secret.sh), [`gemini.py`](src/op_bridge/gemini.py), [`docs/reference`](docs/reference/README.md) |
 | Tests with and without the hardware | Device tests skip themselves when no Field is connected. With one they keep their takes out of your sessions, put the sound and the tempo back, and turn no knob unless you name a spare slot. The rest never touch it, including a test that drives the real MCP server over stdio the way a client does and one that drives it in-process through the SDK's client (schemas, cache hints, resources, forms). | [`tests/conftest.py`](tests/conftest.py), [`tests/test_mcp_surface.py`](tests/test_mcp_surface.py), [`tests/test_mcp_protocol.py`](tests/test_mcp_protocol.py) |
 
@@ -173,10 +171,6 @@ claude mcp add op-bridge -- uv --directory /ABSOLUTE/PATH/op-bridge run op-bridg
 Claude Desktop, Codex CLI, and claude.ai or ChatGPT over a tunnel are in
 [docs/setup.md](docs/setup.md). Ask for something ("play a slow four-bar progression on synth 3
 and tell me what you heard"); the model takes it from there.
-
-> [!NOTE]
-> **Guided mode** keeps the model inside limits you set, for example `uv run op-bridge mode guided` and
-> `uv run op-bridge constraints set key="D minor" tempo=96 allow_master=false` ([details](docs/setup.md#modes-and-constraints)).
 
 ## Files
 
@@ -210,7 +204,7 @@ may use, and put its sound back, with every knob as it stood; one records on the
 | [`src/op_bridge/presets.py`](src/op_bridge/presets.py), [`authoring.py`](src/op_bridge/authoring.py), [`sampler.py`](src/op_bridge/sampler.py) | Preset files: reading them, checking them, and making new ones. |
 | [`src/op_bridge/drums.py`](src/op_bridge/drums.py), [`kits.py`](src/op_bridge/kits.py) | Drum grid notation and kit maps. |
 | [`src/op_bridge/jobs.py`](src/op_bridge/jobs.py) | Background jobs. |
-| [`src/op_bridge/session.py`](src/op_bridge/session.py) | Config, modes, constraints, sessions, device state, secrets loading. |
+| [`src/op_bridge/session.py`](src/op_bridge/session.py) | Config, sessions, device state, secrets loading. |
 | [`adapters/qwen_audio/`](adapters/qwen_audio) | Optional local audio-model installer and adapter. |
 | [`scripts/`](scripts) | Secret storage, Claude Desktop registration, manual extraction, an effect-knob sweep, the test a listening model has to pass. |
 | [`examples/lofi_vocoder_song.py`](examples/lofi_vocoder_song.py) | The script behind the first piece recorded to tape. |
@@ -220,7 +214,7 @@ may use, and put its sound back, with every knob as it stood; one records on the
 ## Documentation
 
 - [docs/setup.md](docs/setup.md): install, Field settings, every client, modes, CLI, secrets, files.
-- [docs/tools.md](docs/tools.md): capabilities and all 61 tools, grouped.
+- [docs/tools.md](docs/tools.md): capabilities and all 60 tools, grouped.
 - [docs/listening.md](docs/listening.md): measurements, the soundcheck, spectrograms, and what a listening model's words are worth.
 - [docs/device.md](docs/device.md): the device brief and what was measured on a real Field (served to the model as `get_guide("device")`).
 - [docs/reference/](docs/reference/README.md): how to add your own copy of Teenage Engineering's user guide and MIDI tables; they are not distributed here.

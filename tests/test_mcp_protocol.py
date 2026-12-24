@@ -20,7 +20,6 @@ from PIL import Image as PILImage
 
 from op_bridge import server as srv, session
 from op_bridge.player import TakeResult
-from op_bridge.score import Automation, Note, Score, validate
 from op_bridge.session import Config, read_state, session_dir
 from tests.virtual_field import VirtualField, connect, preset, shelve
 
@@ -93,7 +92,7 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
     async with Client(srv._server) as c:
         res = await c.list_tools()
         tools = {t.name: t for t in res.tools}
-        assert len(tools) == 61 and "hear_take" in tools
+        assert len(tools) == 60 and "hear_take" in tools
         assert res.ttl_ms == 3_600_000 and res.cache_scope == "public", "the tool list never changes while the server runs"
         assert all(t.title for t in res.tools) and tools["record_to_tape"].title == "Record to tape"
         play = tools["play"].input_schema
@@ -250,23 +249,11 @@ async def test_master_effect_form_remembers_the_answer(home, field_log):
 
 # --------------------------------------------------------------------------- guards the review found open
 
-def test_guided_mode_gaps_are_closed(home):
-    cfg = Config.load(); cfg.mode = "guided"; cfg.constraints.allow_sound_select = False; cfg.constraints.allow_transport = False; cfg.save()
+def test_controls_that_have_their_own_tool_are_sent_there(home):
     with pytest.raises(ToolError, match="select_sound"):
         srv.set_parameters({"slot_select": 3})
     with pytest.raises(ToolError, match="set_tempo"):
         srv.set_parameters({"tempo": 60})
-    score = Score(tempo=100, notes=[Note(start=0, duration=1, pitch="C4")], cc=[Automation(param="slot_select", points=[[0, 3]])], send_clock=False)
-    assert any("selects a sound" in p for p in validate(score, cfg))
-    out = srv.compile_drum_pattern(BEAT)
-    assert out["problems"] == [] and out["score"]["send_clock"] is False, "transport is the human's: the clock is dropped and the beat still plays"
-    with pytest.raises(ToolError, match="list of strings"):
-        srv.set_constraints({"allowed_slots": "synth 1"})
-    with pytest.raises(ToolError, match="takes numbers"):
-        srv.set_constraints({"tempo": "fast"})
-    with pytest.raises(ToolError, match="true or false"):
-        srv.set_constraints({"allow_master": "no"})
-    assert Config.load().constraints.tempo is None and Config.load().constraints.allowed_slots is None
 
 
 def test_ids_stay_where_they_belong(home):

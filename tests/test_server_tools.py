@@ -2,7 +2,7 @@
 
 Every test runs the real tool functions (the wrapped ones the server registers) against real files. No test opens
 the MIDI or audio device: the tools that would reach the Field are exercised only on the paths that refuse or return
-before the device is touched (guided-mode refusals, score validation)."""
+before the device is touched (score validation)."""
 import json
 import os
 
@@ -75,13 +75,6 @@ def test_author_sampler_preset_refusals_reach_the_model_as_tool_errors(home, tmp
         srv.author_sampler_preset(long, "x", slot="synth 9", truncate=True)
     with pytest.raises(ToolError, match="direction"):
         srv.author_sampler_preset(long, "x", direction="backwards", truncate=True)
-    # guided mode: sound design reserved, then a slot outside the allowed list
-    cfg = Config.load(); cfg.mode = "guided"; cfg.constraints.allow_sound_design = False; cfg.save()
-    with pytest.raises(ToolError, match="human"):
-        srv.author_sampler_preset(long, "x", slot="synth 1", truncate=True)
-    cfg.constraints.allow_sound_design = True; cfg.constraints.allowed_slots = ["synth 2"]; cfg.save()
-    with pytest.raises(ToolError, match="allowed_slots"):
-        srv.author_sampler_preset(long, "x", slot="synth 1", truncate=True)
     assert srv.author_sampler_preset(long, "ok", truncate=True)["sound"] == "cut", "that very sound is there already"
 
 
@@ -118,9 +111,8 @@ def test_sample_from_take_cuts_into_the_session_samples_folder(home, tmp_path):
 def test_sequencer_tools_without_the_device(home):
     cat = srv.list_sequencers()
     assert len(cat) == 7 and cat == SQ.sequencer_catalog()
-    cfg = Config.load(); cfg.mode = "guided"; cfg.constraints.key = "D minor"; cfg.constraints.allow_transport = False; cfg.save()
-    out = srv.run_sequencer([["C#4", "F4"]], beats=2, tempo=100)
-    assert out["played"] is False and out["problems"] == ["notes outside D minor: C#4"], "the clock is left out by itself where transport is the human's"
+    out = srv.run_sequencer([["C9", "F4"]], beats=2, tempo=100)
+    assert out["played"] is False and out["problems"] == ["pitch 120 is outside the useful range C1-C8"]
 
 
 def test_guides_and_human_steps_cover_sampling_and_sequencers(home):

@@ -45,15 +45,14 @@ async def test_tools_and_readonly_calls(home):
             await s.initialize()
             tools = await s.list_tools()
             names = {t.name for t in tools.tools}
-            for expected in ("get_status", "get_guide", "play", "record_to_tape", "author_synth_preset", "load_sounds", "keep_sound", "capture_seed", "set_constraints", "backup_tape",
+            for expected in ("get_status", "get_guide", "play", "record_to_tape", "author_synth_preset", "load_sounds", "keep_sound", "capture_seed", "backup_tape",
                              "author_sampler_preset", "sample_from_take", "run_sequencer", "score_from_take", "list_sequencers",
                              "job_status", "list_jobs", "cancel_job", "measure_take", "speech_intelligibility", "sounds", "describe_sound", "soundcheck"):
                 assert expected in names, expected
             st = await s.call_tool("get_status", {})
             data = st.structured_content or json.loads(_text(st))
-            assert data["mode"] in ("freeform", "guided")
             assert data["field"]["connected"] is False, "a test that is not about the Field must not find one"
-            assert "constraints" in data
+            assert "mode" not in data and "constraints" not in data
             g = await s.call_tool("get_guide", {"topic": "score"})
             assert "tempo" in _text(g)
             m = await s.call_tool("search_manual", {"query": "usb audio modes"})
@@ -104,28 +103,6 @@ async def test_sampler_and_sequencer_tools_over_stdio(home, tmp_path):
             hc = await s.call_tool("run_sequencer", {"chords": [["C3", "E3", "G3", "B3", "D4", "F4", "A4", "C5", "E5"]], "beats": 2, "tempo": 120})
             hd = hc.structured_content or json.loads(_text(hc))
             assert hd["played"] is False and hd["problems"]
-
-
-@pytest.mark.anyio
-async def test_guided_mode_blocks_reserved_tools(home):
-    from op_bridge.session import Config
-    cfg = Config.load(); cfg.mode = "guided"; cfg.constraints.allow_master = False; cfg.constraints.allow_transport = False; cfg.constraints.key = "D minor"; cfg.save()
-    try:
-        async with stdio_client(_params(home)) as (r, w):
-            async with ClientSession(r, w) as s:
-                await s.initialize()
-                res = await s.call_tool("set_master", {"values": {"drive": 100}})
-                assert res.is_error, "master bus should be reserved for the human in guided mode"
-                assert "human" in _text(res).lower()
-                v = await s.call_tool("validate_score", {"score": {"tempo": 100, "notes": [{"start": 0, "duration": 1, "pitch": "C#4"}]}})
-                vd = v.structured_content or json.loads(_text(v))
-                assert vd["ok"] is False and any("D minor" in p for p in vd["problems"])
-                t = await s.call_tool("set_constraints", {"changes": {"allow_master": True, "max_polyphony": 4}})
-                td = t.structured_content or json.loads(_text(t))
-                assert td["constraints"]["allow_master"] is False, "the model must not be able to loosen constraints"
-                assert td["constraints"]["max_polyphony"] == 4
-    finally:
-        cfg = Config.load(); cfg.mode = "freeform"; cfg.constraints.__init__(); cfg.save()
 
 
 @pytest.mark.anyio

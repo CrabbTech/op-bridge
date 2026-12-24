@@ -269,8 +269,7 @@ SOUNDS_GUIDE = """Sounds: which there are, what each is good for, how to choose,
 
 QUICKSTART = """Quickstart: a piece on the Field in five moves (about a minute of reading; the other guides are on demand).
 
-1. get_status: is the Field connected, which mode (freeform or guided) and constraints, what the bridge last
-   set (slots, tempo), any running job. Read get_guide("score") before writing notes. Ask the human for nothing yet.
+1. get_status: is the Field connected, what the bridge last set (slots, tempo), any running job. Read get_guide("score") before writing notes. Ask the human for nothing yet.
    A seed (capture_seed: what they played for you) comes first: build on its chords, key and tempo.
 2. Choose the sounds for this song: soundcheck() reads what the sixteen slots hold now and says what each sound is good for and
    how to write for it. Do it for every song, because the human changes the sounds. The library has more: sounds(find="...")

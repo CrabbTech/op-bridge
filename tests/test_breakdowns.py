@@ -18,7 +18,7 @@ from mcp.server.mcpserver.exceptions import ToolError
 
 from op_bridge import library as LB, mtp, presets as P, server as srv, session, speech as SP
 from op_bridge.jobs import Cancelled
-from tests.test_guided_mode import PLAYED, REFUSED, _wav
+from tests.test_calls_on_the_field import PLAYED, SET, _wav
 from tests.test_server_end import _hanging
 from tests.virtual_field import VirtualField, connect, preset, shelve
 
@@ -172,7 +172,7 @@ def no_loop_without_an_end():
     signal.alarm(0); signal.signal(signal.SIGALRM, before)
 
 
-CALLS = {**{tool: args for tool, args in {**REFUSED, **PLAYED}.items() if tool not in ("remove_sound",)}, "capture_seed": {"wait_seconds": 5, "max_seconds": 5}, "get_status": {},
+CALLS = {**{tool: args for tool, args in {**SET, **PLAYED}.items() if tool not in ("remove_sound",)}, "capture_seed": {"wait_seconds": 5, "max_seconds": 5}, "get_status": {},
          "soundcheck of a kit": {"slots": ["drum 2"], "hear": False}, "soundcheck of the library": {"sounds": ["x"], "hear": False}, "a take on the tape": {"score": LINE}}
 OF = {"soundcheck of a kit": "soundcheck", "soundcheck of the library": "soundcheck", "a take on the tape": "record_to_tape"}
 
