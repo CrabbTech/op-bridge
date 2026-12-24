@@ -26,38 +26,37 @@ from __future__ import annotations
 
 import math
 import os
-import re
 import struct
 import time
 from typing import Any
 
 from . import presets as P
+from .analysis import resample
+from .notes import midi_to_name, pitch_to_midi
 from .presets import PresetFile, RAW_MAX
 
 # --------------------------------------------------------------------------- specification
 
 SAMPLER_SAMPLERATE = 44100
 SAMPLER_MAX_SECONDS = 6.0
-SAMPLER_SPAN_FRAMES = int(SAMPLER_MAX_SECONDS * SAMPLER_SAMPLERATE)   # 264600: the frame that knob value 32767 addresses
+SAMPLER_SPAN_FRAMES = int(SAMPLER_MAX_SECONDS * SAMPLER_SAMPLERATE)   # 264600: the frame that knob value 32767 addresses, and of a longer sample the Field keeps no more
 SAMPLER_POSITION_MAX = RAW_MAX                                         # 32767
 SAMPLER_UNIT_FRAMES = SAMPLER_SPAN_FRAMES / SAMPLER_POSITION_MAX       # 8.0752 frames per knob unit
 SAMPLER_UNIT_SECONDS = SAMPLER_MAX_SECONDS / SAMPLER_POSITION_MAX      # 0.1831 ms per knob unit
-SAMPLER_KNOBS = ["start", "loop in", "loop out", "end"]                # T1 page, knobs[0..3]
-SAMPLER_KNOBS_SHIFT = ["direction", "fine tune", "loop fade", "gain"]  # shift page, knobs[4..7] (manual page 20)
 
-# Shift page conventions, from the Field's import writer and the factory files.
+# Shift page conventions (knobs[4..7]: direction, fine tune, loop fade, gain), from the Field's import writer and the factory files.
 SAMPLER_DIRECTION_FORWARD = 12000            # the Field's import default; 8192 (pipe dream, suitcase) is forward too
 SAMPLER_DIRECTION_FORWARD_VALUES = (12000, 8192)
 SAMPLER_DIRECTION_REVERSE = 24576            # UNVERIFIED: no Field-written file plays reversed. TE stores N-way switches as bin centres
                                              # (drum playmode 4096/12288/20480), so reverse is expected in the upper half, 24576 as its centre.
 SAMPLER_FINE_TUNE_CENTRE = 0                 # import default; bipolar like other TE detune knobs; cents per unit unknown
-SAMPLER_LOOP_FADE_OFF = 0                    # import default (no crossfade); factory values up to 27328
-SAMPLER_GAIN_UNITY = 8192                    # import default, the same convention as drum volume; factory make-up gains 9173..17138
-SAMPLER_GAIN_MAX = RAW_MAX / SAMPLER_GAIN_UNITY   # 4.0x if the curve is linear (hypothesis; only unity is certain)
+SAMPLER_LOOP_FADE_OFF = 0                    # import default (no crossfade)
+SAMPLER_LOOP_FADE_SEEN = 27328               # the longest in a file the Field wrote
+SAMPLER_GAIN_UNITY = 8192                    # import default, the same convention as drum volume; factory make-up gains 9173..17138.
+                                             # The knob's top is 4x if the curve is linear (a hypothesis; only unity is certain)
 SAMPLER_FADE_DEFAULT = 0                     # the JSON "fade" key, not the loop-fade knob: the Field's import writer omits it or writes 0
                                              # (0 in 130339-replaced/synth/8.aif, absent from the three other imports); factory files hold
                                              # large values of unknown meaning (134217728, 210526481, 213208224)
-SAMPLER_NAME_MAX = P.PRESET_NAME_MAX         # 11: the longest name in any Field-written file ("baby string", "china whist", "2014-268#01")
 SAMPLER_QUIET_DBFS = -6.0                    # below this peak the sample is reported as quiet (docs/device.md: a -22 dBFS cut played 16 dB low)
 
 # What the Field itself writes when it turns arbitrary audio into a sampler slot (three such files in the backups:
@@ -82,13 +81,6 @@ SAMPLER_IMPORT_META: dict[str, Any] = {
     "type": "sampler",
 }
 
-_NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-_NOTE_RE = re.compile(r"^\s*([A-Ga-g])([#b]?)(-?\d+)\s*$")
-
-
-def _default_home(home: str | None) -> str:
-    return home or os.environ.get("OP_BRIDGE_HOME", os.path.expanduser("~/Music/op-bridge"))
-
 
 # --------------------------------------------------------------------------- position math
 
@@ -112,11 +104,6 @@ def sampler_frame_to_knob(frame: float, end: bool = False, samplerate: int = SAM
 def sampler_knob_to_frame(knob: int, samplerate: int = SAMPLER_SAMPLERATE) -> float:
     """T1 knob value -> sample frame (fractional): frame = knob / 32767 * 6 s * samplerate."""
     return knob / SAMPLER_POSITION_MAX * SAMPLER_MAX_SECONDS * samplerate
-
-
-def sampler_seconds_to_knob(seconds: float, end: bool = False) -> int:
-    """Seconds -> T1 knob value: knob = seconds / 6.0 * 32767 (one unit = 0.1831 ms). See sampler_frame_to_knob."""
-    return sampler_frame_to_knob(seconds * SAMPLER_SAMPLERATE, end=end)
 
 
 def sampler_knob_to_seconds(knob: int) -> float:
@@ -158,32 +145,11 @@ def sampler_positions(start_s: float = 0.0, loop_in_s: float | None = None, loop
 # --------------------------------------------------------------------------- pitch
 
 def note_number(note: int | str) -> int:
-    """MIDI note number from a name like C4, F#3, Bb2 (C4 = 60, A4 = 69) or an integer passed through. A MIDI number
-    sent as a string ("60", as remote clients often do) is read as the number."""
-    if isinstance(note, bool):
-        raise ValueError("note must be a name or a MIDI number")
-    if isinstance(note, int):
-        if not 0 <= note <= 127:
-            raise ValueError(f"MIDI note {note} outside 0..127")
-        return note
-    text = str(note).strip()
-    if text.lstrip("-").isdigit():
-        n = int(text)
-        if not 0 <= n <= 127:
-            raise ValueError(f"MIDI note {n} outside 0..127")
-        return n
-    m = _NOTE_RE.match(text)
-    if not m:
-        raise ValueError(f"cannot read note {note!r}; use a name like C4, F#3 or Bb2, or a MIDI number")
-    letter, accidental, octave = m.groups()
-    n = (int(octave) + 1) * 12 + _NOTE_NAMES.index(letter.upper()) + {"": 0, "#": 1, "b": -1}[accidental]
+    """pitch_to_midi for a sample's root: a name like C4, F#3 or Bb2, or a number, that must be a real MIDI note (0-127)."""
+    n = pitch_to_midi(note)
     if not 0 <= n <= 127:
         raise ValueError(f"note {note!r} is MIDI {n}, outside 0..127")
     return n
-
-
-def note_name(midi: int) -> str:
-    return _NOTE_NAMES[int(midi) % 12] + str(int(midi) // 12 - 1)
 
 
 def base_freq_from_note(note: int | str) -> float:
@@ -206,7 +172,7 @@ def note_from_base_freq(base_freq: float) -> float:
 def _pcm(preset: PresetFile):
     """The SSND audio as float32 (frames, channels) in -1..1, and the sample rate from COMM."""
     import numpy as np
-    ch, frames, _ = P._comm_fields(preset)
+    ch, frames, _ = P.comm_fields(preset)
     body = dict(preset.chunks).get(b"SSND", b"")
     data = np.frombuffer(body[8:], dtype="<i2")
     if ch > 0:
@@ -225,7 +191,7 @@ def sampler_region(preset: PresetFile) -> dict[str, Any]:
     m = preset.meta
     if m.get("type") != "sampler":
         raise ValueError(f"not a sampler preset (type {m.get('type')!r})")
-    ch, frames, bits = P._comm_fields(preset)
+    ch, frames, bits = P.comm_fields(preset)
     knobs = list(m.get("knobs", [0] * 8)) + [0] * 8
     start, loop_in, loop_out, end = knobs[:4]
     direction, fine_tune, loop_fade, gain = knobs[4:8]
@@ -243,7 +209,7 @@ def sampler_region(preset: PresetFile) -> dict[str, Any]:
         "direction": "forward" if direction < 16384 else "reverse (inferred, unverified)",
         "fine_tune": round(fine_tune / RAW_MAX, 4), "loop_fade": round(loop_fade / RAW_MAX, 4),
         "gain": round(gain / SAMPLER_GAIN_UNITY, 4),
-        "base_freq": bf, "root_midi": round(midi, 3), "root_note": note_name(round(midi)),
+        "base_freq": bf, "root_midi": round(midi, 3), "root_note": midi_to_name(round(midi)),
         "octave": m.get("octave", 0), "fade": m.get("fade"),
     }
     if frames and b"SSND" in dict(preset.chunks):
@@ -255,14 +221,13 @@ def check_sampler_preset(preset: PresetFile) -> list[str]:
     """Problems that would make a sampler preset unlike anything the Field writes; empty when it matches the spec.
 
     The Field validates values per engine and demotes a preset to a plain sample when something is out of range
-    (docs/device.md round five), so this is the guard to run before a file is staged."""
+    (docs/device.md round five), so this is the guard to run before a file goes onto it."""
     m = preset.meta
     problems: list[str] = []
     if m.get("type") != "sampler":
         return [f"type {m.get('type')!r} is not sampler"]
-    ch, frames, bits = P._comm_fields(preset)
-    if bits != 16:
-        problems.append(f"COMM bits {bits}, the Field writes 16")
+    ch, frames, _ = P.comm_fields(preset)
+    problems += P.check_synth(preset)
     if ch not in (1, 2):
         problems.append(f"COMM channels {ch}, the Field writes 1 or 2")
     if frames == 0:
@@ -271,9 +236,7 @@ def check_sampler_preset(preset: PresetFile) -> list[str]:
         problems.append(f"{frames} frames ({frames / SAMPLER_SAMPLERATE:.2f} s); the region knobs address at most {SAMPLER_SPAN_FRAMES} (6 s)")
     for cid, body in preset.chunks:
         if cid == b"COMM" and (len(body) != 64 or body[18:22] != b"sowt"):
-            problems.append("COMM must be the Field's 64-byte 'sowt' layout (presets._comm)")
-    if m.get("synth_version") != 3:
-        problems.append(f"synth_version {m.get('synth_version')!r}, the Field writes 3")
+            problems.append("COMM must be the Field's 64-byte 'sowt' layout (presets.comm_chunk)")
     if not isinstance(m.get("stereo"), bool) or (ch in (1, 2) and m.get("stereo") != (ch == 2)):
         problems.append(f"stereo must be a boolean equal to (channels == 2); channels {ch}, stereo {m.get('stereo')!r}")
     bf = m.get("base_freq")
@@ -281,84 +244,17 @@ def check_sampler_preset(preset: PresetFile) -> list[str]:
         problems.append(f"base_freq {bf!r} must be a frequency in Hz (the Field writes 261.6256, 440.0, 523.2511)")
     if "fade" in m and not (isinstance(m["fade"], int) and m["fade"] >= 0):
         problems.append(f"fade {m['fade']!r} must be a non-negative integer (0 is what the Field's import writer puts)")
-    if not (isinstance(m.get("octave"), int) and -4 <= m["octave"] <= 4):
-        problems.append(f"octave {m.get('octave')!r} outside -4..4")
-    name = m.get("name")
-    if not isinstance(name, str) or not name:
-        problems.append("name must be a non-empty string")
-    elif len(name) > SAMPLER_NAME_MAX:
-        problems.append(f"name {name!r} is longer than {SAMPLER_NAME_MAX} characters, the longest the Field has written")
-    elif P._NAME_DISALLOWED.search(name):
-        problems.append(f"name {name!r} uses characters the Field has never written (only lowercase letters, digits, space, '-' and '#')")
     knobs = m.get("knobs")
-    if not (isinstance(knobs, list) and len(knobs) == 8 and all(isinstance(v, int) and not isinstance(v, bool) for v in knobs)):
-        problems.append("knobs must be 8 integers")
-    else:
+    if isinstance(knobs, list) and len(knobs) == 8 and all(isinstance(v, int) for v in knobs):
         s, li, lo, e = knobs[:4]
         if not (0 <= s <= li <= lo <= e <= SAMPLER_POSITION_MAX):
             problems.append(f"region {knobs[:4]} must satisfy 0 <= start <= loop in <= loop out <= end <= 32767")
         elif frames and e > sampler_frame_to_knob(frames, end=True) + 1:
             problems.append(f"end {e} is {sampler_knob_to_seconds(e):.4f} s but the sample is {frames / SAMPLER_SAMPLERATE:.4f} s long")
-        if not 0 <= knobs[4] <= RAW_MAX:
-            problems.append(f"direction {knobs[4]} outside 0..32767")
-        if not -RAW_MAX <= knobs[5] <= RAW_MAX:
-            problems.append(f"fine tune {knobs[5]} outside -32767..32767")
-        if not 0 <= knobs[6] <= RAW_MAX:
-            problems.append(f"loop fade {knobs[6]} outside 0..32767")
-        if not 0 <= knobs[7] <= RAW_MAX:
-            problems.append(f"gain {knobs[7]} outside 0..32767")
-    adsr = m.get("adsr")
-    if not (isinstance(adsr, list) and len(adsr) == 8 and all(isinstance(v, int) and 0 <= v <= RAW_MAX for v in adsr)):
-        problems.append("adsr must be 8 integers 0..32767")
-    for block, types in (("fx", P.FX_TYPES), ("lfo", P.LFO_TYPES)):
-        if not (isinstance(m.get(f"{block}_params"), list) and len(m[f"{block}_params"]) == 8 and all(isinstance(v, int) for v in m[f"{block}_params"])):
-            problems.append(f"{block}_params must hold 8 integers")
-        if m.get(f"{block}_type") not in types:
-            problems.append(f"{block}_type {m.get(f'{block}_type')!r} unknown; known: {sorted(types)}")
-        if m.get(f"{block}_active") not in (True, False, 0, 1):
-            problems.append(f"{block}_active must be a boolean")
+        for label, v in (("direction", knobs[4]), ("loop fade", knobs[6]), ("gain", knobs[7])):         # fine tune alone goes below 0
+            if v < 0:
+                problems.append(f"{label} {v} outside 0..32767")
     return problems
-
-
-# --------------------------------------------------------------------------- templates
-
-def _is_field_import(meta: dict[str, Any]) -> bool:
-    """True for a file the Field's own import writer produced (audio dropped into a slot, no key held)."""
-    k = meta.get("knobs") or []
-    return (meta.get("type") == "sampler" and len(k) == 8 and k[4:8] == [SAMPLER_DIRECTION_FORWARD, SAMPLER_FINE_TUNE_CENTRE, SAMPLER_LOOP_FADE_OFF, SAMPLER_GAIN_UNITY]
-            and k[0] == k[1] == 0 and k[2] == k[3] and meta.get("adsr") == SAMPLER_IMPORT_ADSR and meta.get("fx_type") == "delay"
-            and meta.get("lfo_type") == "tremolo" and not meta.get("fx_active") and not meta.get("lfo_active"))
-
-
-def sampler_template(home: str | None = None) -> tuple[dict[str, Any], str]:
-    """Metadata of a sampler preset the Field wrote, and where it came from, to start authoring from.
-
-    Prefers a file the Field's own import writer produced (shift page [12000, 0, 0, 8192], delay off, tremolo off,
-    adsr [64, 10746, 32767, 10000, ...]): that is what the Field itself writes when it turns audio into a sampler
-    slot, so it is the neutral starting point. Otherwise any Field-written sampler preset (presets.factory_example),
-    whose shift page, FX and LFO then carry that preset's own settings. Otherwise the same import values as a literal
-    (SAMPLER_IMPORT_META), which the tests hold equal to a Field-written file."""
-    home = _default_home(home)
-    root = os.path.join(home, "field-backup")
-    if os.path.isdir(root):
-        for d in sorted(os.listdir(root), reverse=True):
-            for sub in ("synth/user", "synth/snapshot", "synth"):
-                dd = os.path.join(root, d, sub)
-                if not os.path.isdir(dd):
-                    continue
-                for f in sorted(os.listdir(dd)):
-                    if not f.endswith(".aif") or f.startswith("."):
-                        continue
-                    try:
-                        pf = P.read_preset(os.path.join(dd, f))
-                    except Exception:
-                        continue
-                    if _is_field_import(pf.meta):
-                        return dict(pf.meta), os.path.join(dd, f)
-        src = P.factory_example(home, "sampler")
-        if src:
-            return dict(P.read_preset(src).meta), src
-    return {k: (list(v) if isinstance(v, list) else v) for k, v in SAMPLER_IMPORT_META.items()}, "SAMPLER_IMPORT_META (the Field's import defaults; no Field-written sampler file in the backups)"
 
 
 # --------------------------------------------------------------------------- audio
@@ -368,7 +264,6 @@ def load_sample_audio(path: str, samplerate: int = SAMPLER_SAMPLERATE, max_frame
     stereo stays stereo, more channels keep the first two. With `max_frames`, reads only what fits."""
     import numpy as np
     import soundfile as sf
-    from math import gcd
     info = sf.info(path)
     sr = int(info.samplerate)
     want = None
@@ -382,9 +277,7 @@ def load_sample_audio(path: str, samplerate: int = SAMPLER_SAMPLERATE, max_frame
         x = x[:, :2]
         notes["channels_kept"] = "first two of %d" % info.channels
     if sr != samplerate:
-        from scipy.signal import resample_poly
-        g = gcd(sr, samplerate)
-        x = resample_poly(x, samplerate // g, sr // g, axis=0).astype(np.float32)
+        x = resample(x, sr, samplerate).astype(np.float32)
         notes["resampled"] = f"{sr} -> {samplerate} Hz"
     if max_frames is not None and len(x) > max_frames:
         x = x[:max_frames]
@@ -396,7 +289,7 @@ def _aifc_chunks(pcm, samplerate: int = SAMPLER_SAMPLERATE) -> list[tuple[bytes,
     import numpy as np
     pcm16 = (np.clip(pcm, -1.0, 1.0) * 32767).astype("<i2")   # 'sowt' = little-endian 16-bit
     fver = struct.pack(">I", 0xA2805140)
-    comm = P._comm(int(pcm16.shape[1]), int(len(pcm16)), samplerate)
+    comm = P.comm_chunk(int(pcm16.shape[1]), int(len(pcm16)), samplerate)
     ssnd = struct.pack(">II", 0, 0) + pcm16.tobytes()
     return [(b"FVER", fver), (b"COMM", comm), (b"SSND", ssnd)]
 
@@ -405,17 +298,17 @@ def _aifc_chunks(pcm, samplerate: int = SAMPLER_SAMPLERATE) -> list[tuple[bytes,
 
 def make_sampler_preset(wav_path: str, name: str, root_note: int | str = "C4", start_s: float | None = None, loop_in_s: float | None = None,
                         loop_out_s: float | None = None, end_s: float | None = None, loop: bool = True, direction: str = "forward",
-                        gain: float | None = None, fine_tune: float = 0.0, loop_fade: float | None = None, octave: int = 0,
+                        gain: float | None = None, fine_tune: float = 0.0, loop_fade: float | None = None,
                         fx: str | None = None, lfo: str | None = None, fx_active: bool | None = None, lfo_active: bool | None = None,
-                        adsr: list[float] | None = None, root_hz: float | None = None, truncate: bool = False,
-                        catalog_path: str | None = None, home: str | None = None) -> tuple[PresetFile, dict[str, Any]]:
+                        adsr: list[float | None] | None = None, root_hz: float | None = None, truncate: bool = False, voice: P.Voice | None = None,
+                        fx_knobs: list[float | None] | None = None, lfo_knobs: list[float | None] | None = None) -> tuple[PresetFile, dict[str, Any]]:
     """Build a synth sampler preset from an audio file on this computer. Returns (preset, what was derived).
 
     The audio is resampled to 44.1 kHz and stored as 16-bit; mono stays mono, stereo stays stereo. The synth
     sampler holds 6 s at most (264,600 frames): longer audio raises ValueError unless `truncate` is set (cut
     the take first with the sample_from_take tool, trim_take here). Every value that is not the region, the name
-    or the root comes from a file the Field wrote (sampler_template), because the Field demotes presets with
-    out-of-range values to samples. The Field plays the sample at its recorded level: a quiet cut (peak below
+    or the root is what the Field's own import writer puts (SAMPLER_IMPORT_META), because the Field demotes
+    presets with out-of-range values to samples. The Field plays the sample at its recorded level: a quiet cut (peak below
     about -6 dBFS) is reported under notes["level"], since an authored preset once came out 16 dB quiet that way.
 
     root_note: the key (name like C4, or MIDI number) that plays the sample at its recorded speed; base_freq is
@@ -427,19 +320,13 @@ def make_sampler_preset(wav_path: str, name: str, root_note: int | str = "C4", s
     direction: "forward" (12000) or "reverse" (24576, unverified).  fine_tune: -1..1 of the encoder (0 = centre;
       scale unknown).  loop_fade: 0..1 of the encoder (None keeps the template's, 0 for the import default).
     gain: linear multiplier, 1.0 = unity = 8192 (None keeps the template's; curve above unity unverified).
-    fx / lfo: a type from the catalog; its parameters are the last Field-written example. fx_active / lfo_active
-      default to on when a type is requested, otherwise the template's flag (off for the import default).
-    adsr: attack, decay, sustain, release as 0..1 fractions within the ranges the Field has written.
+    fx, fx_knobs, fx_active and the lfo ones: presets.set_block (a type is on when named; the import default is off).
+    adsr: attack, decay, sustain, release as 0..1 fractions of their encoders; voice: the page behind
+      it (presets.set_envelope).
     """
     import numpy as np
-    home = _default_home(home)
-    catalog_path = catalog_path or os.path.join(home, "engine-catalog.json")
     if direction not in ("forward", "reverse"):
         raise ValueError(f"direction must be 'forward' or 'reverse', not {direction!r}")
-    if fx is not None and fx not in P.FX_TYPES:
-        raise ValueError(f"unknown fx {fx!r}; known: {sorted(P.FX_TYPES)}")
-    if lfo is not None and lfo not in P.LFO_TYPES:
-        raise ValueError(f"unknown lfo {lfo!r}; known: {sorted(P.LFO_TYPES)}")
     if not loop and (loop_in_s is not None or loop_out_s is not None):
         raise ValueError("loop=False and loop points given; drop one or the other")
     if not isinstance(name, str) or not name.strip():
@@ -471,17 +358,13 @@ def make_sampler_preset(wav_path: str, name: str, root_note: int | str = "C4", s
                           f"preset recorded at -22 dBFS came out about 16 dB quiet): normalize the cut (sample_from_take normalize_db=-1.0) "
                           f"or pass gain above 1.0")
 
-    # template: a file the Field wrote
-    meta, template_from = sampler_template(home)
-    notes["template_from"] = template_from
-    meta.pop("original_folder", None)
+    meta: dict[str, Any] = {k: (list(v) if isinstance(v, list) else v) for k, v in SAMPLER_IMPORT_META.items()}
     meta["type"] = "sampler"
     meta["synth_version"] = 3
     name, name_note = P.normalize_preset_name(name)
     if name_note:
         notes["name_truncated"] = name_note
     meta["name"] = name
-    meta["octave"] = int(max(-4, min(4, octave)))
     meta["stereo"] = channels == 2
     meta["fade"] = SAMPLER_FADE_DEFAULT
 
@@ -495,7 +378,7 @@ def make_sampler_preset(wav_path: str, name: str, root_note: int | str = "C4", s
     else:
         base_freq = base_freq_from_note(midi)
     meta["base_freq"] = round(base_freq, 6)
-    notes["root"] = {"note": note_name(midi), "midi": midi, "base_freq": meta["base_freq"]}
+    notes["root"] = {"note": midi_to_name(midi), "midi": midi, "base_freq": meta["base_freq"]}
 
     # region
     if loop:
@@ -521,6 +404,8 @@ def make_sampler_preset(wav_path: str, name: str, root_note: int | str = "C4", s
         unverified.append("fine tune scale (cents per unit) is unknown; 0 is the Field's default")
     if loop_fade is not None:
         knobs[6] = P.pct_to_raw(float(loop_fade))
+        if knobs[6] > SAMPLER_LOOP_FADE_SEEN:
+            unverified.append(f"loop fade {knobs[6]}: the longest in a file the Field wrote is {SAMPLER_LOOP_FADE_SEEN} ({SAMPLER_LOOP_FADE_SEEN / RAW_MAX:.2f})")
     if gain is not None:
         if gain < 0:
             raise ValueError("gain must be a non-negative multiplier (1.0 = unity)")
@@ -531,39 +416,13 @@ def make_sampler_preset(wav_path: str, name: str, root_note: int | str = "C4", s
     notes["shift"] = {"direction": knobs[4], "fine_tune": knobs[5], "loop_fade": knobs[6], "gain": knobs[7],
                       "gain_linear": round(knobs[7] / SAMPLER_GAIN_UNITY, 3)}
 
-    # envelope
-    adsr_raw = list(meta.get("adsr") or SAMPLER_IMPORT_ADSR)[:8]
-    adsr_raw += [0] * (8 - len(adsr_raw))
-    if adsr is not None:
-        rng = P.adsr_ranges(catalog_path) or [(64, 16320), (64, 16320), (0, 32767), (64, 16320)]
-        for i, frac in enumerate(list(adsr)[:4]):
-            lo, hi = rng[i]
-            adsr_raw[i] = int(round(lo + (hi - lo) * max(0.0, min(1.0, float(frac)))))
-        notes["adsr_ranges_used"] = [list(r) for r in rng[:4]]
-    meta["adsr"] = [int(v) for v in adsr_raw]
-
-    # fx and lfo blocks from Field-written examples
-    if fx is not None and fx != meta.get("fx_type"):
-        ex = P.catalog_examples(catalog_path, "fx", fx)
-        if not ex:
-            raise ValueError(f"no Field-written example of FX {fx!r}; known: {P.known_engine_ids(catalog_path)['fx']}")
-        meta["fx_type"] = fx
-        meta["fx_params"] = [int(v) for v in ex[-1]["params"]]
-        notes["fx_from"] = ex[-1]["from"]
-    meta["fx_active"] = bool(fx_active) if fx_active is not None else (True if fx is not None else bool(meta.get("fx_active", False)))
-    if lfo is not None and lfo != meta.get("lfo_type"):
-        ex = P.catalog_examples(catalog_path, "lfo", lfo)
-        if not ex:
-            raise ValueError(f"no Field-written example of LFO {lfo!r}; known: {P.known_engine_ids(catalog_path)['lfo']}")
-        meta["lfo_type"] = lfo
-        meta["lfo_params"] = [int(v) for v in ex[-1]["params"]]
-        notes["lfo_from"] = ex[-1]["from"]
-    meta["lfo_active"] = bool(lfo_active) if lfo_active is not None else (True if lfo is not None else bool(meta.get("lfo_active", False)))
-    meta["fx_params"] = [int(v) for v in (list(meta.get("fx_params") or [8000] * 8) + [0] * 8)[:8]]
-    meta["lfo_params"] = [int(v) for v in (list(meta.get("lfo_params") or [0] * 8) + [0] * 8)[:8]]
-    meta["mtime"] = float(int(time.time()))
     if unverified:
         notes["unverified"] = unverified
+    meta.setdefault("adsr", list(SAMPLER_IMPORT_ADSR))
+    P.set_envelope(meta, adsr, voice, notes)
+    P.set_block(meta, "fx", fx, fx_active, fx_knobs, notes)
+    P.set_block(meta, "lfo", lfo, lfo_active, lfo_knobs, notes)
+    meta["mtime"] = float(int(time.time()))
 
     preset = PresetFile(form_type=b"AIFC", chunks=_aifc_chunks(pcm), meta=meta)
     problems = check_sampler_preset(preset)

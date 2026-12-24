@@ -28,7 +28,6 @@ def home(tmp_path, monkeypatch):
     monkeypatch.setenv("OP_BRIDGE_HOME", str(d))
     monkeypatch.setattr(session, "HOME", str(d))
     monkeypatch.setattr(srv, "HOME", str(d))
-    monkeypatch.setattr(srv, "CATALOG", str(d / "engine-catalog.json"))
     return str(d)
 
 
@@ -41,22 +40,24 @@ def _wav(path, seconds, samplerate=48000, hz=220.0, channels=2):
     return str(path)
 
 
-def test_author_sampler_preset_stages_a_field_shaped_file(home, tmp_path):
+def _file(home, name):
+    return P.read_preset(os.path.join(home, "library", "synth", f"{name}.aif"))
+
+
+def test_author_sampler_preset_makes_a_field_shaped_file(home, tmp_path):
     wav = _wav(tmp_path / "pluck.wav", 1.5, channels=1)
-    out = srv.author_sampler_preset(8, wav, "opb pluck long name", root_note="A3", start_s=0.0, loop_in_s=0.2, loop_out_s=1.0, end_s=1.5)
-    assert out["staged"] == os.path.join(home, "staging", "synth", "8.aif") and os.path.exists(out["staged"])
-    assert out["slot"] == 8 and out["preset"]["engine"] == "sampler" and out["preset"]["kind"] == "synth"
-    assert out["preset"]["name"] == "opb pluck l" and "name_truncated" in out["derived"]
-    assert out["next"].startswith("call install_presets")
+    out = srv.author_sampler_preset(wav, "opb pluck long name", root_note="A3", start_s=0.0, loop_in_s=0.2, loop_out_s=1.0, end_s=1.5)
+    assert out["sound"] == "opb pluck lo" and out["preset"]["engine"] == "sampler" and out["preset"]["kind"] == "synth"
+    assert out["preset"]["name"] == "opb pluck lo" and "name_truncated" in out["derived"]
+    assert out["next"].startswith("load_sounds")
     r = out["region"]
     assert r["root_note"] == "A3" and abs(r["base_freq"] - 220.0) < 1e-3 and r["channels"] == 1 and r["seconds"] == 1.5
     assert abs(r["loop_in_s"] - 0.2) < 0.001 and abs(r["loop_out_s"] - 1.0) < 0.001 and abs(r["end_s"] - 1.5) < 0.001 and r["loops"]
-    # the staged file reads back as what the Field writes and passes the sampler validator
-    pre = P.read_preset(out["staged"])
+    # the file reads back as what the Field writes and passes the sampler validator
+    pre = _file(home, out["sound"])
     assert S.check_sampler_preset(pre) == [] and pre.meta["knobs"][4:8] == [12000, 0, 0, 8192]
-    assert P.staged_presets(home) == [{"kind": "synth", "slot": 8, "engine": "sampler", "name": "opb pluck l", "path": out["staged"]}]
     # the derived block surfaces what the file relied on that the device has not confirmed
-    rev = srv.author_sampler_preset(7, wav, "rev", direction="reverse", gain=1.5, loop=False)
+    rev = srv.author_sampler_preset(wav, "rev", direction="reverse", gain=1.5, loop=False)
     assert any("reverse" in u for u in rev["derived"]["unverified"]) and any("gain" in u for u in rev["derived"]["unverified"])
     assert rev["region"]["knobs"][1] == rev["region"]["knobs"][2] == rev["region"]["knobs"][3]
     json.dumps(out); json.dumps(rev)
@@ -65,23 +66,23 @@ def test_author_sampler_preset_stages_a_field_shaped_file(home, tmp_path):
 def test_author_sampler_preset_refusals_reach_the_model_as_tool_errors(home, tmp_path):
     long = _wav(tmp_path / "long.wav", 7.0, samplerate=44100)
     with pytest.raises(ToolError, match="6 s"):
-        srv.author_sampler_preset(1, long, "too long")
-    cut = srv.author_sampler_preset(1, long, "cut", truncate=True)
+        srv.author_sampler_preset(long, "too long")
+    cut = srv.author_sampler_preset(long, "cut", truncate=True)
     assert cut["region"]["frames"] == S.SAMPLER_SPAN_FRAMES and cut["derived"]["audio"]["truncated"] is True
     with pytest.raises(ToolError, match="FileNotFoundError"):
-        srv.author_sampler_preset(1, str(tmp_path / "missing.wav"), "x")
-    with pytest.raises(ToolError, match="slot 1-8"):
-        srv.author_sampler_preset(9, long, "x", truncate=True)
+        srv.author_sampler_preset(str(tmp_path / "missing.wav"), "x")
+    with pytest.raises(ToolError, match="no sound slot"):
+        srv.author_sampler_preset(long, "x", slot="synth 9", truncate=True)
     with pytest.raises(ToolError, match="direction"):
-        srv.author_sampler_preset(1, long, "x", direction="backwards", truncate=True)
+        srv.author_sampler_preset(long, "x", direction="backwards", truncate=True)
     # guided mode: sound design reserved, then a slot outside the allowed list
     cfg = Config.load(); cfg.mode = "guided"; cfg.constraints.allow_sound_design = False; cfg.save()
     with pytest.raises(ToolError, match="human"):
-        srv.author_sampler_preset(1, long, "x", truncate=True)
+        srv.author_sampler_preset(long, "x", slot="synth 1", truncate=True)
     cfg.constraints.allow_sound_design = True; cfg.constraints.allowed_slots = ["synth 2"]; cfg.save()
     with pytest.raises(ToolError, match="allowed_slots"):
-        srv.author_sampler_preset(1, long, "x", truncate=True)
-    assert srv.author_sampler_preset(2, long, "ok", truncate=True)["slot"] == 2
+        srv.author_sampler_preset(long, "x", slot="synth 1", truncate=True)
+    assert srv.author_sampler_preset(long, "ok", truncate=True)["sound"] == "cut", "that very sound is there already"
 
 
 def test_sample_from_take_cuts_into_the_session_samples_folder(home, tmp_path):
@@ -103,7 +104,7 @@ def test_sample_from_take_cuts_into_the_session_samples_folder(home, tmp_path):
     whole = srv.sample_from_take("take-20260926-120000", 0.0, name="whole")
     assert whole["seconds"] == 4.0
     # the cut goes straight into a sampler preset
-    out = srv.author_sampler_preset(3, res["sample"], "bell", root_note=60)
+    out = srv.author_sampler_preset(res["sample"], "bell", root_note=60)
     assert out["region"]["seconds"] == 1.5 and out["region"]["channels"] == 2 and out["preset"]["name"] == "bell"
     # auditions live in takes/ and seeds in seeds/; unknown ids are readable errors
     _wav(os.path.join(d, "seeds", "seed-1.wav"), 1.0, samplerate=44100)
@@ -116,23 +117,10 @@ def test_sample_from_take_cuts_into_the_session_samples_folder(home, tmp_path):
 
 def test_sequencer_tools_without_the_device(home):
     cat = srv.list_sequencers()
-    assert [c["name"] for c in cat] == list(SQ.SEQUENCER_NAMES) and cat == SQ.sequencer_catalog()
-    # hold_chord validates before it touches the device: nine notes exceed the Field's voices
-    out = srv.hold_chord(["C3", "E3", "G3", "B3", "D4", "F4", "A4", "C5", "E5"], beats=4, tempo=120)
-    assert out["played"] is False and any("simultaneous" in p for p in out["problems"])
-    with pytest.raises(ToolError, match="at least one pitch"):
-        srv.hold_chord([], beats=4, tempo=120)
+    assert len(cat) == 7 and cat == SQ.sequencer_catalog()
     cfg = Config.load(); cfg.mode = "guided"; cfg.constraints.key = "D minor"; cfg.constraints.allow_transport = False; cfg.save()
-    out = srv.hold_chord(["C#4", "F4"], beats=2, tempo=100)
-    assert out["played"] is False and any("D minor" in p for p in out["problems"])
-    # clock and CC 80 are transport: with allow_transport off the chord is refused unless send_clock is off
-    assert any("send_clock" in p and "transport" in p for p in out["problems"])
-    out = srv.hold_chord(["C#4", "F4"], beats=2, tempo=100, send_clock=False)
-    assert out["played"] is False and [p for p in out["problems"] if "send_clock" in p] == []
-    # song position: the transport gate refuses before any port is opened, and the pointer math is the module's
-    with pytest.raises(ToolError, match="human"):
-        srv.song_position(4)
-    assert SQ.song_position_message(4).pos == 16
+    out = srv.run_sequencer([["C#4", "F4"]], beats=2, tempo=100)
+    assert out["played"] is False and out["problems"] == ["notes outside D minor: C#4"], "the clock is left out by itself where transport is the human's"
 
 
 def test_guides_and_human_steps_cover_sampling_and_sequencers(home):
@@ -140,13 +128,11 @@ def test_guides_and_human_steps_cover_sampling_and_sequencers(home):
     words = len(sampler.split())
     assert 300 <= words <= 600, words
     for phrase in ("6 s", "32767", "264,600", "0.1831 ms", "2^31", "2434.79", "base_freq", "sample_from_take", "author_sampler_preset",
-                   "install_presets", "human_steps", "microphone", "ear", "11 characters", "unverified"):
+                   "load_sounds", "human_steps", "microphone", "ear", "12 characters", "unverified"):
         assert phrase in sampler, phrase
-    assert srv.get_guide("sequencers") == SQ.SEQUENCER_GUIDE and srv.get_guide("sequencer") == SQ.SEQUENCER_GUIDE
-    assert srv.get_guide("sampling") == sampler
-    assert "sampler" in srv.get_guide("nonsense") and "sequencers" in srv.get_guide("nonsense")
+    assert srv.get_guide("sequencers") == SQ.SEQUENCER_GUIDE
     assert 'get_guide("sampler")' in srv.get_guide("overview") and 'get_guide("sequencers")' in srv.get_guide("overview")
-    assert "sample_from_take" in srv.get_guide("workflow") and "hold_chord" in srv.get_guide("workflow")
+    assert "run_sequencer" in srv.get_guide("quickstart") and "tape_bounce" in srv.get_guide("quickstart")
     # human steps: the sequencer entries and the sampling entries are served, the old ones still format the channel
     for key in SQ.HUMAN_STEPS:
         assert srv.human_steps(key) == SQ.HUMAN_STEPS[key], key

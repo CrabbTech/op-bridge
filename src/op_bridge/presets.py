@@ -5,8 +5,8 @@ followed by JSON. The JSON holds the engine type, knob values, envelope, FX and 
 sound data (`SSND`) is a short sample for synth engines and the sample bank for sampler and
 drum kits. Values in the JSON are integers, mostly 0 to 32767, some bipolar.
 
-Slots are files: in disk mode the Field mounts as a volume with `synth/user/1.aif` to
-`8.aif` and `drum/user/1.aif` to `8.aif`. Writing a file there sets that slot.
+In its file mode the Field shows each slot as such a file, with every knob as it stands, and takes
+one into a slot the same way (mtp.py, library.py).
 """
 from __future__ import annotations
 
@@ -15,15 +15,31 @@ import os
 import re
 import struct
 import time
-from dataclasses import dataclass, field, asdict
-from typing import Any
+import unicodedata
+from collections.abc import Sequence
+from dataclasses import dataclass
+from typing import Any, Literal
+
+from pydantic import BaseModel, ConfigDict
+
+from .effects import EFFECTS
+from .notes import DRUM_FIRST_NOTE, DRUM_KEYS, field_key_name
 
 RAW_MAX = 32767
 
-# Preset names as the Field writes them: the 27 distinct names in the backups are at most 11 characters and use
+# Preset names as the Field writes them: the distinct names in the backups are at most 12 characters ("wobble pipes") and use
 # only lowercase letters, digits, space, '-' and '#' ("baby string", "china whist", "2014-268#01", "de4d-mall").
-PRESET_NAME_MAX = 11
-_NAME_DISALLOWED = re.compile(r"[^a-z0-9 \-#]+")
+PRESET_NAME_MAX = 12
+NAME_DISALLOWED = re.compile(r"[^a-z0-9 \-#]+")
+
+
+NAME_ON_SCREEN = 24          # the Field itself lets a preset be named longer than its own are, from firmware 1.6.7 on
+
+
+def name_on_screen(name: str) -> str:
+    """A name for the Field's screen: what it can write, without what it cannot, and not too long."""
+    plain = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode().lower()
+    return " ".join(NAME_DISALLOWED.sub(" ", plain).split())[:NAME_ON_SCREEN].strip() or "sound"
 
 
 def normalize_preset_name(name: str) -> tuple[str, str | None]:
@@ -32,7 +48,7 @@ def normalize_preset_name(name: str) -> tuple[str, str | None]:
     Raises ValueError when nothing usable is left."""
     if not isinstance(name, str):
         raise ValueError("name must be a string")
-    cleaned = " ".join(_NAME_DISALLOWED.sub(" ", name.lower()).split())
+    cleaned = " ".join(NAME_DISALLOWED.sub(" ", name.lower()).split())
     cleaned = cleaned[:PRESET_NAME_MAX].rstrip()
     if not cleaned:
         raise ValueError(f"name {name!r} has no usable characters; the Field writes lowercase letters, digits, space, '-' and '#'")
@@ -40,14 +56,15 @@ def normalize_preset_name(name: str) -> tuple[str, str | None]:
                                          "lowercase letters, digits, space, '-' and '#')")
     return cleaned, note
 
-# Engines and what their four encoders do, from TE's user guide (main page, then shifted page).
+# Engines and what their four encoders do, blue to orange, from TE's user guide (pages 13 to 20, read from the page images:
+# the extracted text interleaves the two columns of a page). "shift" is the page behind the shift key, blank where there is none.
 SYNTH_ENGINES: dict[str, dict[str, list[str]]] = {
-    "cluster": {"knobs": ["octave", "detune and ring modulation", "digitalness", "wave number"], "shift": ["wave envelope", "spread", "unitor", ""]},
-    "digital": {"knobs": ["wave shaper", "filter", "wave number", "wave modifier"], "shift": ["noise", "", "", ""]},
+    "cluster": {"knobs": ["wave number", "wave envelope", "spread", "unitor"], "shift": ["", "", "", ""]},
+    "digital": {"knobs": ["wave shaper", "octave", "detune and ring modulation", "digitalness"], "shift": ["", "", "", ""]},
     "dimension": {"knobs": ["waveform", "modulation", "filter cutoff frequency", "filter resonance"], "shift": ["", "", "", ""]},
     "dna": {"knobs": ["dna filter", "wave number", "wave modifier", "noise"], "shift": ["", "", "", ""]},
-    "drwave": {"knobs": ["wave type and length", "filter", "phase", "chorus"], "shift": ["env crossfader", "", "", ""]},
-    "dsynth": {"knobs": ["waveform", "envelope", "cross modulation", "frequency"], "shift": ["waveform", "envelope", "filter cutoff frequency", ""]},
+    "drwave": {"knobs": ["wave type and length", "filter", "phase", "chorus"], "shift": ["", "", "", ""]},
+    "dsynth": {"knobs": ["env crossfader", "waveform", "envelope", "cross modulation"], "shift": ["frequency", "waveform", "envelope", "filter cutoff frequency"]},
     "fm": {"knobs": ["fm amount", "frequency", "topology", "detune"], "shift": ["", "", "", ""]},
     "phase": {"knobs": ["phase shift", "distortion amount", "phase filter", "phase tilt"], "shift": ["", "", "", ""]},
     "pulse": {"knobs": ["filter", "amplitude", "second pulse", "modulation"], "shift": ["", "", "", ""]},
@@ -58,30 +75,39 @@ SYNTH_ENGINES: dict[str, dict[str, list[str]]] = {
     "sampler": {"knobs": ["start", "loop in", "loop out", "end"], "shift": ["direction", "fine tune", "loop fade", "gain"]},
 }
 
-FX_TYPES: dict[str, list[str]] = {
-    "cwo": ["frequency", "delay", "feedback", "sideband"],
-    "delay": ["range", "speed", "feedback", "level"],
-    "fazer": ["rate", "depth", "feedback", "mix"],
-    "grid": ["delay x size", "y size", "z feedback", "mix"],
-    "mother": ["distance", "gate", "color", "mix"],
-    "nitro": ["frequency", "filter follow", "feedback", "frequency"],
-    "phone": ["tone", "gsm", "baud", "telemetry"],
-    "punch": ["frequency", "rounds", "power", "punch"],
-    "spring": ["tone", "turns", "damping", "mix"],
-    "terminal": ["rate", "bits", "model", "mix"],
-}
+# Effect types and their four encoders: the effects module holds the one table.
+FX_TYPES: dict[str, list[str]] = {name: fx["knobs"] for name, fx in EFFECTS.items()}
 
 LFO_TYPES: dict[str, list[str]] = {
     "random": ["speed", "amount", "destination", "envelope"],
     "element": ["source", "amount", "destination", "parameter"],
-    "midi": ["destination 1", "destination 2", "destination 3", "destination 4"],
+    "midi": ["parameter 1", "parameter 2", "parameter 3", "parameter 4"],
     "tremolo": ["speed", "pitch amount", "volume level", "pitch envelope"],
     "value": ["speed", "amount", "destination", "parameter"],
     "velocity": ["destination amount", "volume amount", "destination", "parameter"],
 }
+LFO_SHIFT: dict[str, list[str]] = {
+    "midi": ["destination 1", "destination 2", "destination 3", "destination 4"],
+    "tremolo": ["speed fine", "", "", "lfo shape"],
+    "value": ["speed fine", "", "", ""],
+}
 
 ENVELOPE = ["attack", "decay", "sustain", "release"]
 ENVELOPE_SHIFT = ["play mode", "portamento", "bend range", "volume"]
+
+# Play mode is stored as an encoder position in four bins of 4096. TE's guide to the original OP-1 lists poly, mono, legato and
+# unison in that order, and the Field's own presets agree: chord, organ and voice sounds hold 2048 or 4000, basses 5117 to 7167
+# or 9216, one lead 14336. Each value below is one the Field wrote; that each plays as named has not been heard on the device.
+PLAY_MODES = {"poly": 2048, "mono": 5120, "legato": 9216, "unison": 14336}
+
+
+class Voice(BaseModel):
+    """How a synth sound takes notes: the page behind shift on the envelope screen, which no MIDI message reaches."""
+    model_config = ConfigDict(extra="forbid")
+    play_mode: Literal["poly", "mono", "legato", "unison"] | None = None
+    portamento: float | None = None
+    bend_range: float | None = None
+    volume: float | None = None
 
 
 def pct_to_raw(x: float, bipolar: bool = False) -> int:
@@ -91,28 +117,27 @@ def pct_to_raw(x: float, bipolar: bool = False) -> int:
     return int(round(max(0.0, min(1.0, x)) * RAW_MAX))
 
 
-def raw_to_pct(v: int) -> float:
-    return v / RAW_MAX
-
-
-def cc_to_raw(cc: int) -> int:
-    return int(round(max(0, min(127, cc)) / 127.0 * RAW_MAX))
-
-
 # --------------------------------------------------------------------------- file format
 
-def _read_chunks(data: bytes) -> tuple[bytes, list[tuple[bytes, bytes]]]:
-    if data[:4] != b"FORM":
+def _read_chunks(data: bytes, cut: bool = False) -> tuple[bytes, list[tuple[bytes, bytes]]]:
+    """The form type and the chunks of an AIFF file. A file shorter than its own headers say raises: the Field plays such a
+    preset as silence or noise, and its settings, which come before the audio, would still read back as correct. With cut, only
+    the first part of a file was read, on purpose."""
+    if data[:4] != b"FORM" or len(data) < 12:
         raise ValueError("not an AIFF file")
-    form_type = data[8:12]
+    end = 8 + struct.unpack(">I", data[4:8])[0]
+    if len(data) < end and not cut:
+        raise ValueError(f"the file is cut short: {len(data)} of {end} bytes")
     pos = 12
     chunks: list[tuple[bytes, bytes]] = []
-    while pos + 8 <= len(data):
+    while pos + 8 <= min(end, len(data)):
         cid = data[pos:pos + 4]
         size = struct.unpack(">I", data[pos + 4:pos + 8])[0]
+        if pos + 8 + size > end:
+            raise ValueError(f"the {cid.decode('ascii', 'replace')} chunk is cut short: {end - pos - 8} of {size} bytes")
         chunks.append((cid, data[pos + 8:pos + 8 + size]))
         pos += 8 + size + (size & 1)
-    return form_type, chunks
+    return data[8:12], chunks
 
 
 def _write_chunks(form_type: bytes, chunks: list[tuple[bytes, bytes]]) -> bytes:
@@ -157,7 +182,7 @@ class PresetFile:
             out["keys"] = 24 if "dbox_data" in m or "start" in m else None
             out["first_key"] = f"{drum_key_name(0)} (MIDI {DRUM_FIRST_NOTE})"
             if m.get("type") == "drum" and "start" in m and "end" in m:
-                ch, frames, _ = _comm_fields(self)
+                ch, frames, _ = comm_fields(self)
                 out["bank_seconds"] = round(frames / DRUM_SAMPLERATE, 3) if frames else None
                 out["keys_used"] = sum(1 for s, e in zip(m["start"], m["end"]) if e > s)
                 out["play_modes"] = sorted(set(m.get("playmode", [])))
@@ -165,136 +190,60 @@ class PresetFile:
         return out
 
 
+def parse_preset(data: bytes, cut: bool = False) -> PresetFile:
+    """A preset from the bytes of its file, or with cut from the first of them: its settings come before its audio."""
+    form_type, chunks = _read_chunks(data, cut)
+    for cid, payload in chunks:
+        if cid == b"APPL" and payload[:4] == b"op-1":
+            return PresetFile(form_type=form_type, chunks=chunks, meta=json.loads(payload[4:].decode("utf-8").rstrip("\x00")))
+    raise ValueError("no op-1 metadata chunk")
+
+
 def read_preset(path: str) -> PresetFile:
     with open(path, "rb") as f:
         data = f.read()
-    form_type, chunks = _read_chunks(data)
-    meta = None
-    for cid, payload in chunks:
-        if cid == b"APPL" and payload[:4] == b"op-1":
-            meta = json.loads(payload[4:].decode("utf-8").rstrip("\x00"))
-    if meta is None:
-        raise ValueError(f"{path}: no op-1 metadata chunk")
-    return PresetFile(form_type=form_type, chunks=chunks, meta=meta)
+    try:
+        return parse_preset(data)
+    except ValueError as e:
+        raise ValueError(f"{path}: {e}") from None
 
 
-def write_preset(path: str, preset: PresetFile) -> str:
+def preset_bytes(preset: PresetFile) -> bytes:
+    """The file of a preset, with its settings as they are in `meta`."""
     payload = b"op-1" + json.dumps(preset.meta, separators=(",", ":"), sort_keys=True).encode("utf-8") + b"\n"
     if len(payload) & 1:
         payload += b" "
-    new_chunks = []
-    replaced = False
-    for cid, body in preset.chunks:
-        if cid == b"APPL" and body[:4] == b"op-1":
-            new_chunks.append((cid, payload)); replaced = True
-        else:
-            new_chunks.append((cid, body))
-    if not replaced:
-        # put it before SSND, like the Field does
-        idx = next((i for i, (cid, _) in enumerate(new_chunks) if cid == b"SSND"), len(new_chunks))
-        new_chunks.insert(idx, (b"APPL", payload))
-    data = _write_chunks(preset.form_type, new_chunks)
+    chunks = [(cid, body) for cid, body in preset.chunks if not (cid == b"APPL" and body[:4] == b"op-1")]
+    at = next((i for i, (cid, _) in enumerate(chunks) if cid == b"SSND"), len(chunks))         # before the audio, like the Field does
+    return _write_chunks(preset.form_type, [*chunks[:at], (b"APPL", payload), *chunks[at:]])
+
+
+def write_file(path: str, data: bytes) -> str:
+    """Write a file whole or not at all, and only return once it is on the disk."""
+    os.makedirs(os.path.dirname(path), exist_ok=True)
     tmp = path + ".tmp"
     with open(tmp, "wb") as f:
         f.write(data)
+        f.flush()
+        os.fsync(f.fileno())
     os.replace(tmp, path)
     return path
 
 
+def write_preset(path: str, preset: PresetFile) -> str:
+    return write_file(path, preset_bytes(preset))
+
+
 # --------------------------------------------------------------------------- authoring
-
-def make_synth_preset(template: PresetFile, engine: str, name: str, knobs: list[float] | None = None, knobs_shift: list[float] | None = None,
-                      adsr: list[float] | None = None, fx: str | None = None, fx_params: list[float] | None = None, fx_active: bool = True,
-                      lfo: str | None = None, lfo_params: list[float] | None = None, lfo_active: bool = True, octave: int = 0) -> PresetFile:
-    """Build a synth preset from a template file's audio, replacing the metadata.
-
-    All parameter lists are 0..1 fractions of the encoder range (bipolar ones may be -1..1).
-    Missing lists keep the template's values.
-    """
-    if engine not in SYNTH_ENGINES:
-        raise ValueError(f"unknown engine {engine!r}; known: {sorted(SYNTH_ENGINES)}")
-    if fx is not None and fx not in FX_TYPES:
-        raise ValueError(f"unknown fx {fx!r}; known: {sorted(FX_TYPES)}")
-    if lfo is not None and lfo not in LFO_TYPES:
-        raise ValueError(f"unknown lfo {lfo!r}; known: {sorted(LFO_TYPES)}")
-    meta = dict(template.meta)
-    for k in ("base_freq", "fade", "stereo", "original_folder"):
-        meta.pop(k, None)
-    meta["type"] = engine
-    meta["name"], _ = normalize_preset_name(name)
-    meta["octave"] = int(max(-4, min(4, octave)))
-    meta["synth_version"] = 3
-    meta["mtime"] = float(int(time.time()))
-    knob_raw = list(meta.get("knobs", [0] * 8))[:8] + [0] * (8 - len(meta.get("knobs", [])))
-    if knobs is not None:
-        for i, v in enumerate(knobs[:4]):
-            knob_raw[i] = pct_to_raw(v, bipolar=v < 0)
-    if knobs_shift is not None:
-        for i, v in enumerate(knobs_shift[:4]):
-            knob_raw[4 + i] = pct_to_raw(v, bipolar=v < 0)
-    meta["knobs"] = knob_raw
-    adsr_raw = list(meta.get("adsr", [0] * 8))[:8] + [0] * (8 - len(meta.get("adsr", [])))
-    if adsr is not None:
-        for i, v in enumerate(adsr[:4]):
-            adsr_raw[i] = pct_to_raw(v)
-    meta["adsr"] = adsr_raw
-    if fx is not None:
-        meta["fx_type"] = fx
-    meta["fx_active"] = bool(fx_active)
-    fx_raw = list(meta.get("fx_params", [0] * 8))[:8] + [0] * (8 - len(meta.get("fx_params", [])))
-    if fx_params is not None:
-        for i, v in enumerate(fx_params[:4]):
-            fx_raw[i] = pct_to_raw(v, bipolar=v < 0)
-    meta["fx_params"] = fx_raw
-    if lfo is not None:
-        meta["lfo_type"] = lfo
-    meta["lfo_active"] = bool(lfo_active)
-    lfo_raw = list(meta.get("lfo_params", [0] * 8))[:8] + [0] * (8 - len(meta.get("lfo_params", [])))
-    if lfo_params is not None:
-        for i, v in enumerate(lfo_params[:4]):
-            lfo_raw[i] = pct_to_raw(v, bipolar=v < 0)
-    meta["lfo_params"] = lfo_raw
-    return PresetFile(form_type=template.form_type, chunks=list(template.chunks), meta=meta)
-
-
-def find_field_volume() -> str | None:
-    """The mounted OP-1 disk, when the Field is in disk mode."""
-    for name in ("OP-1", "OP-1 field", "OP1"):
-        p = os.path.join("/Volumes", name)
-        if os.path.isdir(os.path.join(p, "synth")) and os.path.isdir(os.path.join(p, "drum")):
-            return p
-    return None
-
-
-def slot_path(volume: str, kind: str, slot: int) -> str:
-    if kind not in ("synth", "drum") or not 1 <= slot <= 8:
-        raise ValueError("kind must be synth or drum and slot 1-8")
-    return os.path.join(volume, kind, "user", f"{slot}.aif")
-
 
 # --------------------------------------------------------------------------- templates
 
 COMPRESSION_NAME = b"Signed integer (little-endian) linear PCM"
 
 
-def _comm(channels: int, frames: int, samplerate: int) -> bytes:
+def comm_chunk(channels: int, frames: int, samplerate: int) -> bytes:
     """AIFC COMM chunk byte for byte like the Field writes it (64 bytes for the name TE uses)."""
     return struct.pack(">hIh", channels, frames, 16) + _ieee754_extended(samplerate) + b"sowt" + bytes([len(COMPRESSION_NAME)]) + COMPRESSION_NAME
-
-
-def silent_template(seconds: float = 1.0, samplerate: int = 44100) -> PresetFile:
-    """A synth preset skeleton with a short quiet mono sample, mirroring the chunk layout the Field writes."""
-    import numpy as np
-    frames = 44160 if seconds == 1.0 and samplerate == 44100 else int(seconds * samplerate)
-    fver = struct.pack(">I", 0xA2805140)
-    comm = _comm(1, frames, samplerate)
-    t = np.arange(frames) / samplerate
-    wave = (0.2 * np.sin(2 * np.pi * 220.0 * t) * np.exp(-3.0 * t)).astype(np.float32)
-    ssnd = struct.pack(">II", 0, 0) + (wave * 32767).astype("<i2").tobytes()
-    meta = {"adsr": [64, 10746, 32767, 4000, 4000, 64, 4000, 18021], "fx_active": False, "fx_params": [8000] * 4 + [0] * 4, "fx_type": "delay",
-            "knobs": [16384] * 4 + [0] * 4, "lfo_active": False, "lfo_params": [8000] * 4 + [0] * 4, "lfo_type": "tremolo",
-            "name": "template", "octave": 0, "synth_version": 3, "type": "cluster"}
-    return PresetFile(form_type=b"AIFC", chunks=[(b"FVER", fver), (b"COMM", comm), (b"SSND", ssnd)], meta=meta)
 
 
 def _ieee754_extended(x: float) -> bytes:
@@ -315,7 +264,7 @@ def _ieee754_extended(x: float) -> bytes:
 #
 # Learned from the seven `drum` kits and the one `dbox` kit the Field wrote (field-backup/*/drum/user,
 # 2026-09-26). Every drum kit is a stereo 16-bit 44.1 kHz bank (the longest factory kit is 19.66 s) with
-# 24 per-key arrays, one entry per key from F3 (MIDI 53) upward: start, end, pitch, playmode, reverse,
+# 24 per-key arrays, one entry per key from MIDI 53 (the Field's F2) upward: start, end, pitch, playmode, reverse,
 # volume, pan, pan_ab, attack, fademode. dyna_env[8] is the drum envelope (attack, gain, release, timing,
 # then four unused zeros); fx and lfo blocks are the same as for synths. dbox kits replace the per-key
 # arrays with dbox_data[24][8] and carry a 22.05 kHz mono placeholder sample.
@@ -329,11 +278,9 @@ DRUM_SAMPLERATE = 44100
 DRUM_BANK_FRAMES = int(DRUM_BANK_SECONDS * DRUM_SAMPLERATE)   # 882000
 DRUM_POSITION_SPAN = 1 << 31                                   # positions are 0 .. 2^31-1 = 0 .. 20 s
 DRUM_POSITION_UNIT = DRUM_POSITION_SPAN / DRUM_BANK_FRAMES     # about 2434.79 units per frame
-DRUM_KEYS = 24
-DRUM_FIRST_NOTE = 53                                            # F3; the device answered drum slot 1 on notes 53 to 82
 DRUM_KEY_ARRAYS = ("start", "end", "pitch", "playmode", "reverse", "volume", "pan", "pan_ab", "attack", "fademode")
 # play mode (orange encoder): a selector stored as the centre of an 8192-wide bin. TE's kits use 12288 on
-# nearly every key and 20480 on the C#4/D#4 hi-hat keys of every kit; 4096 appears once. Which mode each
+# nearly every key and 20480 on the C#3/D#3 hi-hat keys (MIDI 61, 63) of every kit; 4096 appears once. Which mode each
 # value plays (one shot, while held, loop) is not visible in the files: verify on the device.
 DRUM_PLAYMODE_VALUES = (4096, 12288, 20480)
 DRUM_PLAYMODE_DEFAULT = 12288
@@ -342,7 +289,6 @@ DRUM_DIRECTION_FORWARD = 8192      # `reverse` array; every factory key is forwa
 DRUM_PAN_CENTRE = 16384            # `pan`: 0 = left (or channel A when stacked) .. 32766 = right (channel B), 1024 per encoder step
 DRUM_PAN_MAX = 32766
 DRUM_GAIN_UNITY = 8192             # `volume` and dyna_env[1]: 8192 is the factory default; observed 3564 .. 15077 on keys
-DRUM_GAIN_MAX_OBSERVED = 15077     # the loudest `volume` in any Field-written kit (about 1.84x unity); louder is untested
 DRUM_ENVELOPE = ["attack", "gain", "release", "timing"]
 DRUM_ENVELOPE_DEFAULT = [0, 8192, 0, 0, 0, 0, 0, 0]
 DBOX_PARAMS = ["pitch", "waveform", "envelope", "cross modulation", "pitch 2", "waveform 2", "envelope 2", "filter cutoff"]
@@ -363,11 +309,11 @@ def drum_key_note(index: int) -> int:
 
 
 def drum_key_name(index: int) -> str:
-    n = drum_key_note(index)
-    return ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"][n % 12] + str(n // 12 - 1)
+    """The Field's name for a kit's key: 0 is F2, 23 is E4."""
+    return field_key_name(drum_key_note(index))
 
 
-def _comm_fields(preset: PresetFile) -> tuple[int, int, int]:
+def comm_fields(preset: PresetFile) -> tuple[int, int, int]:
     """(channels, frames, bits) from the COMM chunk; zeros when there is none."""
     for cid, body in preset.chunks:
         if cid == b"COMM" and len(body) >= 8:
@@ -377,7 +323,7 @@ def _comm_fields(preset: PresetFile) -> tuple[int, int, int]:
 
 
 def drum_kit_regions(preset: PresetFile) -> list[dict[str, Any]]:
-    """Decode a `drum` kit's 24 keys into frames and seconds plus the per-key settings, key 0 = F3."""
+    """Decode a `drum` kit's 24 keys into frames and seconds plus the per-key settings, key 0 = MIDI 53 (the Field's F2)."""
     m = preset.meta
     if m.get("type") != "drum":
         raise ValueError(f"not a drum sampler kit (type {m.get('type')!r})")
@@ -396,6 +342,34 @@ def drum_kit_regions(preset: PresetFile) -> list[dict[str, Any]]:
     return out
 
 
+def check_synth(preset: PresetFile) -> list[str]:
+    """Problems that would make a synth preset of any engine unlike anything the Field writes; empty when there are none."""
+    m, problems = preset.meta, []
+    if comm_fields(preset)[2] != 16:
+        problems.append(f"COMM bits {comm_fields(preset)[2]}, the Field writes 16")
+    if m.get("synth_version") != 3:
+        problems.append(f"synth_version {m.get('synth_version')!r}, the Field writes 3")
+    name = m.get("name")
+    if not isinstance(name, str) or not name:
+        problems.append("name must be a non-empty string")
+    elif len(name) > PRESET_NAME_MAX:
+        problems.append(f"name {name!r} is longer than {PRESET_NAME_MAX} characters, the longest the Field has written")
+    elif NAME_DISALLOWED.search(name):
+        problems.append(f"name {name!r} uses characters the Field has never written (only lowercase letters, digits, space, '-' and '#')")
+    if not (isinstance(m.get("octave"), int) and -4 <= m["octave"] <= 4):
+        problems.append(f"octave {m.get('octave')!r} outside -4..4")
+    for key, lowest in (("knobs", -RAW_MAX - 1), ("adsr", 0), ("fx_params", -RAW_MAX - 1), ("lfo_params", -RAW_MAX - 1)):
+        values = m.get(key)
+        if not (isinstance(values, list) and len(values) == 8 and all(isinstance(v, int) and not isinstance(v, bool) and lowest <= v <= RAW_MAX for v in values)):
+            problems.append(f"{key} must be 8 integers from {lowest} to {RAW_MAX}")
+    for block, types in (("fx", FX_TYPES), ("lfo", LFO_TYPES)):
+        if m.get(f"{block}_type") not in types:
+            problems.append(f"{block}_type {m.get(f'{block}_type')!r} unknown; known: {sorted(types)}")
+        if m.get(f"{block}_active") not in (True, False):
+            problems.append(f"{block}_active must be a boolean")
+    return problems
+
+
 def check_drum_kit(preset: PresetFile) -> list[str]:
     """Problems that would make a drum kit unlike anything the Field writes; empty when it matches the spec."""
     m = preset.meta
@@ -403,7 +377,7 @@ def check_drum_kit(preset: PresetFile) -> list[str]:
     kind = m.get("type")
     if kind not in ("drum", "dbox"):
         return [f"type {kind!r} is not drum or dbox"]
-    ch, frames, bits = _comm_fields(preset)
+    ch, frames, bits = comm_fields(preset)
     if bits != 16:
         problems.append(f"COMM bits {bits}, the Field writes 16")
     if m.get("drum_version") != 2:
@@ -449,305 +423,128 @@ def check_drum_kit(preset: PresetFile) -> list[str]:
     return problems
 
 
+# --------------------------------------------------------------------------- setting up a synth sound
+
+# How far each encoder goes in a file, turned fully down and fully up. Measured on the owner's Field (firmware 1.7.6, 2026-12-22): all
+# sixteen knobs of a sound at 0 and at 127 over MIDI, each time read back from its slot. All 141 presets that Field had written by
+# then lie within. It plays a preset with a value outside as a plain sample. The LFO types midi and velocity are missing: no sound had one.
+RANGES: dict[str, dict[str, tuple[tuple[int, int], ...]]] = {
+    "synth": {
+        "cluster": ((3072, 17408), (0, 32767), (512, 24064), (3, 1638)),
+        "digital": ((0, 32767), (2048, 26624), (-32768, 32767), (0, 32767)),
+        "dimension": ((0, 32767), (0, 32767), (0, 32767), (0, 32767)),
+        "dna": ((-29491, 32767), (4608, 12800), (0, 32767), (0, 32767)),
+        "drwave": ((0, 24575), (0, 16383), (0, 16383), (0, 32767)),
+        "dsynth": ((0, 32767), (0, 32767), (0, 32767), (0, 32767)),
+        "fm": ((0, 32767), (0, 32767), (1024, 17408), (0, 32767)),
+        "phase": ((0, 32767), (0, 29491), (0, 32767), (0, 32767)),
+        "pulse": ((7808, 23168), (512, 16384), (0, 16384), (-16384, 16384)),
+        "sampler": ((0, 32767), (0, 32767), (0, 32767), (0, 32767)),
+        "string": ((64, 8256), (512, 24064), (0, 16384), (8256, 16448)),
+        "vocoder": ((0, 32767), (0, 32767), (0, 32767), (0, 32767)),
+        "voltage": ((0, 32767), (0, 32767), (0, 32767), (0, 32767)),
+    },
+    "fx": {
+        "cwo": ((0, 32767), (0, 32767), (0, 32767), (0, 32767)),
+        "delay": ((1024, 11264), (3276, 32767), (0, 16384), (0, 32767)),
+        "fazer": ((0, 32767), (0, 32767), (0, 32767), (0, 32767)),
+        "grid": ((1344, 16704), (1344, 16704), (0, 32767), (0, 32767)),
+        "mother": ((0, 32767), (0, 32767), (0, 32767), (0, 32767)),
+        "nitro": ((64, 16448), (-32768, 32767), (0, 20643), (64, 16448)),
+        "phone": ((204, 20480), (3072, 17408), (1536, 16896), (0, 32767)),
+        "punch": ((1344, 12480), (0, 32767), (1536, 25088), (0, 32767)),
+        "spring": ((1344, 16448), (7744, 16448), (0, 16384), (0, 32767)),
+        "terminal": ((0, 32767), (0, 32767), (0, 32767), (0, 32767)),
+    },
+    "lfo": {
+        "element": ((1024, 7168), (-32767, 32767), (1024, 7168), (1024, 15360)),
+        "random": ((0, 32767), (0, 32767), (1024, 7168), (0, 32767)),
+        "tremolo": ((0, 32440), (-32767, 32767), (-32767, 32767), (0, 32767)),
+        "value": ((0, 16384), (-32767, 32767), (1024, 11264), (1024, 15360)),
+    },
+}
+
+# An effect or LFO as somebody has set it up: from factory presets, by the name behind each. The last four are not on any encoder.
+START: dict[str, dict[str, tuple[int, ...]]] = {
+    "fx": {
+        "cwo": (3072, 3072, 4096, 32767, 0, 0, 0, 0),   # chord tilt
+        "delay": (8000, 14368, 9438, 20044, 0, 0, 0, 0),   # china whist
+        "fazer": (3690, 32767, 29695, 25595, 0, 0, 0, 0),   # sample of 3 s
+        "grid": (7863, 8865, 13392, 16291, 8000, 8000, 8000, 8000),   # caterpillar
+        "mother": (17000, 0, 30285, 11880, 0, 0, 0, 0),   # baby string
+        "nitro": (500, 0, 10500, 16000, 0, 0, 0, 0),   # back bass
+        "phone": (6098, 7104, 6336, 19455, 8000, 8000, 8000, 8000),   # whathump 2
+        "punch": (9186, 0, 25088, 32767, 8000, 8000, 8000, 8000),   # bass phase
+        "spring": (1816, 16448, 0, 32767, 8000, 8000, 8000, 8000),   # afterglow
+        "terminal": (18203, 27621, 16368, 32767, 0, 0, 0, 0),   # holocene
+    },
+    "lfo": {
+        "element": (4688, -16427, 5584, 14000, 0, 0, 0, 0),   # afterglow
+        "random": (31743, 8888, 2496, 21705, 0, 0, 0, 0),   # basslines
+        "tremolo": (6150, 963, 3921, 16000, 0, 0, 0, 0),   # baby string
+        "value": (7680, 9225, 1024, 1520, 0, 0, 0, 0),   # back bass
+    },
+}
+
+# The envelope page is the same for every engine; the four behind shift, which no MIDI message reaches, are as far as files have shown.
+ENVELOPE_RANGES = ((64, 16320), (64, 16320), (0, 32767), (64, 16320), (2048, 14336), (64, 7872), (2048, 18432), (3276, 31589))
 
 
-
-def check_preset(preset: PresetFile) -> list[str]:
-    """Problems for a preset the bridge is about to write: drum kits through check_drum_kit, sampler presets through
-    sampler.check_sampler_preset. Other synth engines have no validator (their values are copied from Field-written
-    files by compose_synth_preset), so they return no problems."""
-    if preset.kind == "drum":
-        return check_drum_kit(preset)
-    if preset.engine == "sampler":
-        from .sampler import check_sampler_preset
-        return check_sampler_preset(preset)
-    return []
+def place(values: list[int], fractions: Sequence[float | None], ranges: Sequence[tuple[int, int]]) -> list[int]:
+    """Set each value a fraction is given for (0..1, None = leave alone) to where that falls in its encoder's range, and return
+    which encoders those were, from 1."""
+    done = []
+    for i, (fraction, (lo, hi)) in enumerate(zip(fractions, ranges)):
+        if fraction is not None:
+            values[i] = int(round(lo + (hi - lo) * max(0.0, min(1.0, float(fraction)))))
+            done.append(i + 1)
+    return done
 
 
-# --------------------------------------------------------------------------- staging and install
-
-def staging_dir(home: str) -> str:
-    d = os.path.join(home, "staging")
-    for k in ("synth", "drum"):
-        os.makedirs(os.path.join(d, k), exist_ok=True)
-    return d
+def _amount_encoders(lfo: str) -> list[int]:
+    """The encoders that decide whether an LFO moves anything, from 0."""
+    return [i for i, label in enumerate(LFO_TYPES.get(lfo, [])) if "amount" in label or "level" in label] or list(range(4))
 
 
-def stage_preset(home: str, kind: str, slot: int, preset: PresetFile) -> str:
-    if kind not in ("synth", "drum") or not 1 <= slot <= 8:
-        raise ValueError("kind must be synth or drum and slot 1-8")
-    return write_preset(os.path.join(staging_dir(home), kind, f"{slot}.aif"), preset)
+def _is_set_up(block: str, kind: str, params: Sequence[int]) -> bool:
+    """False for a block nobody has set up: an effect with every encoder on one value (the Field's import default is 8000
+    throughout), or an LFO with its amounts at zero, which moves nothing."""
+    first = list(params)[:4]
+    return len(set(first)) > 1 if block == "fx" else any(first[i] for i in _amount_encoders(kind) if i < len(first))
 
 
-def staged_presets(home: str) -> list[dict[str, Any]]:
-    out = []
-    d = staging_dir(home)
-    for kind in ("synth", "drum"):
-        for f in sorted(os.listdir(os.path.join(d, kind))):
-            if f.endswith(".aif"):
-                p = read_preset(os.path.join(d, kind, f))
-                out.append({"kind": kind, "slot": int(f.split(".")[0]), "engine": p.engine, "name": p.name, "path": os.path.join(d, kind, f)})
-    return out
+def set_block(meta: dict[str, Any], block: Literal["fx", "lfo"], kind: str | None, active: bool | None, knobs: Sequence[float | None] | None, notes: dict[str, Any]) -> None:
+    """The effect or LFO of a preset. A named type that the preset has already, set up, stays as it is; any other starts as a
+    factory preset has it. `knobs` are fractions of each encoder's range. It is on or off as `active` says; without it, on when
+    a type is named and otherwise as the preset had it."""
+    named, name, params = kind is not None, "effect" if block == "fx" else "LFO", (list(meta.get(f"{block}_params") or []) + [0] * 8)[:8]
+    if kind is not None:
+        if kind not in START[block]:
+            raise ValueError(f"unknown {name} {kind!r}; the bridge can set up: {', '.join(START[block])}" + (". The human can choose this one on the Field; keep_sound saves the sound, and based_on starts from it" if kind in LFO_TYPES else ""))
+        if meta.get(f"{block}_type") != kind or not _is_set_up(block, kind, params):
+            params = list(START[block][kind])
+        meta[f"{block}_type"] = kind
+    kind = str(meta.get(f"{block}_type"))
+    if knobs is not None:
+        if kind not in RANGES[block]:
+            raise ValueError(f"how far the encoders of the {name} {kind!r} go has not been measured: turn them with set_parameters once the sound is loaded")
+        place(params, knobs, RANGES[block][kind])
+    meta[f"{block}_params"] = [int(v) for v in params]
+    meta[f"{block}_active"] = bool(active) if active is not None else named or bool(meta.get(f"{block}_active"))
+    if block == "lfo" and meta["lfo_active"] and not _is_set_up("lfo", kind, params):
+        names = [f"lfo{i + 1} ({LFO_TYPES[kind][i]})" for i in _amount_encoders(kind)] if kind in LFO_TYPES else ["lfo2"]
+        notes["lfo_hint"] = f"this LFO moves nothing yet: raise {' or '.join(names)} with set_parameters after loading, or with lfo_knobs here"
 
 
-def check_staged(home: str) -> list[dict[str, Any]]:
-    """Staged files that fail their validator (check_preset), as {kind, slot, path, problems}; empty when all pass."""
-    bad = []
-    for entry in staged_presets(home):
-        problems = check_preset(read_preset(entry["path"]))
-        if problems:
-            bad.append({**entry, "problems": problems})
-    return bad
-
-
-def install_staged(home: str, volume: str, backup_dir: str | None = None, record_dir: str | None = None) -> dict[str, Any]:
-    """Copy staged presets onto the mounted Field disk, backing up what they replace.
-
-    Each file is written under a temporary name, renamed into place and read back before the
-    staged copy is removed, so an eject in the middle of the copy never leaves a half-written
-    slot or loses the staged file. Failures are reported per slot, not raised. With record_dir, a copy of
-    each installed file is kept at record_dir/<kind>/user/<slot>.aif, the layout of a disk copy, so the
-    newest local record of a slot is the file now on the Field rather than the one it replaced."""
-    import shutil
-    installed, backed_up, failed = [], [], []
-    d = staging_dir(home)
-    for kind in ("synth", "drum"):
-        for f in sorted(os.listdir(os.path.join(d, kind))):
-            if not f.endswith(".aif"):
-                continue
-            src = os.path.join(d, kind, f)
-            slot = int(f.split(".")[0])
-            dst = slot_path(volume, kind, slot)
-            tmp = dst + ".part"
-            try:
-                if backup_dir and os.path.exists(dst):
-                    bdir = os.path.join(backup_dir, kind)
-                    os.makedirs(bdir, exist_ok=True)
-                    shutil.copyfile(dst, os.path.join(bdir, f)); backed_up.append(dst)
-                with open(src, "rb") as fi, open(tmp, "wb") as fo:
-                    shutil.copyfileobj(fi, fo, 1 << 20)
-                    fo.flush(); os.fsync(fo.fileno())
-                os.replace(tmp, dst)
-                back = read_preset(dst)
-                want = read_preset(src)
-                if back.meta != want.meta:
-                    raise IOError("read-back does not match the staged file")
-                for junk in (os.path.join(os.path.dirname(dst), "._" + f), os.path.join(os.path.dirname(dst), "._" + f + ".part")):
-                    if os.path.exists(junk):
-                        os.remove(junk)
-                installed.append({"kind": kind, "slot": slot, "path": dst, "engine": back.engine, "name": back.name})
-                if record_dir:
-                    rdir = os.path.join(record_dir, kind, "user")
-                    os.makedirs(rdir, exist_ok=True)
-                    shutil.copyfile(src, os.path.join(rdir, f))
-                os.remove(src)
-            except Exception as e:  # keep the staged file for a retry
-                failed.append({"kind": kind, "slot": slot, "error": f"{type(e).__name__}: {e}"})
-                try:
-                    if os.path.exists(tmp):
-                        os.remove(tmp)
-                except Exception:
-                    pass
-    return {"installed": installed, "backed_up": backed_up, "failed": failed}
-
-
-def eject_volume(volume: str) -> bool:
-    import subprocess
-    r = subprocess.run(["diskutil", "eject", volume], capture_output=True, text=True)
-    return r.returncode == 0
-
-
-# --------------------------------------------------------------------------- learning from the device
-
-def latest_backup_dir(home: str) -> str | None:
-    root = os.path.join(home, "field-backup")
-    if not os.path.isdir(root):
-        return None
-    dirs = sorted(d for d in os.listdir(root) if os.path.isdir(os.path.join(root, d)))
-    return os.path.join(root, dirs[-1]) if dirs else None
-
-
-def learn_engines(source: str, catalog_path: str) -> dict[str, Any]:
-    """Read every preset under `source` (a mounted Field disk or a backup of one) and record, per
-    engine identifier, an example of its parameter values. Merges into the JSON catalog at
-    `catalog_path`, which is how the bridge learns the Field's real type strings."""
-    catalog: dict[str, Any] = {"synth": {}, "drum": {}, "fx": {}, "lfo": {}}
-    if os.path.exists(catalog_path):
-        catalog.update(json.load(open(catalog_path)))
-    seen = 0
-    for sub in ("synth/user", "synth/snapshot", "drum/user"):
-        d = os.path.join(source, sub)
-        if not os.path.isdir(d):
-            continue
-        for f in sorted(os.listdir(d)):
-            if not f.endswith((".aif", ".aiff", ".aifc")) or f.startswith("."):
-                continue
-            try:
-                p = read_preset(os.path.join(d, f))
-            except Exception:
-                continue
-            seen += 1
-            m = p.meta
-            kind = "drum" if p.kind == "drum" else "synth"
-            entry = catalog[kind].setdefault(p.engine, {"examples": []})
-            ex = {"name": p.name, "file": f"{sub}/{f}"}
-            if kind == "synth":
-                ex.update(knobs=m.get("knobs"), adsr=m.get("adsr"), octave=m.get("octave"))
-            else:
-                ex.update(dyna_env=m.get("dyna_env"))
-            if ex not in entry["examples"]:
-                entry["examples"] = (entry["examples"] + [ex])[-3:]
-            if m.get("fx_type"):
-                fx = catalog["fx"].setdefault(m["fx_type"], {"examples": []})
-                fx["examples"] = (fx["examples"] + [{"params": m.get("fx_params"), "from": p.name}])[-3:]
-            if m.get("lfo_type"):
-                lf = catalog["lfo"].setdefault(m["lfo_type"], {"examples": []})
-                lf["examples"] = (lf["examples"] + [{"params": m.get("lfo_params"), "from": p.name}])[-3:]
-    os.makedirs(os.path.dirname(catalog_path), exist_ok=True)
-    json.dump(catalog, open(catalog_path, "w"), indent=1)
-    return {"presets_read": seen, "synth_engines": sorted(catalog["synth"]), "drum_engines": sorted(catalog["drum"]), "fx": sorted(catalog["fx"]), "lfo": sorted(catalog["lfo"]), "catalog": catalog_path}
-
-
-def known_engine_ids(catalog_path: str) -> dict[str, list[str]]:
-    if not os.path.exists(catalog_path):
-        return {"synth": [], "drum": [], "fx": [], "lfo": []}
-    c = json.load(open(catalog_path))
-    return {k: sorted(c.get(k, {})) for k in ("synth", "drum", "fx", "lfo")}
-
-
-def copy_volume(src: str, dst: str) -> int:
-    """Copy every preset file from a mounted Field disk (FAT, with flags copytree cannot set). Returns the file count."""
-    import shutil
-    n = 0
-    for root, dirs, files in os.walk(src):
-        dirs[:] = [d for d in dirs if not d.startswith(".")]
-        rel = os.path.relpath(root, src)
-        out = os.path.join(dst, rel) if rel != "." else dst
-        os.makedirs(out, exist_ok=True)
-        for f in files:
-            if f.startswith("."):
-                continue
-            shutil.copyfile(os.path.join(root, f), os.path.join(out, f)); n += 1
-    return n
-
-
-def factory_example(home: str, engine: str) -> str | None:
-    """A file the Field itself wrote for this engine, from any backup, to use as the authoring template."""
-    root = os.path.join(home, "field-backup")
-    if not os.path.isdir(root):
-        return None
-    for d in sorted(os.listdir(root), reverse=True):
-        for sub in ("synth/user", "synth/snapshot", "synth"):
-            dd = os.path.join(root, d, sub)
-            if not os.path.isdir(dd):
-                continue
-            for f in sorted(os.listdir(dd)):
-                if not f.endswith(".aif"):
-                    continue
-                try:
-                    pf = read_preset(os.path.join(dd, f))
-                except Exception:
-                    continue
-                if pf.kind == "synth" and pf.engine == engine:
-                    return os.path.join(dd, f)
-    return None
-
-
-# --------------------------------------------------------------------------- authoring from Field-written values
-
-def catalog_examples(catalog_path: str, section: str, key: str) -> list[dict[str, Any]]:
-    if not os.path.exists(catalog_path):
-        return []
-    c = json.load(open(catalog_path))
-    return c.get(section, {}).get(key, {}).get("examples", [])
-
-
-def knob_ranges(catalog_path: str, engine: str) -> list[tuple[int, int]] | None:
-    """Observed [min, max] per knob for an engine, from every example the catalog holds. None when unknown."""
-    exs = [e["knobs"] for e in catalog_examples(catalog_path, "synth", engine) if e.get("knobs")]
-    if not exs:
-        return None
-    return [(min(k[i] for k in exs), max(k[i] for k in exs)) for i in range(8)]
-
-
-def compose_synth_preset(home: str, catalog_path: str, engine: str, name: str, fx: str | None = None, lfo: str | None = None,
-                         fx_active: bool = True, lfo_active: bool = True, octave: int | None = None,
-                         knobs: list[float] | None = None, adsr: list[float] | None = None) -> tuple[PresetFile, dict[str, Any]]:
-    """Build a preset whose every value comes from files the Field wrote.
-
-    The engine block (knobs, envelope, sample) comes from a factory file of `engine`; the FX and LFO
-    blocks come from catalog examples of those types. Knob fractions are only applied within the
-    range the catalog has observed for that engine; with a single example the knob keeps that
-    example's value and the model shapes it live over CC instead."""
-    src = factory_example(home, engine)
-    if not src:
-        raise ValueError(f"no file written by the Field for engine {engine!r} in the backups; load a factory preset of it into a slot, enter disk mode and run learn_engines")
-    pf = read_preset(src)
-    meta = dict(pf.meta)
-    # the Field writes original_folder only on factory and browser items (its own snapshots and imports lack it)
-    meta.pop("original_folder", None)
-    notes: dict[str, Any] = {"engine_from": os.path.basename(src)}
-    meta["name"], name_note = normalize_preset_name(name)
-    if name_note:
-        notes["name_truncated"] = name_note
-    if octave is not None:
-        meta["octave"] = int(max(-4, min(4, octave)))
-    if fx is not None and fx != meta.get("fx_type"):
-        ex = catalog_examples(catalog_path, "fx", fx)
-        if not ex:
-            raise ValueError(f"no Field-written example of FX {fx!r}; known: {sorted(json.load(open(catalog_path))['fx']) if os.path.exists(catalog_path) else []}")
-        meta["fx_type"] = fx; meta["fx_params"] = list(ex[-1]["params"]); notes["fx_from"] = ex[-1]["from"]
-    meta["fx_active"] = bool(fx_active)
-    if lfo is not None and lfo != meta.get("lfo_type"):
-        ex = catalog_examples(catalog_path, "lfo", lfo)
-        if not ex:
-            raise ValueError(f"no Field-written example of LFO {lfo!r}")
-        meta["lfo_type"] = lfo; meta["lfo_params"] = list(ex[-1]["params"]); notes["lfo_from"] = ex[-1]["from"]
-    meta["lfo_active"] = bool(lfo_active)
-    if knobs is not None and meta.get("type") == "sampler":
-        # the sampler's four knobs are start, loop in, loop out and end on this file's own audio: positions, not
-        # independent parameters, so ranges from other sample files would write regions the Field never does
-        notes["knobs_kept_from_example"] = [1, 2, 3, 4]
-        notes["hint"] = ("a sampler's engine knobs are the region on the example's audio, kept as the Field wrote it; "
-                         "shape them live with set_parameters (engine1-4), or author a new sample with author_sampler_preset")
-    elif knobs is not None:
-        rng = knob_ranges(catalog_path, engine) or []
-        applied, kept = [], []
-        kv = list(meta["knobs"])
-        for i, frac in enumerate(knobs[:4]):
-            lo, hi = rng[i] if i < len(rng) else (kv[i], kv[i])
-            if hi > lo:
-                kv[i] = int(round(lo + (hi - lo) * max(0.0, min(1.0, frac)))); applied.append(i + 1)
-            else:
-                kept.append(i + 1)
-        meta["knobs"] = kv
-        notes["knobs_applied_within_observed_range"] = applied
-        if kept:
-            notes["knobs_kept_from_example"] = kept
-            notes["hint"] = "only one Field-written example of this engine is known, so those knobs keep its values; shape them live with set_parameters (engine1-4)"
+def set_envelope(meta: dict[str, Any], adsr: Sequence[float | None] | None, voice: Voice | None, notes: dict[str, Any]) -> None:
+    """The envelope page of a preset and the voice page behind it, as fractions of what each goes to."""
+    values = (list(meta.get("adsr") or []) + [0] * 8)[:8]
     if adsr is not None:
-        # envelope units are shared by every engine; stay inside what the Field has written
-        rng = adsr_ranges(catalog_path) or [(64, 16320), (64, 16320), (0, 32767), (64, 16320)]
-        av = list(meta["adsr"])
-        for i, frac in enumerate(adsr[:4]):
-            lo, hi = rng[i]
-            av[i] = int(round(lo + (hi - lo) * max(0.0, min(1.0, frac))))
-        meta["adsr"] = av
-        notes["adsr_ranges_used"] = rng[:4]
-    meta["mtime"] = float(int(time.time()))
-    out = PresetFile(form_type=pf.form_type, chunks=list(pf.chunks), meta=meta)
-    problems = check_preset(out)
-    if problems:
-        raise ValueError("the composed preset does not match the Field's files: " + "; ".join(problems))
-    return out, notes
-
-
-def adsr_ranges(catalog_path: str) -> list[tuple[int, int]] | None:
-    """Observed [min, max] per envelope value across every synth example the catalog holds (the envelope is engine-independent)."""
-    if not os.path.exists(catalog_path):
-        return None
-    c = json.load(open(catalog_path))
-    exs = [e["adsr"] for eng in c.get("synth", {}).values() for e in eng.get("examples", []) if e.get("adsr")]
-    if not exs:
-        return None
-    return [(min(a[i] for a in exs), max(a[i] for a in exs)) for i in range(8)]
+        place(values, list(adsr)[:4], ENVELOPE_RANGES)
+    if voice is not None:
+        place(values, [None] * 5 + [voice.portamento, voice.bend_range, voice.volume], ENVELOPE_RANGES)
+        if voice.play_mode is not None:
+            values[4] = PLAY_MODES[voice.play_mode]
+            notes.setdefault("unverified", []).append(f"play mode {voice.play_mode} is written as {values[4]}, read off the Field's own presets and not yet heard")
+        notes["voice"] = dict(zip([s.replace(" ", "_") for s in ENVELOPE_SHIFT], values[4:]))
+    meta["adsr"] = [int(v) for v in values]

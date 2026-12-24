@@ -1,123 +1,31 @@
-"""Sound profiles, classification and a persistent sound index.
+"""What one note of a sound sounds like, and how a part gets into a sound's range.
 
-A profile says what a slot can play (engine, root pitch for samplers, a playable and an ideal MIDI range).
-A classification turns a short audition into features and tags a model can reason about without listening.
-The index remembers every sound audited so nothing is auditioned twice and searches return the few best picks.
+The measurements and tags of one held note serve audition, sound_search and the soundcheck (soundcheck.py); what the bridge knows
+about each sound is on its card (library.py).
 """
 from __future__ import annotations
 
-import json
 import math
-import os
-import time
-from dataclasses import dataclass, field, asdict
+import re
+from collections.abc import Sequence
+from dataclasses import dataclass
 from typing import Any
 
 import numpy as np
 
 from . import analysis as an
-from . import presets as P
 
 AUDIBLE_LOW, AUDIBLE_HIGH = 24, 96          # C1 (33 Hz) to C7 (2.1 kHz) fundamentals: the useful musical range
 SAMPLER_SPAN = 12                            # a sample keeps its character within an octave of its root
-SAMPLER_IDEAL = 7
 
 
 def midi_from_hz(hz: float) -> int:
     return int(round(69 + 12 * math.log2(hz / 440.0)))
 
 
-def note_name(m: int) -> str:
-    names = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
-    return f"{names[m % 12]}{m // 12 - 1}"
-
-
-@dataclass
-class SlotProfile:
-    kind: str                      # synth or drum
-    slot: int
-    engine: str = ""
-    name: str = ""
-    root_midi: int | None = None   # samplers: the note that plays the sample at its recorded speed
-    octave: int = 0
-    playable: tuple[int, int] = (AUDIBLE_LOW, AUDIBLE_HIGH)
-    ideal: tuple[int, int] = (36, 84)
-    source: str = ""
-
-    def to_dict(self) -> dict[str, Any]:
-        d = asdict(self)
-        d["playable_names"] = [note_name(self.playable[0]), note_name(self.playable[1])]
-        d["ideal_names"] = [note_name(self.ideal[0]), note_name(self.ideal[1])]
-        if self.root_midi is not None:
-            d["root"] = note_name(self.root_midi)
-        return d
-
-
-def profile_from_file(path: str, kind: str, slot: int) -> SlotProfile:
-    pf = P.read_preset(path)
-    m = pf.meta
-    prof = SlotProfile(kind=kind, slot=slot, engine=pf.engine, name=pf.name, octave=int(m.get("octave", 0) or 0), source=f"disk backup file {os.path.basename(path)}; the human may have changed the slot since")
-    if kind == "drum":
-        prof.playable = (P.DRUM_FIRST_NOTE, P.DRUM_FIRST_NOTE + 23)
-        prof.ideal = prof.playable
-        return prof
-    if pf.engine == "sampler" and m.get("base_freq"):
-        root = midi_from_hz(float(m["base_freq"]))
-        prof.root_midi = root
-        prof.playable = (max(AUDIBLE_LOW, root - SAMPLER_SPAN), min(AUDIBLE_HIGH, root + SAMPLER_SPAN))
-        prof.ideal = (max(AUDIBLE_LOW, root - SAMPLER_IDEAL), min(AUDIBLE_HIGH, root + SAMPLER_IDEAL))
-        return prof
-    # synthesis engines pitch every MIDI note literally; the preset's octave setting hints at its intended register
-    lo, hi = AUDIBLE_LOW, AUDIBLE_HIGH
-    if prof.octave <= -2:
-        prof.ideal = (28, 60)
-    elif prof.octave == -1:
-        prof.ideal = (36, 72)
-    elif prof.octave >= 2:
-        prof.ideal = (60, 96)
-    elif prof.octave == 1:
-        prof.ideal = (48, 88)
-    else:
-        prof.ideal = (40, 84)
-    prof.playable = (lo, hi)
-    return prof
-
-
-def default_profile(kind: str, slot: int) -> SlotProfile:
-    if kind == "drum":
-        return SlotProfile(kind="drum", slot=slot, engine="drum", playable=(P.DRUM_FIRST_NOTE, P.DRUM_FIRST_NOTE + 23), ideal=(P.DRUM_FIRST_NOTE, P.DRUM_FIRST_NOTE + 23), source="default")
-    return SlotProfile(kind="synth", slot=slot, source="default")
-
-
-# --------------------------------------------------------------------------- range guarding
-
-def notes_out_of_range(midis: list[int], prof: SlotProfile) -> list[int]:
-    lo, hi = prof.playable
-    return sorted({m for m in midis if m < lo or m > hi})
-
-
-def transpose_into_range(midis: list[int], prof: SlotProfile) -> tuple[int, list[str]]:
-    """The octave shift (in semitones, multiple of 12) that moves the part into the profile's playable range,
-    preferring the ideal range and keeping the part's shape. Returns (shift, notes)."""
-    if not midis:
-        return 0, []
-    lo, hi = prof.playable
-    ilo, ihi = prof.ideal
-    best, best_cost = 0, None
-    for shift in (0, 12, -12, 24, -24, 36, -36):
-        moved = [m + shift for m in midis]
-        outside = sum(1 for m in moved if m < lo or m > hi)
-        off_ideal = sum(1 for m in moved if m < ilo or m > ihi)
-        cost = outside * 100 + abs(shift) / 12 * 2.0 + off_ideal * 0.5   # smallest shift that fits; the ideal window only breaks ties
-        if best_cost is None or cost < best_cost:
-            best, best_cost = shift, cost
-    notes = []
-    if best:
-        notes.append(f"transposed by {best:+d} semitones to fit {prof.kind} {prof.slot} ({prof.engine or 'unknown engine'}, playable {note_name(lo)}-{note_name(hi)}" + (f", root {note_name(prof.root_midi)}" if prof.root_midi is not None else "") + ")")
-    still = [m + best for m in midis if not lo <= m + best <= hi]
-    if still:
-        notes.append(f"{len(still)} notes still outside the playable range after transposing")
-    return best, notes
+def octaves_into(midis: Sequence[int], low: int, high: int) -> int:
+    """The octaves (in semitones) that bring most of a part's notes into a range: the fewest that do."""
+    return min((0, 12, -12, 24, -24, 36, -36), key=lambda shift: (sum(not low <= m + shift <= high for m in midis), abs(shift)))
 
 
 # --------------------------------------------------------------------------- classification
@@ -138,6 +46,26 @@ class SoundFeatures:
     pitch_error_cents: float | None   # measured fundamental versus the played note
 
 
+def level_curve(audio: np.ndarray, sr: int, window_ms: float, step_ms: float) -> np.ndarray:
+    """How loud a sound is, all its channels together, in dBFS: the RMS of the `window_ms` around every `step_ms` of it."""
+    n, step = int(sr * window_ms / 1000), int(sr * step_ms / 1000)
+    power = np.square(audio, dtype=np.float64).reshape(len(audio), -1).mean(axis=1)
+    summed = np.concatenate([[0.0], np.cumsum(np.pad(power, (n // 2, n)))])
+    at = np.arange(0, len(audio), step)
+    return 10.0 * np.log10(np.maximum(summed[at + n] - summed[at], 0.0) / n + 1e-14)
+
+
+def attack_ms(x: np.ndarray, sr: int, on: int, off: int) -> float:
+    """How long a note takes to speak: until holding it twice as long would make it less than 3 dB louder. Up a straight ramp that
+    is when it comes within 3 dB of the top, but an echo or a room that goes on filling, a chorus or a tremolo does not count as
+    attack. It runs from the onset, not from the key at sample `on`: the Field sounds 2 to 15 ms after it, now sooner and now
+    later. Where no onset is found that soon, because what rang before hides it, it runs from 8 ms after the key."""
+    onset = an.onset_sample(x[: min(off, on + int(0.02 * sr))], sr, start=max(0, on - int(0.01 * sr)))
+    level = level_curve(x[on + int(0.008 * sr) if onset is None else onset: off], sr, 5.0, 1.0)
+    loud = max(level.max(initial=-140.0) - 12.0, an.rms_db(x[max(0, on - int(0.05 * sr)): on]) + 3.0)
+    return next((float(ms) for ms, now in enumerate(level) if now >= loud and level[ms: ms + max(ms, 10) + 1].max() < now + 3.0), 0.0)
+
+
 def measure(audio: np.ndarray, sr: int, on: int, off: int, midi: int) -> SoundFeatures:
     """Features of one held note: `audio` is frames x 2, `on`/`off` the note-on and note-off sample indices."""
     x = audio[:, :2].mean(axis=1) if audio.ndim == 2 else audio
@@ -146,11 +74,7 @@ def measure(audio: np.ndarray, sr: int, on: int, off: int, midi: int) -> SoundFe
     t, lev = an.envelope_db(hold, sr, 5.0)
     if len(lev) == 0:
         return SoundFeatures(-120, None, 0, None, 0, 0, 0, {}, 0, -60, 0, None)
-    pk = float(lev.max()); ipk = int(np.argmax(lev))
-    atk = None
-    hits = np.nonzero(lev >= pk - 3.0)[0]
-    if len(hits):
-        atk = round(float(t[hits[0]] * 1000.0), 1)
+    pk = float(lev.max())
     late = float(lev[int(len(lev) * 0.8):].mean())
     sustain = round(late - pk, 1)
     rel = None
@@ -160,9 +84,9 @@ def measure(audio: np.ndarray, sr: int, on: int, off: int, midi: int) -> SoundFe
         below = np.nonzero(tl < base - 40.0)[0]
         rel = round(float(tt[below[0]] * 1000.0), 0) if len(below) else None
     body = hold[int(0.08 * sr):] if len(hold) > int(0.2 * sr) else hold
-    ct, cent = an.spectral_centroid_series(body, sr) if len(body) > 4096 else (None, None)
-    centroid = float(np.median(cent)) if cent is not None else 0.0
-    motion = float((np.percentile(cent, 90) - np.percentile(cent, 10)) / max(1.0, centroid)) if cent is not None else 0.0
+    cent = an.spectral_centroid_series(body, sr)[1]
+    centroid = float(np.median(cent)) if len(cent) else 0.0
+    motion = float((np.percentile(cent, 90) - np.percentile(cent, 10)) / max(1.0, centroid)) if len(cent) else 0.0
     st, sl = an.envelope_db(body, sr, 50.0)
     level_motion = float(np.percentile(sl, 95) - np.percentile(sl, 5)) if len(sl) > 4 else 0.0
     spec = np.abs(np.fft.rfft(body * np.hanning(len(body)))) ** 2 if len(body) > 1024 else np.zeros(2)
@@ -185,22 +109,22 @@ def measure(audio: np.ndarray, sr: int, on: int, off: int, midi: int) -> SoundFe
         if band.any():
             f0 = float(freqs[band][int(np.argmax(spec[band]))])
             err = round(1200 * math.log2(f0 / expected), 0)
-    return SoundFeatures(round(pk, 1), atk, sustain, rel, round(centroid), round(motion, 3), round(level_motion, 1), bands, round(flat, 3), round(harm, 1), width, err)
+    return SoundFeatures(round(pk, 1), attack_ms(x, sr, on, off), sustain, rel, round(centroid), round(motion, 3), round(level_motion, 1), bands, round(flat, 3), round(harm, 1), width, err)
 
 
-def tags_for(f: SoundFeatures, midi: int | None = None) -> dict[str, Any]:
+TONES = ((350.0, "dark"), (1100.0, "warm"), (3000.0, "bright"), (math.inf, "very bright"))        # up to which spectral centroid in Hz
+
+
+def tone_of(centroid_hz: float) -> str:
+    return next(tone for hz, tone in TONES if centroid_hz < hz)
+
+
+def tags_for(f: SoundFeatures) -> dict[str, Any]:
     """Plain-language descriptors a model can use, from one note's features."""
     tags: list[str] = []
     b = f.bands or {}
     # register / timbre
-    if f.centroid_hz < 300 or b.get("sub", 0) + b.get("low", 0) > 0.7:
-        tags.append("dark")
-    elif f.centroid_hz < 1200:
-        tags.append("warm")
-    elif f.centroid_hz < 3500:
-        tags.append("bright")
-    else:
-        tags.append("very bright")
+    tags.append("dark" if b.get("sub", 0) + b.get("low", 0) > 0.7 else tone_of(f.centroid_hz))
     if b.get("sub", 0) > 0.3:
         tags.append("sub-heavy")
     if b.get("air", 0) > 0.15:
@@ -253,58 +177,91 @@ def tags_for(f: SoundFeatures, midi: int | None = None) -> dict[str, Any]:
     return {"tags": tags, "roles": sorted(set(roles)) or ["unclassified"]}
 
 
-# --------------------------------------------------------------------------- the index
+# --------------------------------------------------------------------------- which of several fits a request
 
-def index_path(home: str) -> str:
-    return os.path.join(home, "sounds", "index.json")
-
-
-def load_index(home: str) -> dict[str, Any]:
-    p = index_path(home)
-    if os.path.exists(p):
-        try:
-            return json.load(open(p))
-        except Exception:
-            pass
-    return {"sounds": {}}
-
-
-def save_index(home: str, idx: dict[str, Any]) -> str:
-    p = index_path(home)
-    os.makedirs(os.path.dirname(p), exist_ok=True)
-    tmp = p + ".tmp"
-    json.dump(idx, open(tmp, "w"), indent=1)
-    os.replace(tmp, p)
-    return p
+# What a request word also asks for, in the index's own words. Hyphens are written as spaces throughout (see phrases).
+SYNONYMS = {
+    "bass": ["sub", "sub heavy", "dark"], "pad": ["sustained", "slow attack", "wide stereo"], "keys": ["pluck", "instant attack", "decaying", "harmonic"],
+    "rhodes": ["keys", "warm", "decaying"], "lead": ["bright", "sustained"], "pluck": ["short", "instant attack"], "dark": ["warm"], "bright": ["very bright", "airy"],
+    "warm": ["dark"], "moving": ["drone"], "noisy": ["fx"], "texture": ["drone", "moving", "noisy", "fx"], "drone": ["sustained", "moving"],
+    "percussive": ["short"], "sustained": ["pad"], "lofi": ["warm", "dark", "keys"], "lo fi": ["warm", "dark", "keys"], "chill": ["warm", "pad", "keys"]}
+# Other words for one of the index's tags: these also count when a request refuses them ("no noise").
+SAME_TAG = {"noise": "noisy", "hiss": "noisy", "movement": "moving", "motion": "moving", "wide": "wide stereo", "stereo": "wide stereo", "sub": "sub heavy", "swell": "slow attack", "bell": "bell like"}
+_REFUSAL = re.compile(r"\b(not|no(?=-)|non|never|less|isn't|no|nothing|without|avoid|don't want|anything but|except(?: for)?)\b[\s-]*(.*?)(?=$|[,;.:!?()]|\b(?:but|and|with|just|only)\b)")
+# These refuse a quality: "less bright keys" and "a not too dark pad" still ask for the keys and the pad. "No harsh lead" refuses the lead.
+_OF_A_QUALITY = ("not", "non", "never", "less", "isn't")
+_INSTRUMENTS = set("bass keys key pad lead pluck drone fx texture rhodes piano organ string brass guitar voice vocal choir chord melody arp stab bell synth sound "
+                   "tone one drum kit kick snare hat hihat hi-hat clap tom rim cymbal crash ride shaker percussion".split())
+_DEGREES = {"too", "so", "that", "as"}
+_NOT_A_QUALITY = {"a", "an", "the", "any", "another", "or", "nor", "of", "much", "many"} | _DEGREES
+_ENDINGS = ("s", "es", "er", "ier", "est", "ish", "y", "ed", "ing", "th")
 
 
-def record_sound(home: str, sound_id: str, entry: dict[str, Any]) -> str:
-    idx = load_index(home)
-    entry = dict(entry); entry["updated"] = time.strftime("%Y-%m-%d %H:%M:%S")
-    idx["sounds"][sound_id] = entry
-    return save_index(home, idx)
+def _is_instrument(word: str) -> bool:
+    return word in _INSTRUMENTS or word.removesuffix("s") in _INSTRUMENTS
+
+
+def _still_wanted(refused: list[str]) -> int | None:
+    """Where the instrument stands in the words after a refusal that is about its quality: 1 in "bright synth keys", 3 in "too
+    bright a pad". None where the instrument itself is refused: "like a pad", "bass or a lead", "kick drum"."""
+    for i in range(1, len(refused)):
+        at = i - 2 if refused[i - 1] in ("a", "an") else i - 1          # where its quality would be
+        if not _is_instrument(refused[i]) or at < 0 or refused[at] in _NOT_A_QUALITY or _is_instrument(refused[at]):
+            continue
+        if refused[at - 1] in _DEGREES if at == i - 2 else at > 0 or refused[0] not in ("like", "really", "quite", "exactly"):
+            return i
+    return None
+
+
+def split_request(request: str) -> tuple[str, str]:
+    """What a request asks for and what it refuses: "a pad, not dark or noisy, with movement" gives "a pad, , with movement" and
+    "dark or noisy". A refusal runs to the next punctuation mark, to but, and, with, just or only, or, where it is about a
+    quality, to the instrument that has it: "less bright keys" gives "keys" and "bright"."""
+    refused = []
+
+    def leave(m: re.Match) -> str:
+        words = m[2].split()
+        wanted = _still_wanted(words) if m[1] in _OF_A_QUALITY or m[0].startswith("no-") else None
+        refused.append(" ".join(words[:wanted]))
+        return " ".join(["", *words[wanted:], ""]) if wanted else " "
+
+    q = re.sub(r"\s[-\u2013\u2014]+\s", ", ", request.lower().replace("\u2019", "'"))
+    return _REFUSAL.sub(leave, q), ", ".join(refused)
+
+
+def phrases(text: str) -> set[str]:
+    """Every run of one to three words, hyphens read as spaces, each also without a common ending of its last word: "darker pads"
+    holds dark and pad. Only whole words count: there is no sub in "subtle" and no hit in "white"."""
+    out: set[str] = set()
+    for clause in re.split(r"[^\w\s'#-]+", text.lower()):
+        words = clause.replace("-", " ").split()
+        for i in range(len(words)):
+            for j in range(i + 1, min(i + 3, len(words)) + 1):
+                run = " ".join(words[i:j])
+                out.add(run)
+                out.update(run[:-len(e)] for e in _ENDINGS if words[j - 1].endswith(e) and len(words[j - 1]) - len(e) >= 3)
+    return out
+
+
+def _label(tag: Any) -> str:
+    """A tag as phrases() would hold it, without a measured value: "sub-heavy" -> "sub heavy", "detuned -45 cents" -> "detuned"."""
+    return re.sub(r"\s*[+-]?\d[\d.]*\s*(?:cents|hz)$", "", str(tag or "").lower()).replace("-", " ").strip()
 
 
 def local_rank(candidates: list[dict[str, Any]], query: str) -> list[tuple[float, dict[str, Any]]]:
-    """Rule-based ranking of index entries against a free-text request: term overlap with tags, roles,
-    engine and name, with a few synonyms. The optional Jev judge replaces this when configured."""
-    q = query.lower()
-    syn = {"bass": ["bass", "sub", "sub-heavy", "dark"], "pad": ["pad", "sustained", "slow attack", "wide stereo"], "keys": ["keys", "pluck", "instant attack", "decaying", "harmonic"],
-           "rhodes": ["keys", "warm", "decaying"], "lead": ["lead", "bright", "sustained"], "pluck": ["pluck", "short", "instant attack"], "dark": ["dark", "warm"], "bright": ["bright", "very bright", "airy"],
-           "warm": ["warm", "dark"], "moving": ["moving", "drone"], "static": ["static"], "noisy": ["noisy", "fx"], "texture": ["drone", "moving", "noisy", "fx"], "drone": ["drone", "sustained", "moving"],
-           "percussive": ["percussive", "short"], "sustained": ["sustained", "pad"], "lofi": ["warm", "dark", "keys"], "lo-fi": ["warm", "dark", "keys"], "chill": ["warm", "pad", "keys"]}
-    wanted: set[str] = set()
-    for w in q.replace(",", " ").split():
-        wanted.add(w)
-        wanted.update(syn.get(w, []))
+    """Rule-based ranking of index entries against a free-text request: a point for every tag, descriptor, role, engine or name
+    word it asks for, directly or through SYNONYMS, two off for one it refuses ("not dark"), one off for a plain contradiction."""
+    asked, refused = (phrases(part) for part in split_request(query))
+    for have in (asked, refused):
+        have |= {SAME_TAG[w] for w in have & SAME_TAG.keys()}
+    wanted = (asked | {s for w in asked & SYNONYMS.keys() for s in SYNONYMS[w]}) - refused
     out = []
     for c in candidates:
-        words = set(t.lower() for t in c.get("tags", [])) | set(r.lower() for r in c.get("roles", [])) | {str(c.get("engine", "")).lower()} | set(str(c.get("name", "")).lower().split())
-        score = sum(1.0 for w in wanted if w in words)
-        # penalties for direct contradictions
-        if "dark" in wanted and ("very bright" in words or "bright" in words):
+        labels = {_label(t) for t in [*c.get("tags", []), *c.get("roles", []), *c.get("descriptors", []), c.get("engine"), *str(c.get("name") or "").split()]} - {""}
+        score = float(len(labels & wanted)) - 2.0 * sum(label.removeprefix("very ") in refused for label in labels)
+        if "dark" in wanted and labels & {"bright", "very bright"}:
             score -= 1.0
-        if "bright" in wanted and "dark" in words:
+        if "bright" in wanted and "dark" in labels:
             score -= 1.0
         out.append((score, c))
     out.sort(key=lambda x: -x[0])
@@ -352,25 +309,28 @@ def harmonic_profile(x: np.ndarray, sr: int, midi: int, max_h: int = 12) -> dict
     return {"odd_even_db": odd_even_db, "harmonics_above_minus40db": rich, "tilt_db_per_octave": round(tilt, 1), "inharmonic_share": inharm}
 
 
-def modulation_rate(series: np.ndarray, hop_s: float, lo: float = 0.4, hi: float = 14.0) -> tuple[float | None, float]:
-    """Dominant periodicity of a level or brightness series, in Hz, and its strength (0-1)."""
+def modulation_rate(series: np.ndarray, hop_s: float, least: float, lo: float = 0.4, hi: float = 14.0) -> tuple[float | None, float]:
+    """How often a level or brightness series goes up and down, in Hz, and how much it is like itself one period later (0-1).
+    None when it swings by less than `least`, and when it does not repeat: a knee, a swell or a closing filter moves once."""
     if len(series) < 16:
         return None, 0.0
     # remove the slow trend of the note itself (decay, swell) so only real modulation remains
     n = len(series); xs = np.arange(n)
-    trend = np.polyval(np.polyfit(xs, series, 2), xs)
-    s = series - trend
-    if np.std(s) < 1e-9:
+    s = series - np.polyval(np.polyfit(xs, series, 2), xs)
+    if np.percentile(s, 95) - np.percentile(s, 5) < least:
         return None, 0.0
-    spec = np.abs(np.fft.rfft(s * np.hanning(len(s))))
-    freqs = np.fft.rfftfreq(len(s), hop_s)
-    lo = max(lo, 2.0 / (n * hop_s))            # at least two full cycles inside the window
-    sel = (freqs >= lo) & (freqs <= hi)
+    spec, freqs = np.abs(np.fft.rfft(s * np.hanning(n), 4 * n)), np.fft.rfftfreq(4 * n, hop_s)
+    seconds = n * hop_s
+    sel = (freqs >= max(lo, 2.0 / seconds)) & (freqs <= hi)             # at least two full cycles inside the window
     if not sel.any():
         return None, 0.0
-    peak = float(spec[sel].max()); i = int(np.argmax(spec[sel]))
-    strength = peak / (float(spec[1:].sum()) + 1e-12)
-    return round(float(freqs[sel][i]), 2), round(min(1.0, strength * 4), 2)
+    rate = float(freqs[sel][int(np.argmax(spec[sel]))])
+    lag, cycles = 1.0 / (rate * hop_s), rate * seconds
+    lags = {k for p in ((lag, 2 * lag) if cycles >= 5.0 else (lag,)) for k in (math.floor(p), math.ceil(p))}   # a fast one has few points to a period
+    alike = max(float(np.dot(s[:-k], s[k:]) / (np.linalg.norm(s[:-k]) * np.linalg.norm(s[k:]) + 1e-12)) for k in lags)
+    if alike < (0.6 if cycles >= 3.0 else 0.85):                        # over two or three cycles a single bump looks much like a wave
+        return None, 0.0
+    return round(rate, 2), round(alike, 2)
 
 
 def measure_deep(audio: np.ndarray, sr: int, on: int, off: int, midi: int) -> dict[str, Any]:
@@ -387,22 +347,35 @@ def measure_deep(audio: np.ndarray, sr: int, on: int, off: int, midi: int) -> di
     t, lev = an.envelope_db(hold, sr, 2.0)
     if len(lev) > 12:
         out["transient_db"] = round(float(lev[:10].max() - lev.max()), 1)
-    # brightness change: first 80 ms versus the sustained part
-    early = hold[: int(0.08 * sr)]
-    if len(early) > 2048 and len(sustain_part) > 4096:
+    # brightness change: first 80 ms versus the sustained part, as far as the note is still there
+    early, there = hold[: int(0.08 * sr)], np.nonzero(lev > lev.max() - 20)[0]
+    later = sustain_part[: max(0, int((there[-1] + 1) * 0.002 * sr) - (len(hold) - len(sustain_part)))]
+    if len(early) > 2048 and len(later) > 4096:
         _, c1 = an.spectral_centroid_series(early, sr, nperseg=1024)
-        _, c2 = an.spectral_centroid_series(sustain_part, sr)
+        _, c2 = an.spectral_centroid_series(later, sr)
         if len(c1) and len(c2):
             out["brightness_change"] = round(float(np.median(c2) / max(1.0, np.median(c1))), 2)   # >1 opens, <1 closes
     # modulation of level and brightness during the sustain
-    st, sl = an.envelope_db(sustain_part, sr, 20.0)
-    rate, strength = modulation_rate(np.array(sl), 0.02)
-    ct, cent = an.spectral_centroid_series(sustain_part, sr)
-    hop = float(ct[1] - ct[0]) if len(ct) > 1 else 0.023
-    crate, cstrength = modulation_rate(np.array(cent), hop)
+    f0 = 440.0 * 2 ** ((midi - 69) / 12)
+    window = 2 * max(1, round(0.01 * f0)) / f0                          # about 20 ms, in whole periods: a part of one more would beat
+    st, sl = an.envelope_db(sustain_part, sr, 1000.0 * window)
+    rate, strength = modulation_rate(np.array(sl), window, least=1.0)                           # dB
+    frame = 2048 if f0 * 2048 / sr >= 4 else 4096          # some four periods, or the frame itself makes a low note's brightness waver
+    ct, cent = an.spectral_centroid_series(sustain_part, sr, frame)
+    if len(ct) > 1:
+        hop = frame / 2 / sr                                # its frame step; gaps where nothing sounded are bridged
+        crate, cstrength = modulation_rate(np.interp(np.arange(ct[0], ct[-1] + hop / 2, hop), ct, cent), hop, least=0.05 * float(np.median(cent)))
+    else:
+        crate, cstrength = None, 0.0
     out["level_mod_hz"] = rate; out["level_mod_strength"] = strength
     out["brightness_mod_hz"] = crate; out["brightness_mod_strength"] = cstrength
     return out
+
+
+def characterize(audio: np.ndarray, sr: int, on: int, off: int, midi: int) -> dict[str, Any]:
+    """One held note measured and put into words: its features, descriptors, tags and role suggestions."""
+    deep = measure_deep(audio, sr, on, off, midi)
+    return {"features": deep, "descriptors": describe(deep), **tags_for(SoundFeatures(**{k: deep[k] for k in SoundFeatures.__dataclass_fields__}))}
 
 
 def describe(f: dict[str, Any]) -> list[str]:
@@ -412,8 +385,6 @@ def describe(f: dict[str, Any]) -> list[str]:
     atk = f.get("attack_ms"); sus = f.get("sustain_ratio_db", 0) or 0; rel = f.get("release_ms")
     oe = f.get("odd_even_db"); rich = f.get("harmonics_above_minus40db"); inh = f.get("inharmonic_share", 0) or 0
     flat = f.get("flatness", 0) or 0; bc = f.get("brightness_change"); tr = f.get("transient_db")
-    lm, ls = f.get("level_mod_hz"), f.get("level_mod_strength", 0) or 0
-    bm, bs = f.get("brightness_mod_hz"), f.get("brightness_mod_strength", 0) or 0
     # envelope
     if atk is not None and atk > 200: d.append("swelling")
     elif atk is not None and atk > 60: d.append("soft attack")
@@ -431,15 +402,13 @@ def describe(f: dict[str, Any]) -> list[str]:
     if rich is not None:
         if rich <= 2: d.append("pure")
         elif rich >= 8: d.append("rich")
-    if cent < 350: d.append("dark")
-    elif cent < 1100: d.append("warm")
-    elif cent < 3000: d.append("bright")
-    else: d.append("glassy" if (rich or 0) <= 3 else "harsh")
+    tone = tone_of(cent)
+    d.append(tone if tone != "very bright" else "glassy" if (rich or 0) <= 3 else "harsh")
     if bc is not None:
         if bc < 0.6: d.append("filter closes")
         elif bc > 1.6: d.append("filter opens")
-    if lm and ls > 0.45: d.append(f"pulsing {lm:g} Hz")
-    if bm and bs > 0.45: d.append(f"sweeping {bm:g} Hz")
+    if f.get("level_mod_hz"): d.append(f"pulsing {f['level_mod_hz']:g} Hz")
+    if f.get("brightness_mod_hz"): d.append(f"sweeping {f['brightness_mod_hz']:g} Hz")
     if (f.get("width") or 0) > 0.4: d.append("wide")
     if f.get("pitch_error_cents") is not None and abs(f["pitch_error_cents"]) > 40: d.append("detuned")
     return d

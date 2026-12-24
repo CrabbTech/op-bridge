@@ -40,7 +40,7 @@ def test_position_formulas_are_exact_and_invertible():
     for frame in (0, 1, 4410, 44084, 661531, 881999):
         v = P.drum_frame_to_position(frame)
         assert frame - 1 < P.drum_position_to_frame(v) <= frame
-    assert P.drum_key_note(0) == 53 and P.drum_key_name(0) == "F3" and P.drum_key_name(23) == "E5"
+    assert P.drum_key_note(0) == 53 and P.drum_key_name(0) == "F2" and P.drum_key_name(23) == "E4"
 
 
 @needs_backup

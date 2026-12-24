@@ -10,7 +10,7 @@ Everything here is file work; nothing opens a MIDI or audio device. Two sources 
 and the owner's labels by ear always win over the classifier when maps are merged (merge_kit_maps, save_kit_map).
 
 Key naming: region index 0 is MIDI 53. The Field's screen calls that key F2, one octave below the MIDI convention that
-calls 53 F3; field_key_name() gives the Field's name and midi_key_name() the MIDI one. Everything is keyed by MIDI number.
+calls 53 F3 (op_bridge.notes). Everything here is keyed by MIDI number and shown by the Field's name.
 
 The feature rules and the factory layout come from the kit study of 2026-09-26 (~/Music/op-bridge/probe/kit-study): the
 seven Field-written sampler kits, the live capture of kit 1 and the owner's nine labels. Labels: kick, snare, clap,
@@ -23,7 +23,9 @@ import glob
 import json
 import os
 import re
+import time
 from dataclasses import dataclass, field
+from datetime import datetime
 from typing import Any
 
 import numpy as np
@@ -31,18 +33,20 @@ import soundfile as sf
 from scipy import signal
 
 from op_bridge import presets as P
+from op_bridge.analysis import resample
+from op_bridge.notes import DRUM_FIRST_NOTE, DRUM_KEYS, DRUM_LAST_NOTE, field_key_name, midi_to_name
+from op_bridge.session import OWN_FILES, set_aside, write_json
 
 SR = 44100
-KIT_FIRST_MIDI = P.DRUM_FIRST_NOTE          # 53
-KIT_KEYS = P.DRUM_KEYS                      # 24
-KIT_LAST_MIDI = KIT_FIRST_MIDI + KIT_KEYS - 1   # 76
-NOTE_NAMES = ["C", "C#", "D", "D#", "E", "F", "F#", "G", "G#", "A", "A#", "B"]
 
 LABELS = ("kick", "snare", "clap", "closed hat", "open hat", "tom", "cymbal", "perc", "silent")
 NAMED_CLASSES = ("kick", "snare", "clap", "closed hat", "open hat", "tom", "cymbal")
 UNSURE = "unsure"
-ROLES = ("BD", "SN", "CH", "OH", "CL", "TOM_LOW", "TOM_MID", "TOM_HIGH", "CY", "PERC")
-EXTRA_ROLES = ("BD2", "SN2", "CH_CHOKE")    # written when they exist, as in the owner's map of kit 1
+# The roles assign_roles works out from the labels, and the class of sound each one stands for. The classifier does not know the
+# last four classes; a human or a listening model names them.
+ROLE_CLASSES = {"BD": "kick", "BD2": "kick", "SN": "snare", "SN2": "snare", "CH": "closed hat", "CH2": "closed hat", "CH3": "closed hat",
+                "CH_CHOKE": "closed hat", "OH": "open hat", "CL": "clap", "TOM_LOW": "tom", "TOM_MID": "tom", "TOM_HIGH": "tom",
+                "CY": "cymbal", "PERC": "perc", "RD": "ride", "RS": "rim", "SH": "shaker", "CB": "cowbell"}
 
 CONFIDENCE_HIGH = 0.7        # the label is trusted on its own
 CONFIDENCE_LABEL = 0.5       # below this the label is "unsure"
@@ -76,48 +80,15 @@ FACTORY_LAYOUT: dict[int, dict[str, Any]] = {
     60: {"class": "closed hat", "role": "CH", "prior": True, "kits": "3/6", "note": "closed hat, weak: toms and tonal hits sit here too"},
     61: {"class": "closed hat", "role": "CH_CHOKE", "prior": True, "kits": "5/6 by audio, playmode 20480 in 6/6",
          "note": "closed hat in the choke group", "choke": "chokes the open hat on D#3 (63)"},
-    62: {"class": "closed hat", "role": "CH", "prior": True, "kits": "5/6", "note": "closed hat"},
+    62: {"class": "closed hat", "role": "CH2", "prior": True, "kits": "5/6", "note": "closed hat"},
     63: {"class": "open hat", "role": "OH", "prior": True, "kits": "3/6 genuine open hats, playmode 20480 in 6/6",
          "note": "open hat in the choke group, the hat that rings longer than C#3", "choke": "choked by the closed hat on C#3 (61)"},
-    64: {"class": "closed hat", "role": "CH", "prior": True, "kits": "2/6 strict, 4/6 hat family", "note": "closed hat or other hat-family hit, weak"},
+    64: {"class": "closed hat", "role": "CH3", "prior": True, "kits": "2/6 strict, 4/6 hat family", "note": "closed hat or other hat-family hit, weak"},
     68: {"class": "cymbal", "role": "CY", "prior": True, "kits": "4/6", "note": "crash or ride cymbal, the longest region of the kit"},
 }
 
 
-# --------------------------------------------------------------------------- key names
-
-def field_key_name(midi: int) -> str:
-    """The name the Field shows for a drum key: one octave below the MIDI convention (53 -> F2, 63 -> D#3, 76 -> E4)."""
-    midi = int(midi)
-    return NOTE_NAMES[midi % 12] + str(midi // 12 - 2)
-
-
-def midi_key_name(midi: int) -> str:
-    """The MIDI-convention name of a note (53 -> F3), the one the live clip files use."""
-    midi = int(midi)
-    return NOTE_NAMES[midi % 12] + str(midi // 12 - 1)
-
-
-def field_name_to_midi(name: str) -> int:
-    """Field key name -> MIDI note ("F2" -> 53, "D#3" -> 63). Raises ValueError for anything outside the 24 kit keys."""
-    m = re.fullmatch(r"\s*([A-Ga-g])([#b]?)(-?\d)\s*", str(name))
-    if not m:
-        raise ValueError(f"{name!r} is not a key name like F2 or D#3 (the Field's names for the drum keys run F2 .. E4)")
-    pc = NOTE_NAMES.index(m.group(1).upper()) + (1 if m.group(2) == "#" else -1 if m.group(2) == "b" else 0)
-    midi = (int(m.group(3)) + 2) * 12 + pc
-    if not KIT_FIRST_MIDI <= midi <= KIT_LAST_MIDI:
-        raise ValueError(f"{name} is MIDI {midi}, outside the kit keys F2 .. E4 (MIDI {KIT_FIRST_MIDI} .. {KIT_LAST_MIDI})")
-    return midi
-
-
-def key_index(midi: int) -> int:
-    """Region index 0 .. 23 of a MIDI note; ValueError outside 53 .. 76."""
-    midi = int(midi)
-    if not KIT_FIRST_MIDI <= midi <= KIT_LAST_MIDI:
-        raise ValueError(f"MIDI {midi} is not a drum kit key: kits hold 24 keys, MIDI {KIT_FIRST_MIDI} ({field_key_name(KIT_FIRST_MIDI)} on the Field) "
-                         f"to {KIT_LAST_MIDI} ({field_key_name(KIT_LAST_MIDI)})")
-    return midi - KIT_FIRST_MIDI
-
+# --------------------------------------------------------------------------- how loud a key plays
 
 def predict_live_peak_db(file_peak_db: float, volume: int) -> float:
     """Expected played peak (dBFS on the USB pair) of a key from its file-region peak and its `volume` value, by the level
@@ -638,11 +609,20 @@ class KitKey:
 
     @property
     def midi_name(self) -> str:
-        return midi_key_name(self.midi)
+        return midi_to_name(self.midi)
 
     @property
     def human(self) -> bool:
         return self.source == "human"
+
+    @property
+    def silent(self) -> bool:
+        return "silent" in (self.label, self.audio_label)
+
+    @property
+    def standing(self) -> int:
+        """Whose name for a key counts more: the human's, then one a model gave it, then the classifier's."""
+        return {"human": 2, "model": 1}.get(self.source, 0)
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"field_name": self.field_name, "midi_name": self.midi_name, "label": self.label}
@@ -682,11 +662,49 @@ class KitKey:
         conf = "" if self.confidence is None else f" {self.confidence:.2f}"
         by = " by ear" if self.human else ""
         text = f"{self.midi} {self.field_name:>4}: {self.label}{conf}{by}"
-        if self.notes:
-            text += f" ({self.notes})"
+        heard = self.extra.get("heard") or {}
+        if self.notes or heard.get("label") == self.label:
+            text += f" ({self.notes or heard['words']})"
+        elif heard:
+            text += f" (a model heard {heard['label']}: {heard['words']})"
         elif self.reason:
             text += f": {self.reason}"
         return text
+
+
+def is_avoided(text: str) -> bool:
+    """True for a label (or role name) that starts with AVOID: the player's word for "never use this key"."""
+    return str(text).strip().lower().startswith("avoid")
+
+
+_LABEL_WORDS = (("kick", "kick"), ("bass drum", "kick"), ("snare", "snare"), ("clap", "clap"), ("tom", "tom"), ("cymbal", "cymbal"),
+                ("crash", "cymbal"), ("ride", "ride"), ("hat", "closed hat"), ("hihat", "closed hat"), ("hats", "closed hat"), ("rim", "rim"), ("rimshot", "rim"),
+                ("sidestick", "rim"), ("shaker", "shaker"), ("maracas?", "shaker"), ("tambourine", "shaker"), ("cowbell", "cowbell"))
+
+
+def label_class(label: str) -> str | None:
+    """The class of sound a label names: one of LABELS as it stands, or the first such word in a free-text label ("tight
+    snare", "kick 2", "crash", "open hi-hat"). None for "unsure", for a key marked AVOID and for words that name no class."""
+    text = str(label).strip().lower()
+    if text in LABELS:
+        return text
+    if is_avoided(text):
+        return None
+    found = [(m.start(), cls) for word, cls in _LABEL_WORDS for m in [re.search(rf"\b{word}\b", text)] if m]
+    if not found:
+        return None
+    cls = min(found)[1]
+    return "open hat" if cls == "closed hat" and re.search(r"\bopen\b", text) else cls
+
+
+def _role_fits(role: str, key: "KitKey | None") -> bool:
+    """False when a key's label speaks against the role it was given: another class of sound, or AVOID."""
+    if key is None or role not in ROLE_CLASSES:
+        return True
+    if is_avoided(key.label):
+        return False
+    cls, want = label_class(key.label), ROLE_CLASSES[role]
+    return cls is None or cls == want or {cls, want} in ({"closed hat", "open hat"}, {"cymbal", "ride"})
 
 
 def _slot_number(value: Any) -> int | None:
@@ -702,31 +720,77 @@ def _slot_number(value: Any) -> int | None:
 
 @dataclass
 class KitMap:
-    """A drum kit's 24 keys with labels, plus roles (BD, SN, CH, OH, CL, TOM_LOW/MID/HIGH, CY, PERC, and BD2/SN2/CH_CHOKE
-    when present) -> MIDI note. JSON-compatible with the owner's labelled file (kit_name, slot, keys{midi: {field_name,
-    label, notes, confidence}}, roles{ROLE: midi}); unknown fields are kept in `extra`."""
+    """A drum kit's 24 keys with labels, plus roles (ROLE_CLASSES, and any name of the player's own) -> MIDI note.
+    JSON-compatible with the owner's labelled file (kit_name, slot, keys{midi: {field_name, label, notes, confidence}},
+    roles{ROLE: midi}); unknown fields are kept in `extra`."""
     kit_name: str = ""
     slot: int | None = None
     keys: dict[int, KitKey] = field(default_factory=dict)
     roles: dict[str, int] = field(default_factory=dict)
+    bound: list[str] = field(default_factory=list)  # the roles somebody tied to a key by name; the others follow the labels
     source: str = ""
     file: str | None = None
     clips_dir: str | None = None
+    sound: str | None = None        # which card the kit had when it was listened to (library.py): two kits may have one name
     extra: dict[str, Any] = field(default_factory=dict)
+    made: str | None = None         # when the kit was listened to or its file read, to tell whether the slot may hold another by now; a label added later does not change it
     path: str | None = None         # where the map was loaded from; not written into the JSON
+
+    def made_at(self) -> float:
+        """`made` in seconds, like the date of a file. A map from before that was noted is as old as its file; 0 for one never saved."""
+        try:
+            return datetime.fromisoformat(self.made or "").timestamp()
+        except ValueError:
+            return os.path.getmtime(self.path) if self.path and os.path.exists(self.path) else 0.0
+
+    @property
+    def stem(self) -> str:
+        """The name of a saved map's file without the ending; the recording it was made from is kept under the same one."""
+        return os.path.splitext(os.path.basename(self.path or ""))[0]
 
     def key(self, midi: int) -> KitKey | None:
         return self.keys.get(int(midi))
 
-    def label_of(self, midi: int) -> str:
-        k = self.keys.get(int(midi))
-        return k.label if k else UNSURE
+    def brightness(self) -> list[float | None]:
+        """How bright the 24 keys are, in order: the centroid of each in Hz, None for one that is silent or was never listened to."""
+        keys = (self.keys.get(midi) for midi in range(DRUM_FIRST_NOTE, DRUM_LAST_NOTE + 1))
+        return [(key.features or {}).get("centroid_hz") if key and not key.silent else None for key in keys]
 
-    def keys_labelled(self, label: str) -> list[int]:
-        return sorted(m for m, k in self.keys.items() if k.label == label)
+    def avoided(self) -> dict[int, str]:
+        """The keys marked AVOID, with the label they carry."""
+        return {m: k.label for m, k in sorted(self.keys.items()) if is_avoided(k.label)}
+
+    def bound_roles(self) -> dict[str, int]:
+        """The roles somebody tied to a key by name, as opposed to the ones worked out from the labels."""
+        return {r: self.roles[r] for r in self.bound if r in self.roles}
+
+    def set_roles(self, bound: dict[str, int]) -> None:
+        """Work the roles out from the labels, with the ones bound by name on top. A key marked AVOID serves no role, bound or
+        not, except one whose own name says AVOID."""
+        avoided = self.avoided()
+        bound = {r: m for r, m in bound.items() if m not in avoided or is_avoided(r)}
+        self.roles = assign_roles(self.keys, bound)
+        self.bound = list(bound)
+
+    def for_patterns(self) -> dict[str, int]:
+        """Every name a pattern row can use on this kit: the roles (those bound by name come first, so another word for one
+        reaches it), then each key by its Field name (F2, F#2 ...) and by its MIDI number."""
+        out = dict(self.roles)
+        for midi, key in sorted(self.keys.items()):
+            out.setdefault(key.field_name or field_key_name(midi), midi)
+            out.setdefault(str(midi), midi)
+        return out
+
+    def one_line(self) -> str:
+        """What the kit holds in one line, for error texts: each key's Field name and label."""
+        return ", ".join(f"{k.field_name or field_key_name(m)} {k.label}" for m, k in sorted(self.keys.items()))
 
     def to_dict(self) -> dict[str, Any]:
         d: dict[str, Any] = {"kit_name": self.kit_name, "slot": self.slot}
+        if self.made:
+            d["made"] = self.made
+        if self.sound:
+            d["sound"] = self.sound
         if self.source:
             d["source"] = self.source
         if self.file:
@@ -735,12 +799,10 @@ class KitMap:
             d["clips_dir"] = self.clips_dir
         d["keys"] = {str(m): self.keys[m].to_dict() for m in sorted(self.keys)}
         d["roles"] = dict(self.roles)
+        d["bound_roles"] = list(self.bound)
         for k, v in self.extra.items():
             d.setdefault(k, v)
         return d
-
-    def to_json(self) -> str:
-        return json.dumps(self.to_dict(), indent=1) + "\n"
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "KitMap":
@@ -751,7 +813,7 @@ class KitMap:
             try:
                 midi = int(m)
             except (TypeError, ValueError):
-                raise ValueError(f"kit map key {m!r} is not a MIDI note number (keys run {KIT_FIRST_MIDI} .. {KIT_LAST_MIDI})")
+                raise ValueError(f"kit map key {m!r} is not a MIDI note number (keys run {DRUM_FIRST_NOTE} .. {DRUM_LAST_NOTE})")
             if isinstance(kd, str):
                 kd = {"label": kd}
             keys[midi] = KitKey.from_dict(midi, kd or {})
@@ -761,10 +823,19 @@ class KitMap:
                 roles[str(r)] = int(m)
             except (TypeError, ValueError):
                 raise ValueError(f"role {r!r} must map to a MIDI note number, got {m!r}")
-        known = {"kit_name", "slot", "keys", "roles", "source", "file", "clips_dir"}
-        return cls(kit_name=str(d.get("kit_name") or ""), slot=_slot_number(d.get("slot")), keys=keys, roles=roles,
-                   source=str(d.get("source") or ""), file=d.get("file"), clips_dir=d.get("clips_dir"),
-                   extra={k: v for k, v in d.items() if k not in known})
+        known = {"kit_name", "slot", "made", "sound", "keys", "roles", "bound_roles", "source", "file", "clips_dir"}
+        km = cls(kit_name=str(d.get("kit_name") or ""), slot=_slot_number(d.get("slot")), keys=keys, roles=roles,
+                 source=str(d.get("source") or ""), file=d.get("file"), clips_dir=d.get("clips_dir"), made=str(d.get("made") or "") or None, sound=d.get("sound"),
+                 extra={k: v for k, v in d.items() if k not in known})
+        if "bound_roles" in d:
+            bound = {str(r): roles[str(r)] for r in d["bound_roles"] or [] if str(r) in roles}
+        else:
+            # A file from before that was recorded: a role its labels would not give was bound by hand, unless the label of its
+            # key speaks against it (then the key was relabelled and the role is stale).
+            worked_out = assign_roles(keys)
+            bound = {r: m for r, m in roles.items() if worked_out.get(r) != m and _role_fits(r, keys.get(m))}
+        km.set_roles(bound)         # the others follow the labels, also in a file somebody edited
+        return km
 
     @classmethod
     def from_json(cls, text: str | bytes | dict[str, Any]) -> "KitMap":
@@ -787,110 +858,127 @@ class KitMap:
         return "\n".join(lines)
 
 
-def assign_roles(keys: dict[int, KitKey]) -> dict[str, int]:
+def assign_roles(keys: dict[int, KitKey], bound: dict[str, int] | None = None) -> dict[str, int]:
     """Pick the best key for each role from the labels: the factory position when it holds that class, otherwise the most
     confident key of the class, otherwise an unsure key whose top two candidates include it. Toms are ranked by pitch
-    (f0, or the centroid when unpitched): one tom serves all three tom roles, two serve LOW (also MID) and HIGH."""
-    def pick(cls: str, prefer: tuple[int, ...], exclude: set[int] = frozenset()) -> int | None:
-        sure = {m: k for m, k in keys.items() if k.label == cls and m not in exclude}
-        for m in prefer:
-            if m in sure:
-                return m
-        if sure:
-            return max(sure, key=lambda m: (sure[m].confidence or 0.0, -m))
+    (f0, or the centroid when unpitched): one tom serves all three tom roles, two serve LOW (also MID) and HIGH. A kit
+    without an open hat uses its longest-ringing closed hat for OH, never a cymbal. A key marked AVOID serves no role.
+    The roles in `bound`, tied to a key by name, stand as they are, and their keys serve a second role only when no other can:
+    a kit whose one kick is tied to BD2 still plays it for BD."""
+    classes = {m: label_class(k.label) for m, k in keys.items()}
+    roles = dict(bound or {})
+    tied = set(roles.values())
+
+    def pick(cls: str, prefer: tuple[int, ...], exclude: set[int]) -> int | None:
+        sure = {m: k for m, k in keys.items() if classes[m] == cls and m not in exclude}
         maybe = {m: k for m, k in keys.items() if k.label == UNSURE and cls in (k.candidates or [])[:2] and m not in exclude}
-        for m in prefer:
-            if m in maybe:
-                return m
-        if maybe:
-            return max(maybe, key=lambda m: (maybe[m].confidence or 0.0, -m))
+        for found in (sure, maybe):
+            for m in prefer:
+                if m in found:
+                    return m
+            if found:
+                return max(found, key=lambda m: (found[m].confidence or 0.0, -m))
         return None
 
-    roles: dict[str, int] = {}
-    bd = pick("kick", (53, 54))
-    if bd is not None:
-        roles["BD"] = bd
-        bd2 = pick("kick", (54, 53), {bd})
-        if bd2 is not None:
-            roles["BD2"] = bd2
-    sn = pick("snare", (55, 56))
-    if sn is not None:
-        roles["SN"] = sn
-        sn2 = pick("snare", (56, 55), {sn})
-        if sn2 is not None:
-            roles["SN2"] = sn2
-    ch = pick("closed hat", (60, 62, 64, 61))
-    if ch is not None:
-        roles["CH"] = ch
-    oh = pick("open hat", (63,))
-    if oh is None:
-        # no genuine open hat: the longest-ringing hat serves, preferring the choke group's D#3 (63)
-        hats = {m: kk for m, kk in keys.items() if kk.label in ("closed hat", "open hat", "cymbal") and m != roles.get("CH")}
-        if hats:
-            def ring(m: int) -> float:
-                f = hats[m].features or {}
-                return float(f.get("decay_40_ms") or f.get("decay_20_ms") or 0.0) + (0.5 if m == 63 else 0.0)
-            oh = max(hats, key=ring)
-    if oh is not None:
-        roles["OH"] = oh
-    k61 = keys.get(61)
-    if k61 is not None and k61.label == "closed hat" and oh == 63:
-        roles["CH_CHOKE"] = 61
-    cl = pick("clap", (58,))
-    if cl is not None:
-        roles["CL"] = cl
-    toms = [(m, k) for m, k in keys.items() if k.label == "tom"]
+    def used(*names: str) -> set[int]:
+        return {roles[r] for r in names if r in roles}
+
+    def fill(role: str, cls: str, prefer: tuple[int, ...], apart_from: tuple[str, ...] = (), or_share: bool = False) -> None:
+        others = used(*apart_from)
+        for exclude in (others | tied, others, *([set()] if or_share else [])):
+            m = None if role in roles else pick(cls, prefer, exclude)
+            if m is not None:
+                roles[role] = m
+
+    fill("BD", "kick", (53, 54), ("BD2",), or_share=True); fill("BD2", "kick", (54, 53), ("BD",))
+    fill("SN", "snare", (55, 56), ("SN2",), or_share=True); fill("SN2", "snare", (56, 55), ("SN",))
+    fill("CH", "closed hat", (60, 62, 64, 61))
+    fill("OH", "open hat", (63,), ("CH",))
+    hats = [m for m in keys if classes[m] == "closed hat"]
+    if "OH" not in roles:
+        # no genuine open hat: the longest-ringing closed hat serves, preferring the choke group's D#3 (63)
+        def ring(m: int) -> float:
+            f = keys[m].features or {}
+            return float(f.get("decay_40_ms") or f.get("decay_20_ms") or 0.0) + (0.5 if m == 63 else 0.0)
+        spare = [m for m in hats if m not in used("CH")]
+        if spare:
+            roles["OH"] = max([m for m in spare if m not in tied] or spare, key=ring)
+    if 61 in hats and roles.get("OH") == 63 and roles.get("CH") != 61:
+        roles.setdefault("CH_CHOKE", 61)
+    order = [62, 64, 60, 61]
+    hats.sort(key=lambda m: (m in tied, order.index(m) if m in order else len(order), -(keys[m].confidence or 0.0), m))
+    for role in ("CH2", "CH3"):
+        spare = [m for m in hats if m not in used("CH", "OH", "CH_CHOKE", "CH2", "CH3")]
+        if spare:
+            roles.setdefault(role, spare[0])
+    fill("CL", "clap", (58,))
+
+    def pitch(m: int) -> float:
+        f = keys[m].features or {}
+        f0 = f.get("f0_hz") or 0.0
+        return float(f0) if f0 and (f.get("pitchedness") or 0.0) >= 0.5 else float(f.get("centroid_hz") or 0.0)
+    toms = sorted((m for m in keys if classes[m] == "tom"), key=lambda m: (pitch(m), m))
+    toms = [m for m in toms if m not in tied] or toms
     if toms:
-        def pitch(k: KitKey) -> float:
-            f = k.features or {}
-            f0 = f.get("f0_hz") or 0.0
-            return float(f0) if f0 and (f.get("pitchedness") or 0.0) >= 0.5 else float(f.get("centroid_hz") or 0.0)
-        ordered = [m for m, _ in sorted(toms, key=lambda mk: (pitch(mk[1]), mk[0]))]
-        if len(ordered) == 1:
-            roles["TOM_LOW"] = roles["TOM_MID"] = roles["TOM_HIGH"] = ordered[0]
-        elif len(ordered) == 2:
-            roles["TOM_LOW"] = roles["TOM_MID"] = ordered[0]
-            roles["TOM_HIGH"] = ordered[1]
-        else:
-            roles["TOM_LOW"], roles["TOM_MID"], roles["TOM_HIGH"] = ordered[0], ordered[len(ordered) // 2], ordered[-1]
-    cy = pick("cymbal", (68,))
-    if cy is not None:
-        roles["CY"] = cy
-    perc = pick("perc", ())
-    if perc is not None:
-        roles["PERC"] = perc
+        middle = 0 if len(toms) == 2 and "TOM_HIGH" not in roles else len(toms) // 2
+        for role, m in (("TOM_LOW", toms[0]), ("TOM_MID", toms[middle]), ("TOM_HIGH", toms[-1])):
+            roles.setdefault(role, m)
+    fill("CY", "cymbal", (68,)); fill("CY", "ride", ()); fill("RD", "ride", ())
+    fill("PERC", "perc", ()); fill("RS", "rim", ()); fill("CB", "cowbell", ())
+    fill("SH", "shaker", tuple(m for m in sorted(keys) if "shaker" in keys[m].label.lower()))      # a tambourine only where there is no shaker
     return roles
 
 
-def merge_kit_maps(base: KitMap, human: KitMap) -> KitMap:
-    """`base` (usually classifier output) with every human label from `human` written over it: a key the owner labelled
-    keeps the owner's label, notes and full confidence, and the classifier's verdict moves to audio_label with its reason
-    kept for reference. Roles are recomputed from the merged labels, then the owner's roles override them."""
+def alike(a: KitMap, b: KitMap, of: int = DRUM_KEYS // 2) -> bool | None:
+    """Whether two maps are of one kit, by how its keys sound; None when fewer than `of` keys were listened to in both. A key
+    counts as the same when three quarters of its energy lie in the same bands and its centroid within half an octave. On the
+    owner's ten maps, from recordings of three months and from files, two of one kit agreed in 20 of 24 keys at least, two of
+    different kits in 7 at most."""
+    same = [_same_key(a.keys[m], b.keys[m]) for m in a.keys if m in b.keys and a.keys[m].features and b.keys[m].features]
+    return sum(same) >= 0.58 * len(same) if len(same) >= of else None
+
+
+def _same_key(a: KitKey, b: KitKey) -> bool:
+    if a.silent or b.silent:
+        return a.silent == b.silent
+    shared = 1 - 0.5 * sum(abs(a.features.get(band, 0.0) - b.features.get(band, 0.0)) for band in BAND_NAMES)
+    centroids = [max(20.0, float(k.features.get("centroid_hz") or 0.0)) for k in (a, b)]
+    return shared > 0.75 and abs(float(np.log2(centroids[0] / centroids[1]))) < 0.5
+
+
+def is_called(kitmap: KitMap, name: str) -> bool:
+    """Whether a map is of a kit of that name, however it is written; a name may have no letter in it that a file name can hold."""
+    mine, name = kitmap.kit_name.strip().casefold(), name.strip().casefold()
+    return bool(name) and (mine == name or bool(_slug(name)) and _slug(mine) == _slug(name))
+
+
+def merge_kit_maps(base: KitMap, named: KitMap) -> KitMap:
+    """`base` (usually fresh from the classifier) with the names from `named` that count more than its own (KitKey.standing), with
+    their confidence, and the words about every key, except on a key that is silent now and was not. The classifier's verdict moves to audio_label,
+    with its reason kept for reference. Roles are worked out again from the merged labels; the ones bound by name in either map
+    stay (`base` wins when both bind the same role: it is the newer map)."""
     out = copy.deepcopy(base)
-    for midi, hk in human.keys.items():
-        if not hk.human:
-            continue
+    for midi, nk in named.keys.items():
         bk = out.keys.get(midi)
         if bk is None:
-            out.keys[midi] = copy.deepcopy(hk)
+            if nk.standing:
+                out.keys[midi] = copy.deepcopy(nk)
             continue
-        if bk.label != hk.label or not bk.human:
-            bk.audio_label = bk.audio_label if bk.human else bk.label
-        bk.label = hk.label
-        bk.confidence = hk.confidence if hk.confidence is not None else 1.0
-        bk.source = "human"
-        if hk.notes:
-            bk.notes = hk.notes
-        for k, v in hk.extra.items():
+        if bk.silent and not nk.silent:
+            continue
+        for k, v in nk.extra.items():
             bk.extra.setdefault(k, v)
-    if human.kit_name:
-        out.kit_name = human.kit_name
-    if human.slot is not None:
-        out.slot = human.slot
-    for k, v in human.extra.items():
+        if nk.standing <= bk.standing:
+            bk.notes = bk.notes or nk.notes
+            continue
+        bk.audio_label = bk.label if bk.standing == 0 else bk.audio_label
+        bk.label, bk.source, bk.notes = nk.label, nk.source, nk.notes or bk.notes
+        bk.confidence = 1.0 if nk.human and nk.confidence is None else nk.confidence
+    out.kit_name = out.kit_name or named.kit_name
+    out.slot = named.slot if out.slot is None else out.slot
+    for k, v in named.extra.items():
         out.extra.setdefault(k, v)
-    out.roles = assign_roles(out.keys)
-    out.roles.update(human.roles)
+    out.set_roles({**named.bound_roles(), **base.bound_roles()})
     return out
 
 
@@ -949,7 +1037,7 @@ def kit_pcm(preset: P.PresetFile) -> np.ndarray:
     if b"SSND" not in ch:
         raise ValueError(f"{preset.name!r}: no SSND chunk, the file carries no sample data")
     body = ch[b"SSND"][8:]
-    channels, _, _ = P._comm_fields(preset)
+    channels, _, _ = P.comm_fields(preset)
     channels = channels if channels in (1, 2) else 2
     n = (len(body) // (2 * channels)) * channels
     pcm = np.frombuffer(body[:n * 2], dtype="<i2").reshape(-1, channels).astype(np.float32) / 32768.0
@@ -975,8 +1063,8 @@ def region_audio(pcm: np.ndarray, region: dict[str, Any]) -> tuple[np.ndarray, n
 def _dbox_map(preset: P.PresetFile, path: str, slot: int | None) -> KitMap:
     keys: dict[int, KitKey] = {}
     data = preset.meta.get("dbox_data") or []
-    for i in range(KIT_KEYS):
-        midi = KIT_FIRST_MIDI + i
+    for i in range(DRUM_KEYS):
+        midi = DRUM_FIRST_NOTE + i
         entry = FACTORY_LAYOUT.get(midi)
         row = data[i] if i < len(data) and isinstance(data[i], list) else []
         facts = [f"dbox voice: {', '.join(f'{n} {v}' for n, v in zip(P.DBOX_PARAMS, row))}"] if row else []
@@ -1037,14 +1125,14 @@ def kit_map_from_file(path: str | P.PresetFile, slot: int | None = None) -> KitM
 
 
 def kit_map_from_clips(clip_dir: str, kit_name: str | None = None, slot: int | None = None) -> KitMap:
-    """Classify live auditions saved as <midi>_<name>.wav (one hit per file, e.g. 63_D#4.wav) in `clip_dir`.
+    """Classify live auditions saved as <midi>_<name>.wav (one hit per file, e.g. 63_D#3.wav) in `clip_dir`.
 
     Clips are treated as cut captures: a hit still ringing at the end of its file is flagged and its decays are lower
     bounds, and a tail from the previous key leaking into a clip is flagged too. Keys without a clip are absent from the
     map. Playmode and pan facts are not known from clips; only the layout convention is applied."""
     d = os.path.expanduser(str(clip_dir))
     if not os.path.isdir(d):
-        raise ValueError(f"{d}: not a directory; expected live clips named <midi>_<name>.wav, e.g. 53_F3.wav")
+        raise ValueError(f"{d}: not a directory; expected live clips named <midi>_<name>.wav, e.g. 53_F2.wav")
     paths = sorted(glob.glob(os.path.join(d, "*.wav")))
     keys: dict[int, KitKey] = {}
     skipped: list[str] = []
@@ -1055,27 +1143,25 @@ def kit_map_from_clips(clip_dir: str, kit_name: str | None = None, slot: int | N
             skipped.append(base)
             continue
         midi = int(m.group(1))
-        if not KIT_FIRST_MIDI <= midi <= KIT_LAST_MIDI:
+        if not DRUM_FIRST_NOTE <= midi <= DRUM_LAST_NOTE:
             skipped.append(base)
             continue
         try:
             x, sr = sf.read(path, dtype="float32", always_2d=True)
         except Exception as e:  # soundfile raises RuntimeError / sf.LibsndfileError on bad files
             raise ValueError(f"{path}: cannot be read as audio ({e})")
-        mono = x.mean(axis=1)
-        if sr != SR:
-            mono = signal.resample_poly(mono, SR, int(sr)).astype(np.float32)
+        mono = resample(x.mean(axis=1), int(sr), SR).astype(np.float32)
         f = key_features(mono, SR, clip=True)
         key = _classified_key(midi, f)
         key.extra["clip"] = base
         keys[midi] = key
     if not keys:
-        raise ValueError(f"{d}: no clips named <midi>_<name>.wav with MIDI {KIT_FIRST_MIDI} .. {KIT_LAST_MIDI} "
+        raise ValueError(f"{d}: no clips named <midi>_<name>.wav with MIDI {DRUM_FIRST_NOTE} .. {DRUM_LAST_NOTE} "
                          f"({len(paths)} wav files, none usable)")
     source = f"classified from {len(keys)} live clips in {d}"
     if skipped:
         source += f"; skipped {len(skipped)} file(s) not named <midi>_<name>.wav: {', '.join(skipped[:5])}"
-    return KitMap(kit_name=kit_name or os.path.basename(os.path.normpath(d)), slot=slot, keys=keys, roles=assign_roles(keys),
+    return KitMap(kit_name=kit_name or "", slot=slot, keys=keys, roles=assign_roles(keys),
                   clips_dir=d, source=source)
 
 
@@ -1122,39 +1208,53 @@ def load_kit_map_file(path: str) -> KitMap:
     return kitmap
 
 
+def saved_maps(home: str, slot: int | None = None) -> list[KitMap]:
+    """The maps the bridge has saved, the newest first: all of them, or those made in one drum slot. A damaged one is set aside,
+    so that it does not take the others with it."""
+    files = glob.glob(os.path.join(kits_dir(home), "drum-slot-*.json")) if slot is None else _slot_files(home, slot)
+    out = []
+    for path in sorted(files, key=os.path.getmtime, reverse=True):
+        try:
+            out.append(load_kit_map_file(path))
+        except (ValueError, TypeError, AttributeError):
+            set_aside(path)
+    return out
+
+
 def load_kit_map(home: str, slot: int) -> KitMap | None:
-    """The newest saved map for a drum slot under <home>/kits (drum-slot-<n>-<kit>.json), or None when there is none."""
+    """The newest saved map for a drum slot, or None when there is none."""
     slot = _check_slot(slot)
-    files = _slot_files(home, slot)
-    if not files:
-        return None
-    kitmap = load_kit_map_file(files[0])
-    if kitmap.slot is None:
+    kitmap = next(iter(saved_maps(home, slot)), None)
+    if kitmap and kitmap.slot is None:
         kitmap.slot = slot
     return kitmap
 
 
-def save_kit_map(home: str, slot: int, kitmap: KitMap, keep_human_labels: bool = True) -> str:
-    """Write a kit map to <home>/kits/drum-slot-<slot>-<kit name>.json and return the path. When a map for that slot is
-    already saved for the same kit (or the saved map names no kit), its human labels, notes and roles are merged in first
-    so that labels by ear always survive a re-classification; keep_human_labels=False writes the map as given."""
+def save_kit_map(home: str, slot: int, kitmap: KitMap, keep_names: bool = True) -> str:
+    """Write a kit map to <home>/kits/drum-slot-<slot>-<kit name>.json and return the path. The names that the human or a model
+    gave the keys in maps already saved of this kit, whatever slot they were made in, are merged in first, the newest map's
+    before the others', so that they survive when the classifier goes through the kit again. It is the same kit when it sounds
+    like it (alike), and when nobody can tell, when it is called the same, or when one of them has no name and they were made
+    in this slot. Another kit of the same name keeps its map. keep_names=False writes the map as given."""
     slot = _check_slot(slot)
     if not isinstance(kitmap, KitMap):
         raise ValueError("save_kit_map needs a KitMap (from kit_map_from_file, kit_map_from_clips or KitMap.from_json)")
-    if keep_human_labels:
-        target = kit_map_path(home, slot, kitmap.kit_name)
-        existing = load_kit_map_file(target) if os.path.isfile(target) else load_kit_map(home, slot)
-        if existing is not None and (os.path.isfile(target) or not existing.kit_name or not kitmap.kit_name or existing.kit_name == kitmap.kit_name):
-            human_only = copy.deepcopy(existing)
-            human_only.keys = {m: k for m, k in existing.keys.items() if k.human}
-            kitmap = merge_kit_maps(kitmap, human_only)
-    kitmap = copy.deepcopy(kitmap)
-    kitmap.slot = slot
-    path = kit_map_path(home, slot, kitmap.kit_name)
-    os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
-    with open(tmp, "w", encoding="utf-8") as fh:
-        fh.write(kitmap.to_json())
-    os.replace(tmp, path)
-    kitmap.path = path
+
+    def same(other: KitMap) -> bool:
+        heard = alike(kitmap, other)
+        nameless = other.slot == slot and not (kitmap.kit_name and other.kit_name)
+        return heard if heard is not None else is_called(other, kitmap.kit_name) or nameless
+    with OWN_FILES:
+        saved = saved_maps(home)
+        path = target = kit_map_path(home, slot, kitmap.kit_name)
+        n = 2
+        while any(m.path == path and not same(m) for m in saved):
+            path, n = target.replace(".json", f"-{n}.json"), n + 1
+        for existing in [m for m in saved if same(m)] if keep_names else []:
+            kitmap = merge_kit_maps(kitmap, existing)
+        kitmap = copy.deepcopy(kitmap)
+        kitmap.slot = slot
+        kitmap.made = kitmap.made or datetime.fromtimestamp(kitmap.made_at() or time.time()).astimezone().isoformat(sep=" ")
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        write_json(path, kitmap.to_dict())
     return path

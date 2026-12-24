@@ -14,8 +14,8 @@
 ## Requirements
 
 - An OP-1 field connected over USB-C, in normal mode.
-- macOS. Disk-mode installs look for the Field under `/Volumes` and eject with `diskutil`, and the
-  speech tools use the Mac's built-in `say`; the project has only been run on a Mac.
+- macOS. The bridge reaches the Field's files through Apple's IOKit, and the speech tools use the Mac's
+  built-in `say`; the project has only been run on a Mac. Loading and reading sounds takes firmware 1.7.3 or newer.
 - Python 3.11 or newer and [`uv`](https://docs.astral.sh/uv/).
 
 ## Install
@@ -36,21 +36,27 @@ server; grant it. (On the device, the very first capture stalled until the promp
 
 On the Field (hold shift + COM, then T1 for system settings):
 
-- **midi**: channel 1 (or tell the bridge with `uv run op-bridge channel N`), clock **in** or
-  **both**, notes **both**, other **both**. The Field ignores notes on any other channel.
+- **midi**: channel 1 (or tell the bridge with `uv run op-bridge channel N`), clock **out** or
+  **both**, notes **both**, other **both**. The Field ignores notes on any other channel, and sends its
+  sequencers' notes back only with notes set to out or both.
 - **system > usb audio**: **10 channel** (labelled 10CH; main stereo plus tape tracks 1-4) so the
-  main mix with the master bus is captured as well as the tracks. In 8-channel mode `get_status`
-  says so in `notes_for_human`.
-- Keep the Field in normal mode for playing and capture; the bridge only uses disk mode for preset
-  installs and disk backups. Whether MIDI and USB audio survive MTP or disk mode is unverified
-  (see [device.md](device.md)).
+  main mix is captured as well as the tracks. In 8-channel mode `get_status`
+  says so in `notes_for_human`. In stereo the bridge cannot see which tape track is selected, nor whether it is free
+  where a part goes: it records all the same, and says so. Nor can it see whether the tape is running, which reading the
+  Field's files would stop, so `soundcheck`, `load_sounds`, `keep_sound` and `sound_search` need 8 or 10 channels.
+- **tempo** (the metronome key, ochre encoder): sync mode **beat match**. The Field then keeps the time: its tape always
+  runs at its own speed, and the bridge reads the tempo off its clock. In midi sync the tape follows the bridge's clock,
+  and a take is recorded at the wrong speed when the two tempos differ.
+- Keep the Field in normal mode. To read or load sounds the bridge opens its file mode itself for some seconds, in
+  which the Field shows its connect screen and is silent (see [device.md](device.md)). Close Field Kit first.
 
 The model can ask for any of these with `human_steps("midi_settings")` or
 `human_steps("usb_audio_mode")`, which return the exact key presses.
 
 ## Connect a client
 
-Every client sees the same 72 tools and the same guides; the server carries its own instructions
+Every client sees the same 64 tools and the same guides (a client that can show forms, MCP
+elicitation, is also asked for the hand steps directly); the server carries its own instructions
 (`get_guide("quickstart")`, then `get_status`), so a new session needs no preamble beyond what you
 want made.
 
@@ -120,18 +126,28 @@ add the URL.
 
 The secret path is the only access control, so treat the URL like a password and restart with a
 new one when done. Anyone with the URL can play your Field and read the session files, nothing
-more. `--public` makes the server accept any Host header (it turns off the MCP SDK's DNS-rebinding
-protection), which a tunnel such as cloudflared or ngrok needs; leave it off for local use.
+more: `--public` also confines the tools that take a file path (`author_sampler_preset`,
+`sample_from_take`, `listen_to_take`, `stream_to_tape`, `speech_intelligibility`) to files under
+`~/Music/op-bridge` (`OP_BRIDGE_HOME`), that is the sessions' takes, seeds, samples and backups,
+where over stdio they read any WAV on the Mac. `--no-confine-paths` lifts that behind a tunnel and
+`--confine-paths` applies it to a local or stdio server; `get_status` reports which applies as
+`file_access`. `--public` makes the server accept any Host header (it turns off the MCP SDK's
+DNS-rebinding protection), which a tunnel such as cloudflared or ngrok needs; leave it off for
+local use. `--public` is refused without `--path-secret`, so a tunnel never exposes the Field
+without a secret in the URL.
 
 ## Modes and constraints
 
 Two modes:
 
 - **freeform**: every tool is available.
-- **guided**: the human owns the settings and sets constraints, which every tool enforces: key
-  (notes must belong to it), tempo or tempo range, maximum polyphony, maximum take length, allowed
-  slots, and which groups the model may touch (sound select, sound design, master, mixer,
-  transport, tempo change, CC parameters in scores), plus free-text notes.
+- **guided**: the human owns the settings and sets constraints, which the tools enforce: key
+  (the notes of scores, arrangements, chords and endless melodies must belong to it), tempo or tempo
+  range, maximum polyphony, maximum take length, allowed slots, and which groups the model may touch
+  (sound select, sound design, master, mixer, transport, tempo change, CC parameters in scores), plus
+  free-text notes. Drums are in no key, so the key leaves out drum patterns and what is played on a kit
+  that the bridge loaded itself; that the model says the Field is in drum mode is not enough. Auditions,
+  soundchecks and sound searches play their own test notes, which the key and the polyphony limit do not apply to.
 
 The model can only tighten constraints (`set_constraints`); the human loosens them from the CLI:
 
@@ -146,16 +162,21 @@ uv run op-bridge mode freeform
 A refused call comes back to the model as a readable tool error naming the constraint, for example
 `PermissionError: guided mode: master is reserved for the human (constraint allow_master=false)`.
 
+If the settings file cannot be read, or holds a value no setting takes, the bridge sends nothing to the
+Field, because falling back to the defaults would lift your limits; only `panic` still works. Correct the
+file, or run `uv run op-bridge mode guided` (or `freeform`): it names what was wrong, starts without it, and
+keeps the damaged file beside the new one. `uv run op-bridge constraints clear` repairs it as well and keeps
+the mode the file names; where that is lost, the mode is guided.
+
 ## Command line
 
 | Command | What it does |
 |---|---|
-| `op-bridge serve [--http --host --port --path-secret --public]` | Run the MCP server (stdio by default). |
+| `op-bridge serve [--http --host --port --path-secret --public --confine-paths]` | Run the MCP server (stdio by default; `--confine-paths` is on with `--public`). |
 | `op-bridge status` | Configuration and whether the Field is visible. |
 | `op-bridge mode freeform\|guided` | Set the mode. |
 | `op-bridge constraints set\|clear\|show [key=value ...]` | Human-side constraints. |
 | `op-bridge channel N` | Tell the bridge which MIDI channel the Field is set to. |
-| `op-bridge judge auto\|local\|jev` | Ranking judge for sound search (Jev only when its key is set). |
 | `op-bridge probe` | Characterize the connected Field. |
 | `op-bridge sessions` / `op-bridge use NAME` | List sessions; switch session. |
 
@@ -166,18 +187,18 @@ Run them with `uv run` from the checkout.
 Keys never live in the repository. They go in `~/Music/op-bridge/secrets.env`, an owner-only file:
 
 ```bash
-bash scripts/set-secret.sh TYPESAFE_API_KEY   # optional: Jev ranking for sound search
-bash scripts/set-secret.sh GEMINI_API_KEY     # optional: Google audio listener
+bash scripts/set-secret.sh GEMINI_API_KEY     # optional: Gemini describes every new sound once, picks among random ones, and judges a mix when asked to
 ```
 
 [`scripts/set-secret.sh`](../scripts/set-secret.sh) reads the value with hidden input, so it never
 appears in a chat or in shell history, and writes the file with mode 600 in a directory with mode
 700 (the script always writes to `~/Music/op-bridge`, even when `OP_BRIDGE_HOME` points
-elsewhere). The server loads the file at start; the Gemini listener re-reads it for every request, so a
-rotated key needs no restart. `.gitignore` also excludes `secrets.env` and `*.env`.
+elsewhere). Type only the name after it and the key when it asks: it takes no other name than the one the bridge reads, so a key in
+the wrong place is refused. The bridge reads a key from this file at the moment it uses it, and from nowhere else, so a new key
+needs no restart, and no other program the bridge starts gets to see it. `.gitignore` also excludes `secrets.env` and `*.env`.
 
-Neither key is required. Without them, ranking uses local rules and listening uses the local model
-(or nothing, if it is not installed).
+The key is not required. Without it, random sounds are picked by rules from what was measured, and listening uses the
+local model (or nothing, if it is not installed).
 
 ## Files
 
@@ -185,15 +206,22 @@ Everything the bridge records lives under `~/Music/op-bridge` (override with `OP
 
 | Path | Contents |
 |---|---|
-| `config.json` | Mode, constraints, MIDI channel, latency, palette, current session, judge mode. |
+| `config.json` | Mode, constraints, MIDI channel, latency, current session. |
 | `device-state.json` | What the bridge last set on the Field (mode, slots, tempo, master effect), with timestamps. |
 | `sessions/<name>/takes/` | Every take and audition: `<id>.wav`, `<id>.json` (score and analysis), `<id>.png` (spectrogram). |
 | `sessions/<name>/seeds/` | Captured seeds. |
 | `sessions/<name>/samples/` | Cuts made by `sample_from_take` (listed by `get_status`). |
 | `sessions/<name>/backups/` | Tape stem backups from `backup_tape`. |
+| `sessions/<name>/speech/` | Speech rendered on the Mac for the vocoder and for `stream_to_tape`. |
+| `sessions/<name>/kits/` | What each key of a drum slot sounded like when `soundcheck` played it. |
 | `sessions/<name>/reviews/` | Audio-model reviews and the exact excerpts they heard. |
-| `staging/` | Presets waiting for disk mode. |
-| `field-backup/` | Copies of the Field's disk and of every slot file the bridge replaced. |
+| `kits/` | The saved kit map of each drum slot, your labels included. |
+| `library/synth/`, `library/drum/` | Every sound the bridge can load, one preset file each, named as it is called. Files you put here are sounds too; rename or delete them as you like. |
+| `library/cards.json`, `library/checks/` | What is known of each sound: your words, what a soundcheck measured, what Gemini heard, and the recordings of the soundchecks. |
+| `library/removed/` | Sounds that `remove_sound` took out, and older ones that were set aside when their slot got another sound (the last eight of those stay in the library). |
+| `field-backup/`, `sounds/`, `staging/`, `engine-catalog.json` | From versions before December 2026; nothing reads them any more. |
+| `.lock` | Held for a moment by whichever server writes one of these files, because every client starts one of its own. |
+| `reference/` | Your copies of TE's manual and MIDI tables, for an installation without a checkout ([docs/reference](reference/README.md)). |
 | `secrets.env` | Optional API keys (above). |
 
 ## Environment variables

@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from op_bridge import kits as K
+from op_bridge.notes import field_name_to_midi
 from op_bridge import presets as P
 
 BACKUP = os.path.expanduser("~/Music/op-bridge/field-backup/2026-09-26-disk")
@@ -51,18 +52,14 @@ def _labelled(owner: K.KitMap) -> dict[int, str]:
 # --------------------------------------------------------------------------- names and features
 
 def test_key_names_follow_the_field_display():
-    assert K.field_key_name(53) == "F2" and K.midi_key_name(53) == "F3"
+    assert K.field_key_name(53) == "F2"
     assert K.field_key_name(61) == "C#3" and K.field_key_name(63) == "D#3" and K.field_key_name(76) == "E4"
-    assert K.midi_key_name(63) == "D#4" and K.midi_key_name(76) == "E5"
     for midi in range(53, 77):
-        assert K.field_name_to_midi(K.field_key_name(midi)) == midi
-        assert K.key_index(midi) == midi - 53
-        assert K.field_key_name(midi) == P.drum_key_name(midi - 53)[:-1] + str(int(P.drum_key_name(midi - 53)[-1]) - 1)
-    assert K.field_name_to_midi("Eb3") == 63
+        assert field_name_to_midi(K.field_key_name(midi)) == midi
+        assert K.field_key_name(midi) == P.drum_key_name(midi - 53), "a preset file names its keys as the screen does"
+    assert field_name_to_midi("Eb3") == 63
     with pytest.raises(ValueError, match="F2"):
-        K.field_name_to_midi("C2")
-    with pytest.raises(ValueError, match="24 keys"):
-        K.key_index(80)
+        field_name_to_midi("C2")
 
 
 def test_key_features_and_classifier_survive_short_and_silent_audio():
@@ -227,14 +224,14 @@ def test_errors_name_the_problem(tmp_path):
 def test_json_round_trip_matches_the_owner_file(owner):
     raw = json.load(open(LABELS))
     assert owner.kit_name == "hard spunch" and owner.slot == 1
-    assert set(owner.keys) == {int(m) for m in raw["keys"]} and owner.roles == raw["roles"]
+    assert set(owner.keys) == {int(m) for m in raw["keys"]} and owner.roles.items() >= raw["roles"].items()
     for m, kd in raw["keys"].items():
         key = owner.keys[int(m)]
         assert key.human and key.confidence == 1.0 and key.label == kd["label"] and key.field_name == kd["field_name"]
         assert key.notes == kd.get("notes", "")
     assert owner.extra["features_file"] == raw["features_file"] and owner.clips_dir == raw["clips_dir"]
     assert owner.path == LABELS and "path" not in owner.to_dict()
-    again = K.KitMap.from_json(owner.to_json())
+    again = K.KitMap.from_json(json.dumps(owner.to_dict()))
     assert again.to_dict() == owner.to_dict()
     d = again.to_dict()
     assert d["keys"]["61"]["notes"] == "chokes the open hat on D#3" and d["roles"]["CH_CHOKE"] == 61
@@ -290,8 +287,8 @@ def test_save_and_load_kit_maps_under_home(tmp_path, file_maps, owner):
     assert path3.endswith("drum-slot-1-cherry.json") and path3 != path
     os.utime(path3, None)
     assert K.load_kit_map(home, 1).kit_name == "cherry"
-    # keep_human_labels=False writes the map exactly as given
-    K.save_kit_map(home, 4, file_maps["1.aif"], keep_human_labels=False)
+    # keep_names=False writes the map exactly as given
+    K.save_kit_map(home, 4, file_maps["1.aif"], keep_names=False)
     assert not any(k.human for k in K.load_kit_map(home, 4).keys.values())
     assert K.load_kit_map(home, 4).slot == 4
 

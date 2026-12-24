@@ -9,11 +9,11 @@ on the device yet.
 
 | Path | Direction | What travels | Notes |
 |---|---|---|---|
-| USB-C, Field as **device** (normal mode) | both | USB MIDI in/out, USB audio 8 in / 2 out at 44.1 kHz (seen from the Mac), charging | Class-compliant. This is what the Mac sees today: MIDI port "OP-1", audio device "OP-1". Multichannel audio arrived in firmware 1.6.0. Channel layout: **verify**. |
+| USB-C, Field as **device** (normal mode) | both | USB MIDI in/out, USB audio 8 in / 2 out at 44.1 kHz (seen from the Mac), charging | Class-compliant. This is what the Mac sees today: MIDI port "OP-1", audio device "OP-1". Multichannel audio arrived in firmware 1.6.0. Channel layout: section 9. |
 | USB-C, Field as **host** | both | MIDI and audio from a controller or USB audio device plugged into the Field | For OP-Z, K.O. II, keyboards, class 2.0 audio devices. A Mac cannot be a USB device, so this path is not for a laptop. |
 | Bluetooth LE MIDI | both | MIDI only (notes, CC, clock out since 1.6.0, transport in improved in 1.7.0) | COM screen, blue encoder = advertise. macOS pairs it in Audio MIDI Setup. No audio. |
-| MTP (COM > T4, default) | files | Tapes as four WAV tracks, mixdowns, presets (AIFF), samples | Primary file access. macOS needs an MTP client; not native in Finder. Whether MIDI stays alive in MTP mode: **verify**. |
-| Disk mode (COM > shift+T4) | files | Patch data only, as a plain USB disk | Mounts in Finder. Standard mass storage. |
+| MTP (COM > T4, default) | files | Tapes as four WAV tracks, mixdowns, presets (AIFF), samples | Primary file access, and the one the bridge uses: section 22. MIDI and audio are gone while it is on. Not native in Finder; TE has Field Kit for that. |
+| Disk mode (COM > shift+T4) | files | Patch data only, as a plain USB disk | Mounts in Finder. Standard mass storage. The bridge used it until December 2026: it opens in 18 s, needs an eject, and a sound copied there loses its name. |
 | 3.5 mm line out / line in | analog audio | Stereo | Headset mic supported on the output jack. |
 | PO sync / 1/16 sync (3.5 mm) | out | Sync pulses | Left channel sync, right channel audio mix. |
 | FM transmit / receive | radio | Audio | Novelty for this project. |
@@ -35,7 +35,7 @@ USB audio from the computer, and "ear" (its own output).
   encoder moves cleanly.
 - **T3 list**: lists and controls connected USB and BLE MIDI devices when the Field is host,
   with per-device MIDI settings.
-- **T4 mtp / disk**: file access modes above.
+- **T4 mtp / disk**: file access modes above. One MIDI message opens either (section 22).
 - Blue: advertise BLE MIDI. Orange: toggle USB charging (removes USB noise).
 
 The Field also sends MIDI in normal mode: the changelog mentions outgoing notes to other TE
@@ -49,10 +49,13 @@ Channel messages, any channel 1 to 16 unless noted:
 
 - Note on with velocity 1 to 127, note off. Both synth and drum respond to velocity (keyboard
   velocity sensitivity arrived in 1.3.2).
-- Pitch bend, on synth.
+- Pitch bend, on synth. How far a full bend goes is the preset's bend range (shift page of the envelope):
+  12 semitones on two presets, 13 and 24 on two others, none on a fifth (takes of 2026-09-30, re-measured
+  2026-12-21).
 - Program change: values 0 to 7 load synth slots 1 to 8, values 8 to 15 load drum slots 1 to 8.
 - Clock (sync input), start (starts tape playback), continue, stop (stops tape), song position
-  (sets sequencer position).
+  (sets sequencer position). That is TE's table. On a Field that keeps the time itself (sync mode beat match)
+  clock, start, continue and song position did nothing (section 20); CC 104 and 105 stop and play the tape in any case.
 
 Control changes:
 
@@ -100,13 +103,17 @@ Every synth or drum preset is four modules on T1 to T4: engine, envelope, FX, LF
 each for synth and drum on keys 1 to 8. Encoders are blue, ochre, gray, orange, and CC 46 to 61
 address exactly those four encoders on each of the four pages.
 
-Synth engines and their four encoder parameters, from the manual:
+Synth engines and their four encoder parameters, blue to orange, from the manual's pages 13 to 20 (corrected
+2026-12-21 against the page images: the extracted text interleaves the two columns of a page, which had mixed up
+cluster, digital, dr wave and dsynth here and in `list_engines`):
 
-- cluster: octave, detune and ring modulation, digitalness, wave number (shift: wave envelope, spread, unitor)
-- digital: wave shaper page; dna: filter, wave number, wave modifier, noise
+- cluster: wave number, wave envelope, spread, unitor
+- digital: wave shaper, octave, detune and ring modulation, digitalness
 - dimension: waveform, modulation, filter cutoff frequency, filter resonance
-- dr wave: wave type and length, filter, phase, chorus; env crossfader
-- dsynth: waveform, envelope, cross modulation, frequency (shift: waveform, envelope, filter cutoff)
+- dna: filter, wave number, wave modifier, noise
+- dr wave: wave type and length, filter, phase, chorus
+- dsynth: env crossfader, waveform, envelope, cross modulation (shift: frequency, waveform, envelope, filter
+  cutoff frequency)
 - fm: fm amount, frequency, topology, detune
 - phase: phase shift, distortion amount, phase filter, phase tilt
 - pulse: filter, amplitude, second pulse, modulation
@@ -121,40 +128,40 @@ volume.
 
 FX (T3), one active at a time, same list for patches and the master bus:
 cwo (frequency, delay, feedback, sideband), delay (range, speed, feedback, level),
-grid (delay x size, y size, z feedback, mix), nitro (frequency, filter follow, feedback,
-frequency), mother (distance, gate, color, mix), phone (tone, gsm, baud, telemetry),
-punch (frequency, rounds, power, punch), spring (tone, turns, damping, mix),
-terminal (added in 1.5.0).
+fazer (frequency, feedback, speed, depth), grid (x size, y size, z feedback, mix),
+mother (distance, gate, color, mix), nitro (frequency, filter follow, feedback, frequency),
+phone (tone, gsm, baud, telemetry), punch (frequency, punch, rounds, power),
+spring (tone, turns, damping, mix), terminal (rate, bits, model, mix; added in 1.5.0).
 
 LFO (T4): random (speed, amount, destination, envelope), element (source, amount, destination,
-parameter; sources include g-force, external input, envelope, sum), midi (CC 1 to 4 to four
-destinations), tremolo (speed, pitch amount, volume level, pitch envelope; shapes sine, saw,
+parameter; sources include g-force, external input, envelope, sum), midi (parameter 1 to 4; shift:
+destination 1 to 4, moved by CC 1 to 4), tremolo (speed, pitch amount, volume level, pitch envelope; shapes sine, saw,
 exp, square, blip), value (speed, amount, destination, parameter; shapes square, ramp, saw,
 sine), velocity (destination amount, volume amount, destination, parameter).
 
 Drum mode: drum sampler (per key: tuning, in point, out point, play mode; shift: direction,
-panning, attack, gain) and dbox (dual oscillator drum synth: pitch, waveform, envelope, cross
+panning, fade amount, gain) and dbox (dual oscillator drum synth: pitch, waveform, envelope, cross
 modulation; shift: second oscillator and filter). Drum envelope is a transient shaper: attack,
 gain, release, timing.
 
 Tape: four stereo 32-bit tracks, six minutes each, up to eight tapes, four styles (studio,
 vintage, porta, disk mini). Tape tricks on keys 1 to 8: loop in, loop out, loop on/off, break,
-reverse, chop, memo 1, memo 2. Lift, drop, split, join, tape undo (1.7.0).
+reverse, chop, memo 1, memo 2. Lift, drop, split; with shift: lift all four tracks inside the loop, drop them
+merged onto one track (a bounce), join two takes. Tape + left arrow undoes, tape + right arrow redoes (1.7.0).
 
 Mixer: track levels, pans, mutes; three-band EQ; master FX; master out with left, right, drive
 and release. Master FX is not recorded to tape but is included in a mixdown.
 
 Sequencers (note data, not audio): endless, pattern, finger, hold, arpeggio, sketch, tombola.
-Tempo: free, beat match (sends clock), midi sync (follows external clock; tape speed follows
-clock too), PO sync.
+Tempo: free, beat match (sends clock; the tape keeps its own speed), midi sync (follows external clock; tape
+speed follows clock too), PO sync. Beat match is the one for the bridge (section 20).
 
 Polyphony is commonly reported as six voices; TE's docs do not state it. **verify**.
 
 ## 6. Audio back to the computer
 
-- Live: USB audio, eight channels in. Most likely four stereo pairs. Which pair carries the live
-  synth and which carry tape tracks 1 to 4: **verify** by recording all eight while playing a
-  note with the tape stopped, then with the tape running.
+- Live: USB audio, four stereo pairs for tape tracks 1 to 4, with the live sound on the selected track's pair, and in
+  10-channel mode the main mix in front of them (section 9).
 - After the fact: mixdown files (output screen, T4 start, T2 stop) and tape tracks as WAV, both
   via MTP. Tape WAVs are trimmed to the recorded length since 1.7.0.
 - Analog: line out into any interface.
@@ -187,7 +194,7 @@ Polyphony is commonly reported as six voices; TE's docs do not state it. **verif
 5. Armed recording starts on the first incoming note; MIDI start, stop and clock behaviour in
    midi sync mode.
 6. What the Field sends in normal mode and in ctrl mode (keys, encoders, sequencers, clock).
-7. Whether MIDI and USB audio keep working while MTP is active.
+7. Whether MIDI and USB audio keep working while MTP is active. (They do not: section 22.)
 8. Preset file format on the Field, if option D is wanted.
 
 ## 9. Verified on the device, 2026-09-26
@@ -199,7 +206,8 @@ the time: channel 8 (then changed to 1), clock off, notes both, other both, SPP 
   channel 8, notes on channel 1 were ignored and notes on channel 8 played. TE's table says
   "1 to 16"; in practice the channel setting filters. The bridge must send on that channel.
 - **The Field transmits its keyboard over USB MIDI** on its configured channel, at a fixed
-  velocity of 127, note on and note off. Nothing else was seen while keys were played.
+  velocity of 127, note on and note off. Nothing else was seen while keys were played; with other settings it
+  sends more (section 20).
 - **USB audio in is the four tape tracks as stereo pairs**: channels 1 and 2 are track 1,
   3 and 4 track 2, 5 and 6 track 3, 7 and 8 track 4. The live synth or drum appears on the
   pair of the currently selected track. Silence is exact digital zero. The main mix with EQ,
@@ -212,26 +220,27 @@ the time: channel 8 (then changed to 1), clock off, notes both, other both, SPP 
 - **Program change** 0 to 7 loads synth slots 1 to 8, each a distinct sound. Program change 8
   loads drum slot 1. Loading a slot does **not** discard live edits: encoder values changed over MIDI (and
   a randomize) stayed in place after switching to another slot and back, and after a program change to
-  the same slot (verified 2026-09-27). Only the device's revert-preset shortcut, or a fresh load of the slot
-  file after a disk-mode round, restores the saved preset.
+  the same slot (verified 2026-09-27). The device's revert-preset shortcut, CC 63 from firmware 1.7.6 on, or a sound put into the slot
+  as a file restores the saved preset.
 - **CC 46** (engine parameter 1) changes the sound while a note holds, on channel 1 and on
   channel 8. CC 93 (mode) and CC 84, 104, 105 (tape start, stop, play) work.
-- **Drum slot 1** responds to MIDI notes 53 through 82; nothing below F3 (53).
+- **Drum slot 1** responds to MIDI notes 53 through 82; nothing below 53, the Field's F2.
 - **macOS side**: capture works through sounddevice and ffmpeg once the process has microphone
   permission. The very first capture attempt stalled until the permission prompt was answered,
   so the bridge should not block forever on a stream that never delivers audio.
-- **10-channel USB MODE verified**: a note on the selected track arrives on channels 1 and 2 (main mix,
-  with the master bus) and on channels 3 and 4 (track 1's pair); channels 5 to 10 stay silent.
+- **10-channel USB MODE verified**: a note on the selected track arrives on channels 1 and 2 (main mix)
+  and on channels 3 and 4 (track 1's pair); channels 5 to 10 stay silent. The main mix carries the whole
+  master bus, the track pairs none of it (section 20).
 - **The USB pairs are post-mixer.** Muting track 1 with CC 9 on channel 1 during tape playback
   silenced USB channels 1 and 2. Track levels, pans and mutes set over MIDI are what the Mac
   hears, so a stem backup of the tape is a playback capture of all eight channels. The master
-  bus (EQ, master FX, drive) still is not in the USB stream.
+  bus (EQ, master FX, drive) is not on the track pairs.
 
 ## 10. From the firmware 1.7 manual (Teenage Engineering's user guide; see docs/reference/README.md)
 
 - **USB audio modes** (system settings, labelled USB MODE on the device: 2CH, 8CH, 10CH): 2 channel = stereo only;
-  8 channel = tape tracks 1 to 4; 10 channel = main stereo plus tape tracks 1 to 4. Ten-channel mode is how the Mac gets the
-  master bus with EQ, master FX and drive, alongside the stems.
+  8 channel = tape tracks 1 to 4; 10 channel = main stereo plus tape tracks 1 to 4. Ten-channel mode is the only one
+  that brings the master bus (EQ, master FX, drive) to the Mac next to the stems (section 20).
 - **COM > T1 is system settings**: keyboard (velocity, detuning), system, midi (outgoing channel,
   filters for clock, notes and other messages, song position pointer origin), clock, battery,
   and monitor (a MIDI monitor).
@@ -240,13 +249,15 @@ the time: channel 8 (then changed to 1), clock off, notes both, other both, SPP 
   shift and the drum key for a drum sound. This discards any changes to the active sound and reloads its
   saved preset. It is the only way back: see section 17. Tyler found it does nothing for a slot whose
   sound is not in the preset library (a file the bridge installed into `synth/user/N.aif`), so those
-  are restored by choosing a library preset again or by a disk-mode round.
+  are restored by choosing a library preset again or with `load_sounds`.
 - **Amp engine** (new in 1.6.0): volume, compressor, tone, overdrive; T2 on the amp screen is a tuner.
 - **Terminal FX** (new in 1.5.0): rate, bits, model, mix.
 - **Count-in**: pressing play while recording is armed gives a count-in at the current tempo.
 - **Tape undo and redo** exist since 1.7.0.
 
 ## 11. Preset files, verified 2026-09-26
+
+The bridge reads and writes these files over MTP now (section 22); what follows was found out in disk mode and holds for the files.
 
 - In disk mode the volume `OP-1` holds `synth/user/1-8.aif`, `synth/snapshot/*.aif` and `drum/user/1-8.aif`.
   The slot files are the slots. Writing `synth/user/8.aif` and ejecting changed what key 8 plays.
@@ -300,10 +311,19 @@ the time: channel 8 (then changed to 1), clock off, notes both, other both, SPP 
   name) installed to key 8 and loaded as a cluster with an audible delay. The install now writes
   through a temporary name, reads the slot back and ejects only after verification; ejecting from
   the Field before that finishes aborts the copy.
+- **Names of copied presets are lost** (backups of 2026-09-26 and 27): the Field names a preset copied
+  onto the disk after its file, so `7.aif` is called "7" once the Field has saved it. That holds for all ten
+  such copies in the backups, with and without `original_folder`; two of them were factory sounds put back
+  from a backup, and nothing but the name changed. Sounds picked on the Field keep their names.
 
-- Manual page 22 names the shifted envelope page, which is what `adsr[4:8]` holds in a preset file: play mode
-  (poly, mono...), portamento, bend range, volume. Page 22 also states that the master effect is not recorded
-  to tape, only into an output mixdown.
+- Manual page 22 names the shifted envelope page, which is what `adsr[4:8]` holds in a preset file: play mode,
+  portamento, bend range, volume (its picture reads poly, 20, 3 note, 10). Page 23 states that the master effect is
+  not recorded to tape, only into an output mixdown.
+- **Play mode values, from the files (2026-12-21), not yet heard on the device**: the 28 different synth envelopes in the
+  backups hold nine play mode values that fall into four bins of 4096: 2048 and 4000 on the chord, organ, string and voice
+  presets among others; 5117, 5120, 7163 and 7167 on "bass phase", "back bass", "metal mat" and "china whist"; 9216 and 10237 on
+  "basslines" and "caterpillar"; 14336 on "drill sgt". TE's guide to the original OP-1 lists poly, mono, legato, unison
+  in that order. The bridge writes 2048, 5120, 9216 and 14336 for them. To check on the next install: one preset per mode.
 
 ## 12. Drum kit files, from the seven `drum` kits and one `dbox` kit the Field wrote (file analysis, 2026-09-26)
 
@@ -325,10 +345,11 @@ Analysed with tests/test_drum_kits.py; nothing in this section was played on the
   18 frames after the last end. The "exoex" kit is laid out on a 0.5 s grid (start values 2^31 x 0.025 x n).
 - **Maximum bank**: a position is below 2^31, so the addressable bank is 20.000 s = 882000 frames; the
   longest factory bank is 19.66 s. What the Field does with a longer file is unverified.
-- **Keys**: 24 regions, key 0 = F3 (MIDI 53) up to E5 (76). The device answered drum slot 1 on notes
+- **Keys**: 24 regions, key 0 = MIDI 53 up to 76, which the Field's screen names F2 to E4 (the MIDI convention:
+  F3 to E5). The device answered drum slot 1 on notes
   53 to 82; which region notes 77 to 82 play is unverified.
 - **playmode** (orange encoder): 4096, 12288 or 20480, the centres of 8192-wide selector bins. 12288 is
-  on 120 of 144 factory keys, 20480 on the C#4 and D#4 hi-hat keys of every kit (plus a few others),
+  on 120 of 144 factory keys, 20480 on the C#3 and D#3 hi-hat keys (MIDI 61, 63) of every kit (plus a few others),
   4096 once. Every region decays to silence before its end, so the files do not show which value is
   one shot, play while held or loop: verify by sending a 50 ms note to a 12288 key and a 20480 key.
 - **reverse** (shift blue, direction): 8192 on every factory key but one (15353, still under 16384).
@@ -339,7 +360,7 @@ Analysed with tests/test_drum_kits.py; nothing in this section was played on the
   between them, 0 = A only, 32766 = B only.
 - **volume** (shift orange, gain): 8192 is the factory default and the mode of all values; observed
   3564 to 15077. dyna_env[1] (envelope gain) uses the same 8192 default.
-- **pitch** (blue, tuning): 0 on every key but one (-223 on "exoex" G4). Semitone scale unknown.
+- **pitch** (blue, tuning): 0 on every key but one (-223 on "exoex" G3, MIDI 67). Semitone scale unknown.
 - **attack** and **fademode** (zoomed "attack / release" and shift gray "fade amount"): 0 everywhere.
 - **dyna_env** = [attack, gain, release, timing, 0, 0, 0, 0] (manual page 38; CC 50 to 53 call the
   fourth "smooth"). Sampler kits: [0, 8192, 0, 0]; the dbox kit: [25599, 6656, 11263, 2816].
@@ -348,15 +369,15 @@ Analysed with tests/test_drum_kits.py; nothing in this section was played on the
   (-12098 to 23862, lowest on the kick keys); column 1 is a stepped selector (every value on a
   328-unit, 1 percent grid, 0 on 17 keys) as a waveform choice would be; columns 2 and 6 hold short
   values, 328 to 4592, almost all on the same grid; columns 3, 4, 5 and 7 are continuous;
-  keys C#4 and D#4 are identical except column 2 (984 vs 4592): closed and open hi-hat as the same
+  keys C#3 and D#3 are identical except column 2 (984 vs 4592): closed and open hi-hat as the same
   voice with a longer envelope.
 - **Authoring kits from the computer was removed from the project on 2026-09-29** (Tyler: maybe far down the
   line); the file analysis above still serves kit maps and validation of Field-written kits.
-- **Endless sequencer over MIDI, verified 2026-09-26**: with drum mode, kit 1 and the endless
-  sequencer enabled on the device, eight short incoming notes entered steps (hits were audible
-  during entry) and a single held note then played a sequence back for as long as it was held,
-  18 hits in 4 seconds on a steady grid with a swung alternation. Step entry and playback are
-  therefore MIDI-drivable; selecting, enabling and clearing the sequencer stay human actions.
+- **Endless sequencer over MIDI, 2026-09-26, wrong in part**: with drum mode, kit 1 and the endless sequencer
+  enabled on the device, eight short incoming notes were audible and a single held note then played a sequence
+  back for as long as it was held, 18 hits in 4 seconds. That was taken as proof that notes over MIDI enter
+  steps, but nobody compared what came back with what was sent. They do not (section 20): short notes play the
+  first stored step, and what the held note played had been in the sequencer before.
 - **Composed beat on kit 1, 2026-09-26**: a two-bar 96 BPM pattern written from Tyler's key labels
   (kick 53, snare 55, closed hat 60, open hat 63, choke hat 61) played on drum slot 1 with 30 of 33
   hits detected by onset within 16 ms. The take's pitch-based "notes heard" check does not apply to
@@ -385,28 +406,25 @@ Analysed with tests/test_drum_kits.py; nothing in this section was played on the
   with 1-based steps and ^ accents, chained sections ("A*2B"), swing applied on the grid to every
   second 8th or 16th step with hit lengths preserved.
 - A composed two-bar beat played on kit 1 landed 30 of 33 hits within 16 ms; drum takes are judged
-  by onsets, not pitch. The endless sequencer accepts steps over MIDI and plays them back from a held
-  note; it is monophonic, so it takes one instrument row per pass.
+  by onsets, not pitch.
 - **Live kit map and a beat through the tools, 2026-09-26**: kit_map(1) auditioned all 24 keys and
   agreed with Tyler's nine labels 9/9; play_drums on kit 1 landed 34 of 36 hits by onset within 16 ms
   and Tyler judged the loop good. The device tests leave the Field in synth mode, which surprised
-  Tyler: the Field cannot be queried, so the bridge now records what it last set (mode, slot, tempo)
+  Tyler: the Field does not tell its mode or sound, so the bridge now records what it last set (mode, slot, tempo)
   and reports it in get_status, and a MIDI monitor was run to learn what the Field transmits when the
   human changes mode, sound or transport by hand.
-- **No state read-back, verified 2026-09-26**: a 90 s MIDI monitor while Tyler switched synth/drum,
+- **Mode, sound and knobs do not come back, 2026-09-26** (tempo, tape start and stop, and the firmware do: section 20): a 90 s MIDI monitor while Tyler switched synth/drum,
   pressed sound keys, turned an encoder and used tape play/stop captured only the played keys as
   notes on the configured channel. The Field transmits nothing for mode, sound or transport changes
   in normal mode (with sync mode set to midi sync). The bridge records what it sets, accepts hand
   changes through set_device_state, and detect_mode guesses synth versus drum by ear (correct in
   both directions on this Field). Tools select the sound they need before playing.
-- **Endless programmed through the tool, 2026-09-26**: endless_program entered eight steps (closed
-  hat, open hat, choke hat by role from the kit map) into the enabled endless sequencer on kit 1 and a
-  4-beat hold at 96 BPM played back 4 hits, a quarter-note grid, so the note value on the device was
-  still 1/4; the entry and playback path works. The bridge stays the main drum machine.
+- A tool that was to enter endless steps over MIDI (endless_program) was removed on 2026-12-22: the Field stores
+  no steps that come over MIDI (section 20).
 
 ## 14. Speech through the vocoder, 2026-09-26
 
-- The Mac's built-in speech engine (`say`, offline, 74 voices) writes 44.1 kHz WAV; the bridge streams
+- The Mac's built-in speech engine (`say`, offline, 184 voices on this Mac) writes 44.1 kHz WAV; the bridge streams
   it into the Field's USB input while holding carrier chords over MIDI and records the result.
 - Field setup by hand: a vocoder preset loaded, input source usb audio (shift + input, blue encoder),
   input switched on with the input key, input gain adjusted so the meter moves.
@@ -462,21 +480,14 @@ bridge (examples/lofi_vocoder_song.py). Lessons from the session:
 - Auditing every synth slot at three pitches and tagging by rules matched the ear: the piano-like
   dimension engine came out keys/pluck, the string engine bass-capable, baby string a pad/drone.
 - Randomize (CC 62) produces widely different sounds on the same slot, roles included; the Field
-  cannot recall a roll, so keeping one is a human snapshot (hold the sound key two seconds).
-- Jev (TypeSafe.ai) is text-only and hosted: useful as a ranker over tags and features, never as a
-  listener. It sits behind the judge interface with the local rules as the default.
-- Jev (jev-1.13) as the judge: on the audited palette it ranked the string engine first for a dark sustained bass (0.85) and baby string first for a slow-moving pad (0.87), with 0.95 versus 0.01 on a clear positive and negative. Rankings cost input tokens only; the key lives in ~/Music/op-bridge/secrets.env (owner-only) written by scripts/set-secret.sh.
+  cannot recall a roll, but its file can be read before the next one (section 22).
 
-## 17. Effects and the judge, 2026-09-27
+## 17. Effects, 2026-09-27
 
 - Effects layer: ten effect types with knob names from the manual (fazer's knobs inferred), one-line
   characters, named-knob setting for the loaded patch (CC 54-57) and the master bus (CC 70-73 once the
   human names the type), and the effect type read from slot files into the sound index. Named edits
   verified on the terminal effect of key 2: extreme settings erase the sound, moderate ones colour it.
-- Judge modes: auto (Jev when a key is stored), local (never calls out), jev (requires the key); Jev
-  answers a cached taxonomy (role, character, envelope, register) once per sound plus a rubric match per
-  request, combined by weights in judge.py. Deep measurements add odd/even balance, richness, tilt,
-  inharmonicity, transient, brightness change and detrended modulation rates.
 - 2026-09-27: spring and fazer learned from Tyler's slots 1 and 3 (all ten effects now authorable); the vocoder engine identifier is `vocoder`, learned from slot 8.
 - **Fazer's page carries no text**: it is a pictographic bonus screen (a figure, a ray gun, a UFO and a
   panel of question marks), so its knob names cannot be read from the device; the manual has them (page 24). Tyler describes it as a
@@ -485,13 +496,13 @@ bridge (examples/lofi_vocoder_song.py). Lessons from the session:
   after a program change to the same slot and after switching to key 4 and back. A randomize (CC 62)
   likewise stayed. So a program change selects a slot's *current* state, not its saved file; the bridge
   must set every knob it relies on explicitly and cannot assume a fresh patch.
-- **CC 63 (reset active patch) did nothing** in five trials on firmware 1.7: after an FX knob edit and after a
+- **CC 63 (reset active patch) did nothing** in five trials on firmware 1.7 (it works on 1.7.6: section 21): after an FX knob edit and after a
   randomize, with values 64 and 127, with a note held, and on another channel; the sound stayed changed each
   time. Randomize (CC 62) works. The only revert is the shift + synth (or drum) shortcut on the device.
 - **Randomize reaches past MIDI**: after a randomize, restoring the engine, envelope and FX knobs over CC
   (46-57) did not bring the saved sound back (level and a 1 Hz sweep remained), so randomize also changes
-  state no CC addresses (effect or LFO type and activity, the shift-layer knob values). Treat it as
-  destructive to the live slot until the human reverts.
+  state no CC addresses (effect or LFO type and activity, the shift-layer knob values; read back in section 22, it is the
+  types of effect and LFO and all of their knobs).
 
 ### Fazer measured, 2026-09-27
 
@@ -504,7 +515,8 @@ swamped the first attempt). Each take set all four knobs explicitly (nothing rel
 5 s (14 s for the slow rates) and tracked the level of the first 24 harmonics over time; a phaser shows as
 periodic dips walking across harmonics, and the dips' rate, depth, spread and the mean levels were read
 per knob. The method lives in `analysis.modulation_rate` and `scripts/fx_knob_sweep.py`, which sweeps any
-effect knob the same way; `tests/test_effects.py` re-checks the rate table on the device.
+effect knob the same way; `tests/test_effects.py` re-checks the rate table on the device when `OP_BRIDGE_SPARE_SLOT`
+names a synth slot with a fazer that the tests may turn.
 
 - **CC 54, blue = frequency.** Moves the notch region. At 0 the notches sweep over the fundamental (C4's
   fundamental swings 11 dB and sits 13 dB lower on average); at 127 the fundamental and second harmonic
@@ -533,7 +545,7 @@ the flag every 0.2 s inside long sleeps), the device context releases the notes 
 stopped and a seed capture keeps what it heard. One lock guards the device: a call that cannot take it within
 3 s fails at once naming the job that holds it. Verified on the Field with `tests/test_jobs.py`.
 
-## 19. Measurement tools, batch audition and the vocoder tool, 2026-09-28
+## 19. Measurement tools and the vocoder tool, 2026-09-28
 
 - `measure_take(id)` returns level, six band levels (sub, bass, low_mid, mid, presence, air, calibrated so
   they sum to the signal power), a pitch track summary with vibrato rate and depth, the first twelve harmonic
@@ -547,13 +559,10 @@ stopped and a seed capture keeps what it heard. One lock guards the device: a ca
   chord to the end (or to `min_beats`), can send tempo and clock, and records to the armed track with
   `to_tape`; speech longer than the job limit runs as a job. Verified on the Field: two lines at beats 0 and 2
   over held chords, with the combined speech file kept beside the take.
-- `audition_slots(["synth 1", "synth 3"])` auditions a list in one call and returns one line per slot with the
-  palette note and index tags; long lists run as a job.
-- The overview no longer presents the vocoder as the way to words; get_guide("quickstart") is the short entry.
-- `stream_to_tape(wav_path | text, start="play"|"now")` streams audio from the Mac into the Field's USB input
-  while the tape records, playing no notes: with the track armed, tape play (CC 105) starts the Field's
-  count-in and the audio follows it; the USB return is kept with the lag between sent and heard audio. The
-  streaming path works (the tool ran with start="now"; the Field returned nothing because the input was off).
+- `stream_to_tape(wav_path | text)` streams audio from the Mac into the Field's USB input while the tape records,
+  playing no notes. The human starts the recording and the audio follows at once (`start="now"`, the default);
+  `start="play"` sends tape play (CC 105) first and is only for a rehearsal, because tape play over MIDI did not
+  start an armed take. The USB return is kept with the lag between sent and heard audio.
   **First test, 2026-09-28: nothing recorded, but the documented procedure was not followed.** With the input
   switched on from the synth side, a new tape, track 4 armed with shift + record and play pressed by hand
   (count-in off), a streamed spoken line left the track at -73 dB and the USB return at the noise floor; the
@@ -574,3 +583,263 @@ stopped and a seed capture keeps what it heard. One lock guards the device: a ca
   lost their first syllable before the carrier started. Lesson recorded: read
   the manual and TE's online guides before an exploratory device test. Play over MIDI (CC 105) does not
   start an armed take.
+
+## 20. Second session with the real Field, 2026-12-22 (firmware 1.7.3)
+
+### What the Field tells
+
+- **Its firmware.** It answers MIDI's universal inquiry (`F0 7E 7F 06 01 F7`) with device number 2, and TE's own
+  greeting (`F0 00 20 76 02 40 60 01 01 F7`, the first thing TE's updater page sends) with a text that holds
+  `os_version:1.7.3`, `mode:normal` and serial numbers, within 15 ms each. Both only read. The settings question of the
+  same page is refused (status 2), so no setting can be read. `get_status` asks for the firmware.
+- **Its tempo, start and stop.** With its clock settings of that day it sends MIDI clock all the time, tape running or
+  not, a start when its tape begins to play and a stop when it stops, also when the bridge plays and stops it (CC 105
+  and 104). Jumps to the start or by a bar send nothing. In September, set to midi sync, it sent none of this. The
+  manual's page 52 says which mode sends clock: beat match. `get_status` reads the tempo off the clock.
+- **CC 80** was checked against that clock at 0, 2, 5, 6, 34, 63, 100, 120, 121, 124 and 127: TE's table is exact.
+- Nothing tells the mode, the loaded sound, an encoder or the selected tape track.
+
+### Clock and transport while the Field keeps the time
+
+- **The tape ignores the bridge's clock.** Eight seconds of the tape were played without clock, with clock at 120 BPM
+  and at 80 BPM (the Field's own tempo) and laid over an earlier copy: no drift, to a tenth of a millisecond. So a take
+  cannot go to tape at the wrong speed in this mode.
+- MIDI start, continue and the song position pointer did nothing: after a pointer to beat 32 the tape played from where
+  it was, and start and continue left it standing.
+- `next_bar` moves by one bar of the song tempo (six of them: 18.0 s at 80 BPM). `prev_bar` first goes to the start of
+  the bar the tape is in, then back bar by bar. `end` goes past everything recorded.
+
+### The main mix carries the master bus
+
+Measured on 21 tape captures of September by comparing channels 1 and 2 with the sum of the track pairs:
+
+- with a flat master (neon-afterhours) the main mix is that sum, 3.5 dB louder at every frequency, coherence 1.00;
+- with the EQ of section 15 (low 72, mid 60, high 46) it is 10 dB louder at 40 Hz and 3 dB softer above 10 kHz;
+- in the captures of "By Ear", when the master effect was mother, a tail follows the tracks that has fallen by 11 dB after
+  a third of a second and is gone after one;
+- the output page counts too: the gain between tracks and mix ranges from 3.5 to 15 dB, and five of the mixes hit full scale.
+
+So `set_master` and `set_master_effect` are heard on a take's main mix (`<take id>-mix`), and stems never have them.
+
+### Sequencers
+
+All seven, in synth mode, switched on and filled by hand. The Field sends the notes its sequencers play back over MIDI, with
+their length and strength; with none on, nothing the bridge plays comes back.
+
+| Sequencer | What a held key or chord from the bridge does | What comes back |
+|---|---|---|
+| arpeggio | runs from the first moment of the key, at the Field's tempo, in the order the keys were pressed, then an octave up, back and an octave down; a key added meanwhile joins in | every note, strength as sent |
+| endless | plays the stored steps (chords too), moved by the key's distance from C | every note |
+| finger | plays the pattern stored under that key | every note; a key with nothing stored is silent |
+| tombola | drops a ball that goes on bouncing after the key is let go | every bounce, its force as the strength (6 to 87), at the octave the sound is set to (section 21) |
+| hold | sounds as played; with its own hold setting off it ends with the key | the notes as played |
+| pattern | nothing but that note, at the octave the sound is set to. With HOLD lit the grid runs by itself | the grid round after round, swing included |
+| sketch | traces the curve, which bends the sound by a fraction of a semitone here | note 127 whatever the key, so no notes to use |
+
+- **Notes over MIDI are never stored.** Short notes on endless played its first step, with shift held down the whole time as
+  well as without; the stored sequence was the same afterwards. TE's guide to the original OP-1 says steps go in while shift is held.
+- `run_sequencer` plays into the one that is on, or only listens, and keeps the notes with the take; `score_from_take` makes a
+  score of them. Their times are good to about 2 ms.
+
+### Listening to the MIDI port
+
+- An opened input delivers nothing for 0.45 s and then at once whatever waited in it, up to nine seconds of clock. The bridge
+  drops all that comes in the first half second.
+- mido's input port can hang the process for good when it is closed while clock comes in: 5 of 6 processes hung within nine
+  closes when they had been busy for 4 ms before it. The bridge reads the port itself (`device.Ear`): none in 84.
+- The audio stream takes 0.13 s to close, and MIDI keeps coming in meanwhile. What a sequencer plays then is left out of the take.
+- A key pressed on the Field comes back like a sequencer's note. A take is judged by what came back only when that is at least one
+  note for every key or chord of the score, as a sequencer makes; otherwise by the score, and the touched key is mentioned.
+
+### Smaller measurements
+
+- **Where words go missing**: with a working vocoder the sound drops by 22 to 32 dB wherever the words pause, on another synth by
+  0.4 dB at most (18 takes). The vocoder tool uses that to say that the words are not in what came back. A dry stream that came
+  back follows what was sent with an envelope match of 0.93 or more, one that did not with 0.42 or less.
+- **Onsets** are placed to about a millisecond (23 sounds, 3 ms at most), where they used to be up to 8 ms early.
+- **Note to sound**: 2 to 7 ms in seven takes of one kit, 4 to 15 ms in an earlier recording of it; the cause of the difference
+  is not known.
+- **Live over the running tape**: eight parts played while all four tracks sounded were each found on the selected track's pair.
+- Sounds move between slots: of the 13 sounds audited in September none was in the same slot in December. What the bridge knows
+  of a sound or a kit therefore goes with the sound itself, not with the slot number.
+
+### Not heard yet
+
+What new presets can set has been read off the Field's own files, but nobody has listened to it: the play modes, glide and bend
+range, the fazer's feedback, and samples without a loop, backwards or louder.
+
+## 21. Firmware 1.7.6, 2026-12-22
+
+The same day, after the human had installed 1.7.6 and loaded an empty tape. The sync mode, read off the screen, is beat match.
+
+### Recording without anybody at the Field
+
+- **CC 107 (127) starts a recording** on the selected track, where the tape stands, with the synth, the drum or the tape screen
+  showing. The Field says start (or continue) within 2 ms. Sent again while the tape runs, it ends the recording and the tape runs
+  on; sent during plain playback it punches in. A stop (CC 104) ends both, and the next CC 107 records again. The value 0 does nothing.
+- **CC 106 (127)** is the held record key: with CC 105 (play) after it a recording starts, and goes on when CC 106 is let go (0). With
+  a note over MIDI after it nothing happens. The bridge uses CC 107, which cannot be left held down.
+- **The tape begins to run with the next tick of the Field's clock**, up to 31 ms after it says start. Ten pairs of takes timed from
+  that tick lay within 1 ms of each other on the tape; timed from the word, up to 17 ms apart. The Field's clock and the Mac's
+  differ by 0.3 ms a minute, so a long take stays in time as well.
+- **Bars reached by jumping** (CC 84, then CC 83 for each bar) are where a take that runs through has them, to 0.7 ms over 8 bars.
+  Jumps may follow each other after 5 ms; at 1 ms some are lost. After a tempo change they are bars of the new tempo at once.
+- **A recording is added to what is there.** A take over another one on the same track leaves both. There is no fade at a punch-in.
+- A note on the very first beat keeps its attack and comes 3 ms later than the others do. In playback everything on the tape sounds
+  4 ms earlier, against the clock, than it did while it was recorded.
+- **The selected track shows in silence**: its USB pair carries noise at -126 dB, the pairs of the other three are digital zero while
+  the tape stands. Checked with tracks 1 and 3, with the synth, drum and tape screens.
+
+### Turning a sound back
+
+- **CC 63 (reset active patch) works now.** On 1.7.3 it did nothing (section 17). On synth 5 (a pulse sound with delay and tremolo) the note
+  C4 was 14 to 48 dB off, in 24 bands, after the envelope, all twelve engine, effect and LFO knobs, or everything by a randomize (CC 62)
+  had been turned, and 0.0 dB off after CC 63, each time. It works on the loaded sound, also when another was loaded in between.
+- A knob set to the value from the preset file, divided by 258, does **not** bring it back: the sound stayed 15 to 22 dB off. CC values and
+  file values are not the same scale.
+- The octave step (CC 79) does not change what a note over MIDI sounds like, only the Field's own keys and sequencers.
+
+### Octaves and sequencers
+
+- CC 79 is the step TE's table says it is: every message moves the loaded sound one octave from where it is, down below 64, else up.
+- Tombola and pattern play at the octave the sound is set to: C4 gave C4 on a sound saved with octave 0 and C2 on one saved with -2.
+  Arpeggio and hold send a key back as it came.
+- In drum mode the sequencers come back over MIDI as in synth mode: an arpeggio over two keys gave all its hits, swing included.
+
+### Sounds, known by ear
+
+The bridge does not need this any more to know which sound a slot holds: it reads the slot (section 22). What was measured still says
+how alike two sounds are.
+
+- **A synth sound** is itself again: twelve numbers from one long note (`soundcheck.print_of`) lay at most 0.2 apart in two soundchecks of
+  the same slot, 0.41 between a single note and a soundcheck, and at least 1.03 between any two of the eight sounds.
+- **A kit** is itself again: its 24 keys agree in band shares and centroid. Two recordings or files of one kit agreed in 20 to 24
+  keys, two of different kits in 7 at most, over ten maps made between September and December. Six keys are enough: in G2, G#2, F3,
+  F#3, G3 and D4 one kit agreed with itself every time (17 pairs of maps), and two kits in one key at most (119 pairs).
+- A second key over the held one tells whether a sound plays chords: the first fell by 27 dB or more on the two that play one note at a
+  time, by 3 at most on the other six, and what rang on after the key was as long as in the soundcheck (24 looks, three at each sound).
+- `soundcheck()` over all sixteen slots, each still holding what it held, takes a minute and a half: 3.6 s for a synth sound, 7 s for a kit.
+- Four of the eight synth sounds are 1 to 2 Hz flat during the first half second of a note, in every partial and every time: 40 to 90
+  cents at C1, about 10 at C4. Nobody hears that in a bass, and a program that wants to call a register out of tune has to allow for it.
+- Five of the eight ring on for more than two seconds after the key, falling by 10 to 15 dB a second. Loading another sound cuts
+  that off: every soundcheck began in silence, at -116 dB or less, half a second after the change. So does a change to drum
+  mode and back, within 0.4 s; loading the same slot again does not.
+
+### Also seen
+
+- After the update the Field came up at 97 BPM, a tempo set over MIDI an hour earlier, although 80 had been set since. A tempo set
+  over MIDI is therefore not always what the Field has after it was off.
+
+### Disk mode
+
+- Entering disk mode and ejecting without a change: the Field was back in normal mode after one second.
+- **Only the slot files may be written.** Eight presets added to `synth/snapshot` and one in a new folder under `synth` made the Field stay
+  on "scanning usb disk" for minutes after the eject, off USB. Switched off and on it was well again, and none of the files had been
+  taken in. The owner asked not to try such things again; `human_steps("field_stuck")` has the way out.
+
+## 22. The file mode (MTP), 2026-12-22 (firmware 1.7.6)
+
+TE's Field Kit reads and writes the Field in this mode, not in disk mode. `src/op_bridge/mtp.py` speaks it from Python through Apple's
+IOKit, with nothing to install: the interface is a maker-specific one (class 255/1/1, three endpoints), so no service of macOS holds it.
+
+### Getting in and out
+
+- **One MIDI message opens it**: the SysEx `F0 00 20 76 02 40 60 05 04 00 01 02 F7`, TE's command 4 with the payload 1, 2 (1, 1 opens disk
+  mode). The idea is Field Kit's, whose guide lets you switch the Field from the Mac; the message is documented by
+  [mtp1f-web](https://github.com/seajaysec/mtp1f-web). By hand it is shift + COM, then T4.
+- The interface is there after 1.0 to 1.4 s (USB product 0102 in place of 8102), a listing takes 0.5 s, and after CloseSession MIDI and
+  audio are back within 0.7 to 1.7 s. A visit that reads one slot takes 3 to 4 s. The Field shows its connect screen meanwhile.
+- The Field comes back on the sound it was on, and what was turned and not saved is still turned.
+- Once in some sixty visits it took no notice of the message and went on playing. The bridge asks a second time.
+
+### What it shows
+
+- `synth/slots/1..8/<name>.aif` and `drum/slots/1..8/<name>.aif`: **the sound in each slot as it is now**, under its name. Knob turns over
+  MIDI and by hand are in the file at once, exactly, and so is a randomize; after CC 63 the file is the saved one again. This is the
+  only place where the Field tells its encoders.
+- `synth/snapshot`, `synth/user`, `drum/user` and folders the human makes on the Field. **Factory presets are listed nowhere**: they can
+  be read once they are in a slot.
+- `tapes/<name>/track_1.wav` to `track_4.wav` (32 bit, 44.1 kHz) and `tape.json`: tempo, loop, selected track, mixer levels and pans, and
+  every clip with its start and stop in samples. `mixdown/side_a.wav` and `side_b.wav`. TE's readme files there say that WAV files of
+  these names are accepted.
+
+### Putting a sound into a slot
+
+- A file sent into a slot's folder takes the place of the one there, live at once, called by the name of the file. No delete is needed.
+  0.14 s for a synth sound; a kit of 3.4 MB came back byte for byte the same.
+- **Do not read a slot again on the visit that wrote it**: the Field stalled. On the next visit it reads well.
+- A preset with a value beyond its encoder's range is still taken for a plain sample. The ranges below are the limits.
+- Of a sample in a synth slot it keeps six seconds, 264600 frames, and cuts off the rest; what it keeps is the same to the last bit.
+  The factory sound suitcase has 264604.
+
+### What it does not take well
+
+- **Reading whole files crashed it.** GetObject (0x1009) moved a 71 MB track in 3 s, but stopped in the middle of a kit after 512 KB once, and
+  on another visit, after about ten files, the screen said "malloc failed" and the Field had to be switched off and on. Nothing was
+  lost. GetPartialObject (0x101B) in pieces of 256 KB has not crashed it. It moves sounds at 1.2 MB/s and a tape's track at 0.4. So the
+  bridge reads sounds only, in pieces, at most 16 MB a visit, which takes 13 s, and copies no tapes this way.
+- In 268 visits of one evening, without a restart in between, it stalled once in the middle of a kit's first piece. The cancel request freed
+  it, and it went on playing with everything as it was. Whether many visits wear on it nobody knows: a song needs about ten.
+- A transfer that got stuck ends with the cancel request of USB's still image class (0x64) and its status request (0x67); after a crash
+  nothing helps but the power switch.
+
+### How far each encoder goes in a file
+
+Measured by turning all sixteen knobs of a sound to 0 and to 127 over MIDI and reading its slot each time, on fourteen sounds that have all
+thirteen engines, ten effects and four LFO types between them. `presets.RANGES` holds the table. The envelope is the same on every engine:
+attack, decay and release 64 to 16320, sustain 0 to 32767. All 141 presets the Field had written by then lie within. Four sounds made with
+every knob at one end or the other were taken as they are. The LFO types midi and velocity were not measured: no sound had one.
+
+## 23. What macOS does to a program that plays the Field, 2026-12-22 (macOS 26)
+
+Not about the Field, but found while looking for what could freeze or end the bridge. Each was measured, before and after.
+
+- **Its MIDI service can end a program.** It quits five seconds after its last client has left. A program that asks to become a client in the
+  last 0.17 s of these is refused, and then for good, and python-rtmidi answers a refusal by ending the whole process. All 25 crash reports of
+  two days had this one cause. Asked at that moment, 16 of 16 bridges died at their first MIDI call, and none of 16 since a small process
+  goes first (`device.meet_midi_server`).
+- **That a port has come or gone it tells only the thread that asked for MIDI first**, and only while that listens. The calls of tools run on
+  other threads, so a Field that was switched on after the first call was never seen. One thread does nothing but listen now.
+- **`say` never ends when the Mac's list of audio devices changes while it speaks**, as it does when an iPad nearby comes or goes: 60 of 60
+  times with a change, 0 of 72 without. Its file is complete by then. The bridge gives it a limit and asks once more (`speech._say`).
+- **A client that goes away gives its server a few seconds.** MCP's own TypeScript client closes the connection, sends SIGTERM two seconds later
+  and kills the server after two more (read in its source; how the Claude app does it was not looked at). Within that time everything that
+  plays is stopped, or the Field would go on recording with the last notes held.
+- That the other end of a pipe is closed, `poll` reports only when asked for it by name (POLLHUP), and it wakes nobody up for it.
+- **When an audio device goes away, macOS hands a running recording over to another one, the Mac's own microphone.** Its log showed that both
+  times the cable was pulled out in the middle of a take. The stream broke off by itself 22 ms later, before any sound came of it. The
+  bridge keeps nothing of a recording in the middle of which the Field went away, and looks at a device's name before it records.
+- With the cable out, MIDI messages go nowhere without an error. macOS's MIDI service takes 2.2 s to clear the device away, and whoever sends or
+  closes a port meanwhile waits for that once, so a take ended 2.2 s after the pull. Plugged in again, the Field was found after 0.3 s. It
+  had gone on sounding on its battery; the next call ends that.
+
+## 24. Playing a whole song part by part, 2026-12-22 (firmware 1.7.6)
+
+Nineteen parts of three and a half minutes, recorded one after another over USB and laid over each other on the Mac.
+
+- **Parts recorded one by one fit together by their beginning alone.** The clocks of the Mac and the Field differ by 1 to 6 millionths, which is
+  1 ms in three minutes. Notes sound 4 to 6 ms after their beat and scatter by 1.1 to 1.3 ms (1022 hats, 303 kicks, 194 claps). Of 1198 hats
+  in a row none was lost.
+- **Some keys of the kits are heard late**, because their sound swells first. Milliseconds from the key to half of the peak: aeroplane E3 (shaker)
+  87, C4 (tambourine) 71, D#4 (chimes) 140; apes are us D3 (hand drum) 48, G#2 42, E4 30; cherry C4 36; vinyl D#4 37; workshop G3 96, C#4 34; hard
+  spunch A2 42, B2 40, A#3 49, C#4 43. All other keys of the ten kits take less than 25. Played on the beat, a shaker of the first kind drags by more
+  than half a sixteenth. Sent that much earlier it sits right. A take's `timing_ms` shows it (76 ms), but nothing warns of it yet.
+- **pipe dream and suitcase drift by 30 cents up and down**, slowly, by their tremolo LFO, and a part played on them is out of tune with the others. The
+  second knob of a tremolo is its pitch amount, with its middle at zero: `lfo2` at 64 stops it. Then they are 1.5 and 4.7 cents from concert
+  pitch. Seven cents a step from there on (66, 67, 70 measured).
+- The same LFO makes a vibrato that sounds played: speed (`lfo1`) 92 is 4.6 Hz, 93 is 5.7, 94 is 7.0, 95 is 8.5, 96 is 10.3, 100 is 21. With `lfo2` going from
+  64 to 67 half a beat into every long note, a flute-like sound begins straight and then trembles by 13 cents.
+- A full pitch bend moves suitcase by 2 semitones, pipe dream by 1, low end by 12. So small corrections of the tuning can go out as a bend.
+- A sampler sound that holds may breathe: C3 on pipe dream starts its loop over every 6.4 s, first after 10.3 s, and dips by 10 dB for 0.4 s.
+- **CC 63 brings back the Field's own saved version of a sound, not the one the bridge has loaded.** suitcase from the library, loaded into synth 1 and read back,
+  was the same as in the library. After CC 63 alone, with no knob touched, its reverb mix read 13288 instead of 23511, which is audible as a smaller
+  room (the sides fell from 7 to 17 dB below the middle). pipe dream, turned back several times, stayed as it was. So where a sound of the library differs from
+  what the Field keeps under that name, load it again instead of turning it back.
+- **Audio from the Mac reaches the tape in stereo and always equally late**: 199.2 ms after it was sent, the same to 0.03 ms in every one of
+  twelve chirps over four streams. Sent so much earlier, four stems recorded one after another lay 0, 0.05, 0.27 and 0.95 ms after the first
+  from the first bar to the last. The tape gave them back 4.3 dB softer than they were sent, all four alike, and otherwise true (what it
+  adds lies 36 to 51 dB under them, on the first tape style). The input is heard on the main mix, 1.1 dB louder than sent, also while it is recorded; the pair of the track that records
+  it stays silent.
+- **No MIDI message selects a tape track**: none in TE's table, none in the release notes up to 1.7.6, which add CC 106 and 107 for the recording.
+- **A tape can be put on the Field as files**, says TE: the readme in a tape's folder accepts 44100 Hz WAV files named track_1.wav to
+  track_4.wav, and by the release notes the Field imports them (1.3.2) and makes the clips for them (1.7.0). Not tried yet.

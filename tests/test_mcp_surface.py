@@ -1,4 +1,6 @@
-"""Drives the real MCP server over stdio, the way Claude Desktop does. Device tools run only when the Field is connected."""
+"""Drives the real MCP server over stdio, the way Claude Desktop does. It is a process of its own, which the fixtures do not reach:
+except in the tests that play the connected Field, it is started without one. (One of these tests once put its tone over a sound of
+the owner's.)"""
 import json
 import os
 import sys
@@ -9,12 +11,23 @@ from mcp.client.session import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from op_bridge import knowledge
-from tests.conftest import field_present
+from tests.conftest import needs_field
 
 
-def _params(home: str) -> StdioServerParameters:
+WITHOUT_A_FIELD = """
+import sys
+from op_bridge import cli, device, mtp, server
+for module in (device, server):
+    module.find_midi_output = module.find_audio_input = lambda hint=None: None
+device.find_midi_input = lambda hint=None: None
+mtp.UsbPipe.find = mtp.mode = lambda: None
+sys.exit(cli.main(["serve"]))
+"""
+
+
+def _params(home: str, field: bool = False) -> StdioServerParameters:
     env = dict(os.environ); env["OP_BRIDGE_HOME"] = home
-    return StdioServerParameters(command=sys.executable, args=["-m", "op_bridge.cli", "serve"], env=env)
+    return StdioServerParameters(command=sys.executable, args=["-m", "op_bridge.cli", "serve"] if field else ["-c", WITHOUT_A_FIELD], env=env)
 
 
 def _text(result):
@@ -32,13 +45,14 @@ async def test_tools_and_readonly_calls(home):
             await s.initialize()
             tools = await s.list_tools()
             names = {t.name for t in tools.tools}
-            for expected in ("get_status", "get_guide", "play", "record_to_tape", "author_synth_preset", "install_presets", "capture_seed", "set_constraints", "backup_tape",
-                             "author_sampler_preset", "sample_from_take", "song_position", "hold_chord", "list_sequencers",
-                             "job_status", "list_jobs", "cancel_job", "measure_take", "speech_intelligibility", "audition_slots"):
+            for expected in ("get_status", "get_guide", "play", "record_to_tape", "author_synth_preset", "load_sounds", "keep_sound", "capture_seed", "set_constraints", "backup_tape",
+                             "author_sampler_preset", "sample_from_take", "run_sequencer", "score_from_take", "list_sequencers",
+                             "job_status", "list_jobs", "cancel_job", "measure_take", "speech_intelligibility", "sounds", "describe_sound", "soundcheck"):
                 assert expected in names, expected
             st = await s.call_tool("get_status", {})
             data = st.structured_content or json.loads(_text(st))
             assert data["mode"] in ("freeform", "guided")
+            assert data["field"]["connected"] is False, "a test that is not about the Field must not find one"
             assert "constraints" in data
             g = await s.call_tool("get_guide", {"topic": "score"})
             assert "tempo" in _text(g)
@@ -52,7 +66,7 @@ async def test_tools_and_readonly_calls(home):
 
 @pytest.mark.anyio
 async def test_sampler_and_sequencer_tools_over_stdio(home, tmp_path):
-    """The resampling loop at file level: a take in the session, cut with sample_from_take, staged with author_sampler_preset."""
+    """The resampling loop at file level: a take in the session, cut with sample_from_take, made a sound of with author_sampler_preset."""
     import numpy as np, soundfile as sf
     from op_bridge.session import Config, session_dir
     cfg = Config.load(); cfg.current_session = "stdio"; cfg.save()
@@ -65,13 +79,15 @@ async def test_sampler_and_sequencer_tools_over_stdio(home, tmp_path):
             c = await s.call_tool("sample_from_take", {"take_id": "take-stdio", "start_s": 0.25, "end_s": 1.25, "name": "stdio cut"})
             cd = c.structured_content or json.loads(_text(c))
             assert cd["seconds"] == 1.0 and cd["fits_sampler"] is True and cd["sample"].endswith(os.path.join("samples", "stdio-cut.wav"))
-            a = await s.call_tool("author_sampler_preset", {"slot": 5, "wav_path": cd["sample"], "name": "stdio", "root_note": "E4", "loop_in_s": 0.1, "loop_out_s": 0.9})
+            a = await s.call_tool("author_sampler_preset", {"wav_path": cd["sample"], "name": "stdio", "root_note": "E4", "loop_in_s": 0.1, "loop_out_s": 0.9})
             ad = a.structured_content or json.loads(_text(a))
-            assert ad["staged"] == os.path.join(home, "staging", "synth", "5.aif") and ad["preset"]["engine"] == "sampler"
+            assert ad["sound"] == "stdio" and os.path.exists(os.path.join(home, "library", "synth", "stdio.aif")) and ad["preset"]["engine"] == "sampler"
             assert ad["region"]["root_note"] == "E4" and abs(ad["region"]["loop_out_s"] - 0.9) < 0.001 and ad["region"]["seconds"] == 1.0
-            st = await s.call_tool("list_staged_presets", {})
-            assert any(x["slot"] == 5 and x["engine"] == "sampler" for x in (st.structured_content or json.loads(_text(st)))["result"])
-            bad = await s.call_tool("author_sampler_preset", {"slot": 5, "wav_path": os.path.join(d, "takes", "take-stdio.wav"), "name": "x", "direction": "sideways"})
+            loaded = await s.call_tool("load_sounds", {"sounds": {"synth 5": "stdio"}, "wait": True})
+            assert loaded.is_error and "not found over USB" in _text(loaded)
+            st = await s.call_tool("sounds", {"find": "sampler"})
+            assert "stdio" in (st.structured_content or json.loads(_text(st)))["found"]["synth"]
+            bad = await s.call_tool("author_sampler_preset", {"wav_path": os.path.join(d, "takes", "take-stdio.wav"), "name": "x", "direction": "sideways"})
             assert bad.is_error and "direction" in _text(bad)
             q = await s.call_tool("list_sequencers", {})
             seq = (q.structured_content or json.loads(_text(q)))["result"]
@@ -84,8 +100,8 @@ async def test_sampler_and_sequencer_tools_over_stdio(home, tmp_path):
             assert "ARPEGGIO" in _text(h)
             h2 = await s.call_tool("human_steps", {"topic": "sample_from_input"})
             assert "input key" in _text(h2)
-            # hold_chord refuses an impossible chord before it reaches the device
-            hc = await s.call_tool("hold_chord", {"pitches": ["C3", "E3", "G3", "B3", "D4", "F4", "A4", "C5", "E5"], "beats": 2, "tempo": 120})
+            # an impossible chord is refused before it reaches the device
+            hc = await s.call_tool("run_sequencer", {"chords": [["C3", "E3", "G3", "B3", "D4", "F4", "A4", "C5", "E5"]], "beats": 2, "tempo": 120})
             hd = hc.structured_content or json.loads(_text(hc))
             assert hd["played"] is False and hd["problems"]
 
@@ -104,8 +120,6 @@ async def test_guided_mode_blocks_reserved_tools(home):
                 v = await s.call_tool("validate_score", {"score": {"tempo": 100, "notes": [{"start": 0, "duration": 1, "pitch": "C#4"}]}})
                 vd = v.structured_content or json.loads(_text(v))
                 assert vd["ok"] is False and any("D minor" in p for p in vd["problems"])
-                sp = await s.call_tool("song_position", {"beat": 4})
-                assert sp.is_error and "human" in _text(sp).lower(), "the song position pointer is transport, reserved for the human"
                 t = await s.call_tool("set_constraints", {"changes": {"allow_master": True, "max_polyphony": 4}})
                 td = t.structured_content or json.loads(_text(t))
                 assert td["constraints"]["allow_master"] is False, "the model must not be able to loosen constraints"
@@ -115,9 +129,9 @@ async def test_guided_mode_blocks_reserved_tools(home):
 
 
 @pytest.mark.anyio
-@pytest.mark.skipif(not field_present(), reason="OP-1 field not connected")
-async def test_audition_and_play_through_mcp(home):
-    async with stdio_client(_params(home)) as (r, w):
+@needs_field
+async def test_audition_and_play_through_mcp(field_home):
+    async with stdio_client(_params(field_home, field=True)) as (r, w):
         async with ClientSession(r, w) as s:
             await s.initialize()
             a = await s.call_tool("audition", {"pitches": ["C4", "G4"], "seconds": 1.0, "kind": "synth", "slot": 1})
@@ -132,12 +146,12 @@ async def test_audition_and_play_through_mcp(home):
 
 
 @pytest.mark.anyio
-@pytest.mark.skipif(not field_present(), reason="OP-1 field not connected")
-async def test_job_round_trip_over_stdio(home):
+@needs_field
+async def test_job_round_trip_over_stdio(field_home):
     """A play longer than the client's patience comes back as a job over the wire, and job_status delivers the take."""
     import asyncio
     score = {"tempo": 120, "notes": [{"start": 0, "duration": 12, "pitch": "C4", "velocity": 80}], "tail_seconds": 0.2}
-    async with stdio_client(_params(home)) as (r, w):
+    async with stdio_client(_params(field_home, field=True)) as (r, w):
         async with ClientSession(r, w) as s:
             await s.initialize()
             res = await s.call_tool("play", {"score": score, "record": True, "name": "mcp-job", "wait": False})

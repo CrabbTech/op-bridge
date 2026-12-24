@@ -4,7 +4,8 @@ import os
 
 import pytest
 
-from op_bridge import drums as D
+from op_bridge import drums as D, kits as K
+from op_bridge.notes import field_key_name
 from op_bridge.score import Score, compile_events, validate
 from op_bridge.session import Config
 
@@ -201,7 +202,7 @@ def test_unknown_instrument_is_a_helpful_error():
     # a known drum book role that the kit_map lacks says what to add
     with pytest.raises(ValueError) as e:
         D.parse_pattern({"kit_map": {"BD": 53}, "patterns": {"A": {"BD": [1], "OH": [3]}}})
-    assert "OH" in str(e.value) and "add" in str(e.value) and "kit_map" in str(e.value)
+    assert 'describe_kit_key(slot, key, role="OH")' in str(e.value) and "add it to the document's own kit_map" in str(e.value)
 
 
 def test_wrong_length_rows_are_a_helpful_error():
@@ -256,11 +257,13 @@ def test_default_kit_roles_and_aliases():
            {"BD": 53, "BD2": 54, "SN": 55, "SN2": 56, "CH": 60, "CH2": 62, "CH3": 64, "CH_CHOKE": 61, "OH": 63}
     notes = [r["note"] for r in D.DEFAULT_KIT_ROLES.values()]
     assert sorted(notes) == list(range(53, 77)) and len(set(notes)) == 24          # every one of the 24 keys has a role
+    # the kit study found the cymbal of the factory kits on MIDI 68; what the other upper keys hold differs from kit to kit
+    assert D.DEFAULT_KIT_ROLES["CY"]["note"] == 68 and not D.DEFAULT_KIT_ROLES["CY"]["kit_dependent"]
     for name, r in D.DEFAULT_KIT_ROLES.items():
-        if r["note"] in range(57, 60) or r["note"] in range(65, 77):
+        if r["note"] in (57, 58, 59, 65, 66, 67, *range(69, 77)):
             assert r["kit_dependent"], name
-        assert r["key"] == D.midi_to_name(r["note"]) and r["field_shows"] == D.midi_to_name(r["note"] - 12)
-    assert D.DEFAULT_KIT_ROLES["BD"]["key"] == "F3" and D.DEFAULT_KIT_ROLES["BD"]["field_shows"] == "F2"
+        assert r["key"] == field_key_name(r["note"]), "a key is named as the Field's screen names it"
+    assert D.DEFAULT_KIT_ROLES["BD"]["key"] == "F2" and D.DEFAULT_KIT_ROLES["PC6"]["key"] == "E4"
     assert D.DEFAULT_KIT_MAP["OH"] == 63
     # the drum book abbreviations are all accepted and resolve to a default role
     for abbr in "BD SN LT MT HT CL SH RS CB CY OH CH".split():
@@ -268,15 +271,15 @@ def test_default_kit_roles_and_aliases():
     assert D.canonical_role("SD") == "SN" and D.canonical_role("closed hat") == "CH" and D.canonical_role("Open Hi-Hat") == "OH"
     assert D.canonical_role("kick") == "BD" and D.canonical_role("CP") == "CL" and D.canonical_role("hh") == "CH"
     assert D.canonical_role("nothing like this") is None
-    # rows may use aliases, case, MIDI numbers and note names; the kit map may use note names and described entries
-    doc = {"kit_map": {"kick": "F3", "Snare": {"note": 55, "description": "snares on"}, "CH": 60},
-           "patterns": {"A": {"BD": [1], "SD": [5], "hh": [1, 3], "63": [7], "C#4": [9]}}}
+    # rows may use aliases, case, MIDI numbers and the Field's key names; so may the kit map, with described entries
+    doc = {"kit_map": {"kick": "F2", "Snare": {"note": 55, "description": "snares on"}, "CH": 60},
+           "patterns": {"A": {"BD": [1], "SD": [5], "hh": [1, 3], "63": [7], "C#3": [9]}}}
     d = D.parse_pattern(doc)
     rows = d.patterns["A"].rows
-    assert (rows["BD"].note, rows["SD"].note, rows["hh"].note, rows["63"].note, rows["C#4"].note) == (53, 55, 60, 63, 61)
+    assert (rows["BD"].note, rows["SD"].note, rows["hh"].note, rows["63"].note, rows["C#3"].note) == (53, 55, 60, 63, 61)
     assert rows["BD"].kit_name == "kick" and rows["SD"].kit_name == "Snare"
     with pytest.raises(ValueError, match="both mean"):
-        D.parse_pattern(dict(doc, patterns={"A": {"63": [7], "D#4": [9]}}))
+        D.parse_pattern(dict(doc, patterns={"A": {"63": [7], "D#3": [9]}}))
     # no kit_map: the factory layout
     assert D.parse_pattern({"patterns": {"A": {"OH": [1], "CH_CHOKE": [3]}}}).kit_map == D.DEFAULT_KIT_MAP
 
@@ -284,9 +287,12 @@ def test_default_kit_roles_and_aliases():
 def test_guide_documents_the_notation():
     g = D.DRUM_GUIDE
     for phrase in ("patterns", "kit_map", "arrangement", "ratchet", "accent", "ghost", "BD SN LT MT HT CL SH RS CB CY OH CH",
-                   "53", "76", "one octave lower", "render_grid", "summarize", "choke", "kit dependent"):
+                   "53", "76", "one octave lower", "choke", "kit dependent"):
         assert phrase in g, phrase
     assert "CH_CHOKE  61" in g and "OH        63" in g
+    example = json.loads(g[g.index("{"): g.index("\n}\n") + 2])
+    d = D.parse_pattern(example)
+    assert len(D.compile_drums(d).notes) == 48 and D.summarize(d)["bars"] == 4 and set(D._DOC_KEYS) - set(example) == set()
 
 
 # ------------------------------------------------------------------------------------------------ render and summarize
@@ -319,7 +325,7 @@ def test_render_grid_shows_accents_ghosts_ratchets_and_arrangement():
     # a Score with its own kit map: rows in kit_map order, unmapped notes labelled by number
     score = D.compile_drums(doc)
     rows2, _, _ = D.grid_rows(score, {"SN": 55, "BD": 53}, steps_per_bar=16)
-    assert list(rows2) == ["SN", "BD", "63 (D#4)"] and rows2["SN"] == rows["SN"]
+    assert list(rows2) == ["SN", "BD", "D#3 (MIDI 63)"] and rows2["SN"] == rows["SN"]
 
 
 def test_summarize_reports_bars_steps_hits_polyphony_and_seconds():
@@ -349,25 +355,27 @@ def test_summarize_reports_bars_steps_hits_polyphony_and_seconds():
 # ------------------------------------------------------------------------------------------ the real kit on this machine
 
 @pytest.mark.skipif(not os.path.exists(KIT_JSON), reason="no drum slot 1 kit description on this machine")
-def test_ground_truth_kit_map_compiles_the_intro_and_agrees_with_the_default_roles():
-    kit_map = D.kit_map_from_file(KIT_JSON)
+def test_ground_truth_kit_map_compiles_the_intro_and_agrees_with_the_default_roles(tmp_path):
+    kit_map = K.load_kit_map_file(KIT_JSON).for_patterns()
     assert kit_map["BD"] == 53 and kit_map["SN"] == 55 and kit_map["CH"] == 60 and kit_map["OH"] == 63 and kit_map["CH_CHOKE"] == 61
-    for role, note in kit_map.items():
+    for role, note in K.load_kit_map_file(KIT_JSON).roles.items():
         assert D.DEFAULT_KIT_ROLES[role]["note"] == note, role
+    assert kit_map["F2"] == kit_map["53"] == 53 and kit_map["E3"] == kit_map["64"] == 64, "every key is also there by the Field's name and its number"
     with open(KIT_JSON) as f:
         labels = json.load(f)["keys"]
     assert labels["61"]["label"] == "closed hat" and labels["63"]["label"] == "open hat"
     score = D.compile_drums(dict(BOOK_INTRO, kit_map=kit_map))
     assert sorted({n.midi for n in score.notes}) == [53, 55, 60]
-    # the 'keys' labels alone also make a kit map (duplicate labels get numbered)
-    with open(KIT_JSON) as f:
-        keys_only = {"keys": json.load(f)["keys"]}
-    p = os.path.join(os.environ.get("TMPDIR", "/tmp"), "op-bridge-test-kit-keys.json")
+    # the same file without its roles gives the same ones: they are worked out from the labels
+    keys_only = {k: v for k, v in json.load(open(KIT_JSON)).items() if k != "roles"}
+    p = str(tmp_path / "kit-keys.json")
     with open(p, "w") as f:
         json.dump(keys_only, f)
-    km = D.kit_map_from_file(p)
-    assert km["kick"] == 53 and km["kick 2"] == 54 and km["open hat"] == 63
-    assert D.parse_pattern({"kit_map": km, "patterns": {"A": {"BD": [1], "open hat": [3]}}}).patterns["A"].rows["BD"].note == 53
+    km = K.load_kit_map_file(p)
+    km.set_roles(km.bound_roles())
+    again = km.for_patterns()
+    assert {r: again.get(r) for r in ("BD", "SN", "CH", "OH")} == {"BD": 53, "SN": 55, "CH": 60, "OH": 63}
+    assert D.parse_pattern({"kit_map": again, "patterns": {"A": {"BD": [1], "D#3": [3]}}}).patterns["A"].rows["D#3"].note == 63
 
 
 @pytest.mark.skipif(not os.path.isdir(FIELD_KITS), reason="no Field disk backup on this machine")

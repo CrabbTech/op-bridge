@@ -4,7 +4,7 @@ A pattern document is JSON. Only "patterns" is required; everything else has a d
 
 {
   "tempo": 92, "steps_per_bar": 16, "beats_per_bar": 4, "swing": 0.0, "humanize_ms": 0, "humanize_velocity": 0, "seed": null,
-  "kit_map": {"BD": 53, "SN": 55, "CH": 60, "OH": 63},        # instrument name -> MIDI note (or note name F3, or {"note": 53, ...})
+  "kit_map": {"BD": 53, "SN": 55, "CH": 60, "OH": 63, "CH_CHOKE": 61},   # instrument name -> MIDI note (or the Field's key name "F2", or {"note": 53, ...})
   "velocities": {"hit": 100, "accent": 120, "ghost": 60},
   "hit_length_steps": 0.5,                                    # note length as a fraction of one step
   "ratchet_hits": 2,                                          # sub-hits inside a ratchet step
@@ -18,66 +18,47 @@ Row strings: x hit, X or ^ accent, o ghost, . rest, r ratchet (R accented ratche
 ignored, so bars can be written "x...x...|x...x..." for the eye. A row may span several bars; its length must be a multiple of
 steps_per_bar and every string row of a pattern must have the same length. Rows may also be 1-based step lists: 5 hit,
 "5^" accent, "5o" ghost, "5r" ratchet, "5^r" accented ratchet. Step k starts at beat (k - 1) * beats_per_bar / steps_per_bar.
+
+Drum keys go by MIDI number (53 to 76) or by the name on the Field's screen (F2 to E4), which is one octave below the name
+a score gives the same note (op_bridge.notes).
 """
 from __future__ import annotations
 
-import json
 import math
 import re
 from dataclasses import dataclass, field
 from typing import Any
 
-from .score import Note, Score, max_polyphony, midi_to_name, pitch_to_midi
+from .kits import FACTORY_LAYOUT
+from .notes import DRUM_FIRST_NOTE, DRUM_LAST_NOTE, FIELD_KEYS, drum_key_label, field_key_name, field_name_to_midi, is_note_name
+from .score import META_KEYS, Note, Score, max_polyphony
 
 # ---------------------------------------------------------------------------------------------------------------------------
 # The Field's drum keys and the role names the parser understands
 # ---------------------------------------------------------------------------------------------------------------------------
 
-DRUM_FIRST_NOTE = 53        # key 0 of a kit is MIDI 53 (F3); the Field's display calls it F2, one octave below the MIDI convention
-DRUM_LAST_NOTE = 76         # key 23 is MIDI 76 (E5); the device also answered drum slot 1 on 77 to 82 (which region plays is unverified)
-DRUM_LAST_ANSWERED_NOTE = 82
-FIELD_VOICES = 8            # eight voices with oldest-note stealing on the engine tested (docs/device.md section 9)
+DRUM_LAST_ANSWERED_NOTE = 82    # drum slot 1 also answered MIDI 77 to 82, above its last key (which region plays is unverified)
+FIELD_VOICES = 8                # eight voices with oldest-note stealing on the engine tested (docs/device.md section 9)
+
+# Names for the keys the factory kits do not agree on. Nothing measured stands behind them: they only give every key a
+# role, and a pattern that uses one on a kit without a saved map is told that it is a guess.
+_GUESSED_ROLES: dict[int, tuple[str, str]] = {
+    57: ("RS", "rimshot"), 59: ("CB", "cowbell"), 65: ("LT", "low tom"), 66: ("MT", "mid tom"), 67: ("HT", "high tom"),
+    69: ("SH", "shaker"), 70: ("RD", "ride cymbal"), **{70 + i: (f"PC{i}", f"percussion or effect {i}") for i in range(1, 7)}}
 
 
-def _role(note: int, meaning: str, kit_dependent: bool = False, source: str = "") -> dict[str, Any]:
-    return {"note": note, "key": midi_to_name(note), "field_shows": midi_to_name(note - 12), "meaning": meaning,
-            "kit_dependent": kit_dependent,
-            "source": source or ("suggestion: listen to the key first (audition), kits differ" if kit_dependent
-                                 else "drum slot 1 'hard spunch', labelled by ear on 2026-09-26")}
+def _default_roles() -> dict[str, dict[str, Any]]:
+    """Role name -> drum key for a kit nobody has mapped yet: what the Field's factory kits have in common
+    (kits.FACTORY_LAYOUT), and a guess for every other key."""
+    out: dict[str, dict[str, Any]] = {}
+    for midi in range(DRUM_FIRST_NOTE, DRUM_LAST_NOTE + 1):
+        known = FACTORY_LAYOUT.get(midi)
+        role, meaning = (known["role"], f"{known['note']}; factory kits {known['kits']}") if known else _GUESSED_ROLES[midi]
+        out[role] = {"note": midi, "key": field_key_name(midi), "meaning": meaning, "kit_dependent": not (known and known["prior"])}
+    return out
 
 
-# Canonical role names with their default MIDI notes for the factory layout. The core roles come from drum slot 1
-# ("hard spunch": kick 53, kick 2 54, snare 55, snare 2 56, closed hats 60/62/64, choke hat 61, open hat 63); the choke-group
-# hats on the C# and D# keys (61, 63; playmode 20480) hold on every factory kit the Field wrote. Everything else is a
-# suggestion for keys 57-59 and 65-76 and depends on the kit: audition the key before relying on it.
-DEFAULT_KIT_ROLES: dict[str, dict[str, Any]] = {
-    "BD": _role(53, "bass drum (kick)"),
-    "BD2": _role(54, "second bass drum (kick with a little cymbal on slot 1)"),
-    "SN": _role(55, "snare drum (snares on)"),
-    "SN2": _role(56, "second snare (snares off on slot 1; a rim or clap on other kits)"),
-    "LT": _role(57, "low tom", True),
-    "MT": _role(58, "mid tom", True),
-    "HT": _role(59, "high tom", True),
-    "CH": _role(60, "closed hi-hat"),
-    "CH_CHOKE": _role(61, "closed hi-hat that chokes the open hat on 63 (choke group, playmode 20480 on every factory kit)",
-                      source="choke-group hats on C# and D# in all seven factory kits (file analysis) and slot 1 by ear"),
-    "CH2": _role(62, "second closed hi-hat"),
-    "OH": _role(63, "open hi-hat, rings until choked by CH_CHOKE on 61 (playmode 20480 on every factory kit)",
-                source="choke-group hats on C# and D# in all seven factory kits (file analysis) and slot 1 by ear"),
-    "CH3": _role(64, "third closed hi-hat"),
-    "CL": _role(65, "clap (some drum books use CL for claves and CP for clap)", True),
-    "RS": _role(66, "rimshot", True),
-    "CB": _role(67, "cowbell", True),
-    "SH": _role(68, "shaker", True),
-    "CY": _role(69, "crash cymbal", True),
-    "RD": _role(70, "ride cymbal", True),
-    "PC1": _role(71, "percussion or effect 1", True),
-    "PC2": _role(72, "percussion or effect 2", True),
-    "PC3": _role(73, "percussion or effect 3", True),
-    "PC4": _role(74, "percussion or effect 4", True),
-    "PC5": _role(75, "percussion or effect 5", True),
-    "PC6": _role(76, "percussion or effect 6", True),
-}
+DEFAULT_KIT_ROLES: dict[str, dict[str, Any]] = _default_roles()
 
 DEFAULT_KIT_MAP: dict[str, int] = {name: info["note"] for name, info in DEFAULT_KIT_ROLES.items()}
 
@@ -105,7 +86,7 @@ INSTRUMENT_ALIASES: dict[str, str] = {
     "RD": "RD", "RIDE": "RD", "RIDECYMBAL": "RD",
     "SH": "SH", "SHAKER": "SH", "MA": "SH", "MARACAS": "SH", "TAMB": "SH", "TAMBOURINE": "SH", "CABASA": "SH",
     "PC1": "PC1", "PC2": "PC2", "PC3": "PC3", "PC4": "PC4", "PC5": "PC5", "PC6": "PC6",
-    "PERC1": "PC1", "PERC2": "PC2", "PERC3": "PC3", "PERC4": "PC4", "PERC5": "PC5", "PERC6": "PC6",
+    "PERC": "PC1", "PERCUSSION": "PC1", "PERC1": "PC1", "PERC2": "PC2", "PERC3": "PC3", "PERC4": "PC4", "PERC5": "PC5", "PERC6": "PC6",
 }
 
 DEFAULT_VELOCITIES: dict[str, int] = {"hit": 100, "accent": 120, "ghost": 60}
@@ -122,7 +103,6 @@ _ROW_ALPHABET = "x hit, X or ^ accent, o ghost, . rest, r ratchet, R accented ra
 _STEP_TOKEN = re.compile(r"^\s*(\d+)\s*([\^xXorR]*)\s*$")
 _DOC_KEYS = {"tempo", "steps_per_bar", "beats_per_bar", "swing", "humanize_ms", "humanize_velocity", "seed", "kit_map",
              "velocities", "hit_length_steps", "ratchet_hits", "patterns", "arrangement", "choke"}
-_DOC_META_KEYS = {"name", "title", "comment", "description", "source", "book", "style"}
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -132,7 +112,7 @@ _DOC_META_KEYS = {"name", "title", "comment", "description", "source", "book", "
 @dataclass
 class DrumRow:
     instrument: str          # the name as written in the pattern
-    kit_name: str            # the kit_map entry it resolved to (or the note itself when written as a number / note name)
+    kit_name: str            # the kit_map entry it resolved to (or the key's Field name when written as a number or a key name)
     note: int                # MIDI note
     cells: str               # one canonical character per step: x X o . r R
 
@@ -196,27 +176,43 @@ def canonical_role(name: str) -> str | None:
     return INSTRUMENT_ALIASES.get(_fold(name))
 
 
+def kit_role(name: str) -> str:
+    """The name a kit map files a role under, so that one role never has two: "kick" is BD, LT and "low tom" are TOM_LOW. A
+    name that is no known role stays as it is, in capitals."""
+    role = canonical_role(name)
+    return {"LT": "TOM_LOW", "MT": "TOM_MID", "HT": "TOM_HIGH", "PC1": "PERC"}.get(role, role) or str(name).strip().upper()
+
+
+def key_to_midi(value: Any) -> int:
+    """MIDI note of a drum key given as a number (53, "53") or by the name on the Field's screen ("F2"). ValueError with the
+    keys a kit has otherwise."""
+    if isinstance(value, float) and value.is_integer():
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, (int, str)):
+        raise ValueError(f"a drum key is a MIDI number ({DRUM_FIRST_NOTE} to {DRUM_LAST_NOTE}) or the Field's name for it ({FIELD_KEYS}), not {value!r}")
+    text = str(value).strip()
+    if not re.fullmatch(r"-?\d+", text):
+        return field_name_to_midi(text)
+    note = int(text)
+    if not DRUM_FIRST_NOTE <= note <= DRUM_LAST_ANSWERED_NOTE:
+        raise ValueError(f"{note} is outside the Field's drum keys: a kit has 24 keys, {drum_key_label(DRUM_FIRST_NOTE)} to {drum_key_label(DRUM_LAST_NOTE)}; "
+                         f"notes up to {DRUM_LAST_ANSWERED_NOTE} also sound. General MIDI drum numbers (36 = kick) do not apply")
+    return note
+
+
 def _note_from_value(name: str, value: Any) -> int:
     if isinstance(value, dict):
         if "note" not in value:
             raise ValueError(f"kit_map entry {name!r} is an object without a \"note\" field; write {{\"note\": 53, \"description\": \"...\"}}")
         value = value["note"]
-    if isinstance(value, bool) or isinstance(value, float) and not value.is_integer():
-        raise ValueError(f"kit_map entry {name!r} must be a MIDI note number or a note name, not {value!r}")
     try:
-        note = pitch_to_midi(int(value) if isinstance(value, float) else value)
+        return key_to_midi(value)
     except ValueError as e:
         raise ValueError(f"kit_map entry {name!r}: {e}") from None
-    if not DRUM_FIRST_NOTE <= note <= DRUM_LAST_ANSWERED_NOTE:
-        raise ValueError(f"kit_map entry {name!r} = {note} ({midi_to_name(note)}) is outside the Field's drum keys: a kit has 24 keys "
-                         f"from MIDI {DRUM_FIRST_NOTE} ({midi_to_name(DRUM_FIRST_NOTE)}, shown as {midi_to_name(DRUM_FIRST_NOTE - 12)} on the "
-                         f"device) to {DRUM_LAST_NOTE} ({midi_to_name(DRUM_LAST_NOTE)}); notes up to {DRUM_LAST_ANSWERED_NOTE} also sound. "
-                         f"General MIDI drum numbers (36 = kick) do not apply")
-    return note
 
 
 def parse_kit_map(kit_map: Any) -> dict[str, int]:
-    """Validate a kit_map (name -> MIDI note / note name / {"note": ...}); None gives the factory layout DEFAULT_KIT_MAP."""
+    """Validate a kit_map (name -> MIDI note, the Field's key name or {"note": ...}); None gives DEFAULT_KIT_MAP."""
     if kit_map is None:
         return dict(DEFAULT_KIT_MAP)
     if not isinstance(kit_map, dict) or not kit_map:
@@ -229,28 +225,13 @@ def parse_kit_map(kit_map: Any) -> dict[str, int]:
     return out
 
 
-def kit_map_from_file(path: str) -> dict[str, int]:
-    """Read a kit description JSON (like kits/drum-slot-1-hard-spunch.json): its "roles" object, else its "keys" labels."""
-    with open(path) as f:
-        data = json.load(f)
-    if isinstance(data.get("roles"), dict) and data["roles"]:
-        return parse_kit_map(data["roles"])
-    keys = data.get("keys")
-    if isinstance(keys, dict) and keys:
-        out: dict[str, int] = {}
-        for note, info in keys.items():
-            label = info.get("label") if isinstance(info, dict) else str(info)
-            name = label or midi_to_name(int(note))
-            k, i = name, 2
-            while k in out:
-                k, i = f"{name} {i}", i + 1
-            out[k] = int(note)
-        return parse_kit_map(out)
-    raise ValueError(f"{path} has neither a \"roles\" object (name -> MIDI note) nor a \"keys\" object (MIDI note -> label)")
+class UnknownInstrument(ValueError):
+    """A row name the kit in use has no key for."""
 
 
-class _Resolver:
-    """Finds a kit_map entry for an instrument name: exact, case-insensitive, or through the drum book aliases."""
+class KitNames:
+    """Finds the drum key an instrument name stands for: a kit_map entry (exact, then ignoring case), a drum book
+    abbreviation or everyday word for one of its roles, a MIDI number, or the Field's own name for a key."""
 
     def __init__(self, kit_map: dict[str, int]):
         self.kit_map = kit_map
@@ -261,7 +242,8 @@ class _Resolver:
             if role is not None:
                 self.by_role.setdefault(role, k)
 
-    def resolve(self, name: str, where: str) -> tuple[str, int]:
+    def resolve(self, name: Any, where: str) -> tuple[str, int]:
+        """(the kit_map name, or the key's Field name when the row names a key directly; the MIDI note)."""
         text = str(name).strip()
         if text in self.kit_map:
             return text, self.kit_map[text]
@@ -272,19 +254,20 @@ class _Resolver:
         if role is not None and role in self.by_role:
             k = self.by_role[role]
             return k, self.kit_map[k]
-        if text.lstrip("-").isdigit() or re.match(r"^[A-Ga-g][#b]?-?\d$", text):
-            note = pitch_to_midi(text)
-            if not DRUM_FIRST_NOTE <= note <= DRUM_LAST_ANSWERED_NOTE:
-                raise ValueError(f"{where}: row {text!r} is a note outside the Field's drum keys {DRUM_FIRST_NOTE}-{DRUM_LAST_NOTE} "
-                                 f"({midi_to_name(DRUM_FIRST_NOTE)}-{midi_to_name(DRUM_LAST_NOTE)}, MIDI convention)")
-            return f"{note}", note
-        known = ", ".join(f"{k}={v}" for k, v in self.kit_map.items())
+        if text.lstrip("-").isdigit() or is_note_name(text):
+            try:
+                note = key_to_midi(text)
+            except ValueError as e:
+                raise ValueError(f"{where}: {e}") from None
+            return field_key_name(note) if note <= DRUM_LAST_NOTE else str(note), note
+        names = ", ".join(f"{k}={v}" for k, v in self.kit_map.items() if not (k.isdigit() or is_note_name(k)))
         hint = ""
         if role is not None:
-            hint = f" ({text!r} is the drum book role {role}, but the kit_map has no {role} entry: add \"{role}\": <MIDI note> to kit_map)"
-        raise ValueError(f"{where}: unknown instrument {text!r}{hint}; the kit_map knows {known}. Row names must be kit_map names, "
-                         f"drum book abbreviations that resolve to them (BD SN LT MT HT CL SH RS CB CY OH CH, plus KICK, SNARE, HH, "
-                         f"CLAP ...), a MIDI note number ({DRUM_FIRST_NOTE}-{DRUM_LAST_NOTE}) or a note name (F3-E5)")
+            hint = f" ({text!r} is the drum book role {role}, and no key of this kit has it: say which one does with describe_kit_key(slot, key, role=\"{role}\"), or add it to the document's own kit_map)"
+        raise UnknownInstrument(f"{where}: unknown instrument {text!r}{hint}; the kit_map knows {names or 'no roles'}. Row names must be "
+                                f"kit_map names, drum book abbreviations that resolve to them (BD SN LT MT HT CL SH RS CB CY OH CH, plus "
+                                f"KICK, SNARE, HH, CLAP ...), a MIDI note number ({DRUM_FIRST_NOTE}-{DRUM_LAST_NOTE}) or the Field's name for "
+                                f"a key ({FIELD_KEYS})")
 
 
 # ---------------------------------------------------------------------------------------------------------------------------
@@ -360,7 +343,7 @@ def _parse_step_list(items: list[Any], where: str) -> dict[int, str]:
     return out
 
 
-def _parse_pattern(name: str, body: Any, doc: DrumDocument, resolver: _Resolver) -> DrumPattern:
+def _parse_pattern(name: str, body: Any, doc: DrumDocument, resolver: KitNames) -> DrumPattern:
     where = f"pattern {name!r}"
     bars_hint: int | None = None
     if isinstance(body, dict) and isinstance(body.get("rows"), dict):
@@ -378,7 +361,7 @@ def _parse_pattern(name: str, body: Any, doc: DrumDocument, resolver: _Resolver)
     for inst in body:
         kit_name, note = resolver.resolve(inst, f"{where}, row {inst!r}")
         if kit_name in seen and seen[kit_name] != inst:
-            raise ValueError(f"{where}: rows {seen[kit_name]!r} and {inst!r} both mean {kit_name} (MIDI {note}); keep one row per instrument")
+            raise ValueError(f"{where}: rows {seen[kit_name]!r} and {inst!r} both mean {kit_name}, {drum_key_label(note)}; keep one row per instrument")
         seen[kit_name] = inst
         resolved[inst] = (kit_name, note)
 
@@ -495,11 +478,13 @@ def _number(doc: dict, key: str, default: float, lo: float, hi: float, integer: 
     return int(v) if integer else float(v)
 
 
-def parse_pattern(doc: dict) -> DrumDocument:
-    """Validate a pattern document (see the module docstring) and resolve every row to a MIDI note. Raises ValueError."""
+def parse_pattern(doc: dict, kit_map: dict[str, int] | None = None) -> DrumDocument:
+    """Validate a pattern document (see the module docstring) and resolve every row to a MIDI note. Raises ValueError.
+    `kit_map` holds the names to use when the document brings no kit_map of its own (a saved map's for_patterns());
+    without either, the rows are read by DEFAULT_KIT_MAP."""
     if not isinstance(doc, dict):
         raise ValueError("a pattern document is a JSON object with at least \"patterns\"")
-    unknown = sorted(set(doc) - _DOC_KEYS - _DOC_META_KEYS)
+    unknown = sorted(set(doc) - _DOC_KEYS - META_KEYS)
     if unknown:
         raise ValueError(f"unknown key(s) {unknown} in the pattern document; known keys: {sorted(_DOC_KEYS)}")
     if "patterns" not in doc:
@@ -535,13 +520,13 @@ def parse_pattern(doc: dict) -> DrumDocument:
         velocities[k] = int(v)
     if not velocities["ghost"] < velocities["hit"] < velocities["accent"]:
         raise ValueError(f"velocities must satisfy ghost < hit < accent (got ghost {velocities['ghost']}, hit {velocities['hit']}, "
-                         f"accent {velocities['accent']}); render_grid labels hits by these thresholds")
+                         f"accent {velocities['accent']}); the grid tells the three apart by them")
 
-    kit_map = parse_kit_map(doc.get("kit_map"))
-    resolver = _Resolver(kit_map)
+    names = parse_kit_map(doc["kit_map"] if doc.get("kit_map") is not None else kit_map)
+    resolver = KitNames(names)
 
     partial = DrumDocument(tempo=tempo, steps_per_bar=steps_per_bar, beats_per_bar=beats_per_bar, swing=swing, humanize_ms=humanize_ms,
-                           humanize_velocity=humanize_velocity, seed=seed, kit_map=kit_map, velocities=velocities,
+                           humanize_velocity=humanize_velocity, seed=seed, kit_map=names, velocities=velocities,
                            hit_length_steps=hit_length_steps, ratchet_hits=ratchet_hits, patterns={}, arrangement=[], choke={})
     for name, body in doc["patterns"].items():
         partial.patterns[str(name)] = _parse_pattern(str(name), body, partial, resolver)
@@ -559,7 +544,8 @@ def parse_pattern(doc: dict) -> DrumDocument:
 
 def compile_drums(doc: dict | DrumDocument) -> Score:
     """Compile a pattern document to a Score: one Note per hit, ratchets as evenly spaced sub-hits inside their step,
-    patterns concatenated by the arrangement, tempo / swing / humanize copied, send_clock on."""
+    patterns concatenated by the arrangement, tempo and humanize copied, send_clock on. Swing is already in the notes'
+    start times (it follows the pattern's own grid), so the score's swing stays 0."""
     d = doc if isinstance(doc, DrumDocument) else parse_pattern(doc)
     vel = d.velocities
     notes: list[Note] = []
@@ -590,8 +576,8 @@ def swing_applies(d: DrumDocument) -> bool:
 
 
 def swing_offset(step_index: int, d: DrumDocument) -> float:
-    """Delay, in beats, of a step: odd steps of an 8th or 16th grid move late by swing x half a step
-    (swing 1.0 on 8ths is a full triplet; about 0.667 gives a 16th-note triplet feel)."""
+    """Delay, in beats, of a step: every second step of an 8th or 16th grid moves late by swing x half a step. At 0.5 it
+    lands 62.5 % of the way through its pair, at 0.667 on the triplet (66.7 %), at 1.0 on the dotted position (75 %)."""
     if d.swing <= 0 or not swing_applies(d) or step_index % 2 == 0:
         return 0.0
     return round(d.swing * d.step_beats / 2.0, 9)
@@ -623,7 +609,7 @@ def grid_rows(doc_or_score: dict | DrumDocument | Score, kit_map: dict[str, int]
               velocities: dict[str, int] | None = None) -> tuple[dict[str, str], int, int]:
     """Quantize a score (or a document, compiled first) onto the grid: ({instrument: cells}, steps_per_bar, beats_per_bar).
     Cells: X at or above the accent velocity, o at or below the ghost velocity, x otherwise, r (R) where several hits share a
-    step. Instruments come in kit_map order; a note with no kit_map name is labelled by its MIDI number and note name."""
+    step. Instruments come in kit_map order; a note with no kit_map name is labelled by its key ("D#3 (MIDI 63)")."""
     if isinstance(doc_or_score, (dict, DrumDocument)):
         d = doc_or_score if isinstance(doc_or_score, DrumDocument) else parse_pattern(doc_or_score)
         score = compile_drums(d)
@@ -672,7 +658,7 @@ def grid_rows(doc_or_score: dict | DrumDocument | Score, kit_map: dict[str, int]
     ordered = [note for note in kit_map.values() if note in by_note]
     ordered += sorted(note for note in by_note if note not in names_by_note)
     for note in dict.fromkeys(ordered):
-        label = names_by_note.get(note, f"{note} ({midi_to_name(note)})")
+        label = names_by_note.get(note, drum_key_label(note))
         hits = by_note[note]
         rows[label] = "".join(cell(hits[k]) if k in hits else CELL_REST for k in range(total_steps))
     return rows, steps_per_bar, beats_per_bar
@@ -716,12 +702,14 @@ def summarize(doc: dict | DrumDocument) -> dict[str, Any]:
     spb_seconds = 60.0 / d.tempo
 
     hits: dict[str, int] = {}
+    keys: dict[str, int] = {}                # row as written -> MIDI note
     starts: dict[int, set[int]] = {}         # global step index -> notes starting there
     offset = 0
     for name in d.arrangement:
         pat = d.patterns[name]
         for row in pat.rows.values():
             label = row.kit_name
+            keys[row.instrument] = row.note
             for i, c in enumerate(row.cells):
                 if c == CELL_REST:
                     continue
@@ -739,10 +727,17 @@ def summarize(doc: dict | DrumDocument) -> dict[str, Any]:
                         f"and steals the oldest: shorten hit_length_steps or thin the grid")
     high = sorted({n.midi for n in score.notes if n.midi > DRUM_LAST_NOTE})
     if high:
-        warnings.append(f"notes {high} are above the kit's last key {DRUM_LAST_NOTE} ({midi_to_name(DRUM_LAST_NOTE)}); the device answers "
-                        f"them but which region plays is unverified")
+        warnings.append(f"notes {high} are above the kit's last key, {drum_key_label(DRUM_LAST_NOTE)}; the device answers them but which "
+                        f"region plays is unverified")
+    shared: dict[int, list[str]] = {}
+    for row_name, note in keys.items():
+        shared.setdefault(note, []).append(row_name)
+    for note, rows in shared.items():
+        if len(rows) > 1:
+            warnings.append(f"rows {' and '.join(rows)} play the same key, {drum_key_label(note)}; where they hit together only the louder one sounds")
+    names = KitNames(d.kit_map)
     for cut, cutter in d.choke.items():
-        a, b = d.kit_map.get(cut), d.kit_map.get(cutter)
+        a, b = (names.resolve(name, "choke")[1] for name in (cut, cutter))
         together = [k + 1 for k, s in starts.items() if a in s and b in s]
         if together:
             warnings.append(f"{cut} and {cutter} (which chokes it) hit together at step(s) {together[:8]}; the open sound is cut "
@@ -757,7 +752,7 @@ def summarize(doc: dict | DrumDocument) -> dict[str, Any]:
         "seconds": round(d.total_beats * spb_seconds, 3), "take_seconds": round(score.seconds(), 3),
         "notes": len(score.notes), "hits": hits,
         "polyphony": {"peak": peak, "at_steps": peak_steps[:16], "overlapping": overlap, "field_voices": FIELD_VOICES},
-        "kit_map": dict(d.kit_map), "choke": dict(d.choke), "velocities": dict(d.velocities),
+        "keys": {row_name: drum_key_label(note) for row_name, note in keys.items()}, "choke": dict(d.choke), "velocities": dict(d.velocities),
         "warnings": warnings,
     }
 
@@ -767,17 +762,17 @@ def summarize(doc: dict | DrumDocument) -> dict[str, Any]:
 # ---------------------------------------------------------------------------------------------------------------------------
 
 def kit_roles_table() -> str:
-    lines = ["role      note  key   Field shows  meaning"]
+    lines = ["role      MIDI  key   what is there"]
     for name, r in DEFAULT_KIT_ROLES.items():
         flag = " (kit dependent)" if r["kit_dependent"] else ""
-        lines.append(f"{name:<9} {r['note']:<5} {r['key']:<5} {r['field_shows']:<12} {r['meaning']}{flag}")
+        lines.append(f"{name:<9} {r['note']:<5} {r['key']:<5} {r['meaning']}{flag}")
     return "\n".join(lines)
 
 
-DRUM_GUIDE = f"""Drum grid notation (JSON). Write it after reading any step-grid diagram; compile_drums turns it into a score.
+DRUM_GUIDE = f"""Drum grid notation (JSON). Write it after reading any step-grid diagram; compile_drum_pattern checks it and play_drums plays it.
 {{
   "tempo": 92, "steps_per_bar": 16, "beats_per_bar": 4, "swing": 0.0, "humanize_ms": 0, "humanize_velocity": 0, "seed": null,
-  "kit_map": {{"BD": 53, "SN": 55, "CH": 60, "OH": 63}},
+  "kit_map": {{"BD": 53, "SN": 55, "CH": 60, "OH": 63, "CH_CHOKE": 61}},
   "velocities": {{"hit": 100, "accent": 120, "ghost": 60}}, "hit_length_steps": 0.5, "ratchet_hits": 2,
   "patterns": {{"A": {{"BD": "x...x...x...x...", "SN": "....x.......x...", "CH": "x.x.x.x.x.x.x.x."}},
                "B": {{"BD": [1, 9, 11], "SN": ["5^", 13], "OH": [16]}}}},
@@ -789,15 +784,21 @@ steps_per_bar, so a 16-step bar in 4/4 is 16th notes and a 12-step bar is 8th-no
 several bars; its length must be a multiple of steps_per_bar and all string rows of a pattern must be the same length.
 A pattern may also be {{"bars": 2, "rows": {{...}}}} when every row is a step list. Ratchets are ratchet_hits evenly spaced
 sub-hits inside the step. The arrangement is a string of single-letter pattern names, a list of names, or "A*4" repeats;
-patterns play back to back. Swing and humanize are copied to the score: swing delays every second step of an 8th or 16th grid by swing x half a step, keeping each hit's length (0.667 is a triplet feel, 1.0 on an 8th grid is a full triplet); it has no effect on triplet grids such as 12 or 24 steps per bar.
-triplet feel), humanize_ms jitters timing and humanize_velocity jitters loudness; seed makes a take repeatable.
+patterns play back to back. Swing delays every second step of an 8th or 16th grid by swing x half a step and keeps each
+hit's length: 0 is straight, 0.5 puts the late step 62.5 % of the way through its pair, 0.667 is a triplet, 1.0 is dotted
+(75 %). It has no effect on triplet grids such as 12 or 24 steps per bar. humanize_ms jitters timing and
+humanize_velocity jitters loudness; seed makes a take repeatable.
+Leave kit_map out to play the kit as it was mapped: play_drums and compile_drum_pattern then take the names from the map
+saved for the kit (soundcheck(["drum 2"]) makes one; sounds("drum 2") shows it), and the result says so. Without a saved map
+the default roles below apply, and rows that rest on a guess come back as warnings. A kit_map in the document wins over both.
 Instrument names must be kit_map names; the parser also accepts the drum book abbreviations
 BD SN LT MT HT CL SH RS CB CY OH CH (and SD, HH, KICK, SNARE, CLAP, OPEN HAT ... folded to them, case and spaces ignored),
-a MIDI note number or a note name as a row name. The Field's kits have 24 keys, MIDI 53 (F3) to 76 (E5); the device's own
-display names them one octave lower (F2 to E4). Factory kits put the choke-group hats on C# and D# (61 closed, 63 open).
-Default roles:
+a MIDI note number, or the Field's name for a key. The Field's kits have 24 keys, MIDI 53 to 76, which its screen names
+{FIELD_KEYS}, one octave lower than a score names the same notes: the lowest key is F2 in a pattern and F3 in a score.
+Factory kits put the choke-group hats on C# and D# (61 closed, 63 open).
+Default roles ("factory kits 5/6" means five of the six kits studied agree; "kit dependent" means a guess, so listen first):
 {kit_roles_table()}
-"choke" only documents which instrument cuts another (the kit does the choking); summarize warns when both hit together.
-Check the result with render_grid (the grid back from the score: X accent, o ghost, r ratchet) and summarize (bars, steps,
-hits per instrument, polyphony peak, seconds, warnings). Keep hits at or below the Field's eight voices.
+"choke" only documents which instrument cuts another (the kit does the choking); a warning says when both hit together.
+Check what compile_drum_pattern returns: grid (drawn back from the score: X accent, o ghost, r ratchet) and summary (bars,
+steps, hits per instrument, polyphony peak, seconds, warnings). Keep hits at or below the Field's eight voices.
 """

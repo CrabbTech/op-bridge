@@ -1,65 +1,71 @@
-"""Preset files: what the bridge writes must be what the Field reads. Uses real files from the disk backup when present."""
+"""Preset files: what the bridge writes must be what the Field reads. Uses the files a real Field wrote when they are present."""
+import glob
 import os
 import struct
 
 import pytest
 
-from op_bridge import presets as P
+from op_bridge import authoring as AU, library as LB, presets as P
+from tests.virtual_field import preset
 
-BACKUP = os.path.expanduser("~/Music/op-bridge/field-backup/2026-09-26-disk")
+BACKUPS = os.path.expanduser("~/Music/op-bridge/field-backup")
+BACKUP = os.path.join(BACKUPS, "2026-09-26-disk")
+needs_backup = pytest.mark.skipif(not os.path.isdir(BACKUP), reason="no files of a real Field on this computer")
 
 
 def _chunks(path):
     data = open(path, "rb").read()
-    out = {}
-    pos = 12
+    out, pos = {}, 12
     while pos + 8 <= len(data):
-        cid = data[pos:pos + 4]; size = struct.unpack(">I", data[pos + 4:pos + 8])[0]
+        cid, size = data[pos:pos + 4], struct.unpack(">I", data[pos + 4:pos + 8])[0]
         out[cid] = data[pos + 8:pos + 8 + size]
         pos += 8 + size + (size & 1)
     return data[8:12], out
 
 
-def test_template_matches_the_fields_container(tmp_path):
-    path = str(tmp_path / "7.aif")
-    P.write_preset(path, P.make_synth_preset(P.silent_template(), "cluster", "opb test", knobs=[0.5, 0.3, 0.6, 0.2], fx="delay", lfo="tremolo"))
-    form, ch = _chunks(path)
-    assert form == b"AIFC"
-    assert ch[b"FVER"] == bytes.fromhex("a2805140")
-    comm = ch[b"COMM"]
-    assert len(comm) == 64 and comm[18:22] == b"sowt" and comm[23:] == b"Signed integer (little-endian) linear PCM"
-    appl = ch[b"APPL"]
-    assert appl.startswith(b'op-1{"adsr":') and appl.rstrip(b" ").endswith(b'"type":"cluster"}\n') and len(appl) % 2 == 0
-    assert any(ch[b"SSND"][8:]), "the sample must not be silent or the Field treats the file as a plain sample"
-    back = P.read_preset(path)
-    assert back.engine == "cluster" and back.name == "opb test" and back.meta["knobs"][:4] == [16384, 9830, 19660, 6553]
+@needs_backup
+def test_a_sound_made_from_the_fields_file_keeps_its_layout(tmp_path):
+    src, out = os.path.join(BACKUP, "synth/user/6.aif"), str(tmp_path / "6.aif")
+    made, _ = AU.compose_synth_preset(P.read_preset(src), "opb volt", knobs=[0.5, 0.1, 0.5, 0.2])
+    P.write_preset(out, made)
+    (f1, c1), (f2, c2) = _chunks(src), _chunks(out)
+    assert f1 == f2 == b"AIFC" and c1[b"COMM"] == c2[b"COMM"] and c1[b"SSND"] == c2[b"SSND"] and list(c1) == list(c2)
+    assert c2[b"APPL"].startswith(b'op-1{"adsr":') and c2[b"APPL"].rstrip(b" ").endswith(b"}\n") and len(c2[b"APPL"]) % 2 == 0
 
 
-@pytest.mark.skipif(not os.path.isdir(BACKUP), reason="no disk backup of the Field on this machine")
-def test_rewriting_a_field_file_keeps_its_layout(tmp_path):
-    src = os.path.join(BACKUP, "synth/user/6.aif")
-    original = P.read_preset(src)
-    out = str(tmp_path / "6.aif")
-    P.write_preset(out, P.make_synth_preset(original, "voltage", "opb volt", knobs=[0.5, 0.1, 0.5, 0.2]))
-    f1, c1 = _chunks(src); f2, c2 = _chunks(out)
-    assert f1 == f2 and c1[b"COMM"] == c2[b"COMM"] and c1[b"SSND"] == c2[b"SSND"]
-    assert P.read_preset(out).engine == "voltage"
+@needs_backup
+def test_every_preset_the_field_wrote_lies_within_the_measured_ranges():
+    """The ranges were measured once, on one Field: a file of it that lies outside would prove them wrong."""
+    seen = 0
+    for path in glob.glob(f"{BACKUPS}/*/synth/**/*.aif", recursive=True):
+        m = P.read_preset(path).meta
+        if "-installed" in path or m["type"] == "sampler":
+            continue
+        seen += 1
+        for values, ranges in ((m["knobs"], P.RANGES["synth"][m["type"]]), (m["fx_params"], P.RANGES["fx"][m["fx_type"]]), (m["lfo_params"], P.RANGES["lfo"][m["lfo_type"]]), (m["adsr"], P.ENVELOPE_RANGES)):
+            assert all(lo <= v <= hi for v, (lo, hi) in zip(values, ranges)), (path, values, ranges)
+    assert seen > 50
 
 
-@pytest.mark.skipif(P.find_field_volume() is None, reason="Field not in disk mode")
-def test_disk_mode_volume_has_the_slots():
-    vol = P.find_field_volume()
-    for kind in ("synth", "drum"):
-        for slot in range(1, 9):
-            assert os.path.exists(P.slot_path(vol, kind, slot))
+@needs_backup
+def test_the_first_part_of_every_file_of_the_field_tells_which_sound_it_is():
+    """What a slot holds is told by the first part of its file, however long the settings of a real preset are."""
+    seen = 0
+    for path in glob.glob(f"{BACKUPS}/*/**/*.aif", recursive=True):
+        data = open(path, "rb").read()
+        whole, kind = P.parse_preset(data), "drum" if "/drum/" in path else "synth"
+        first = P.parse_preset(data[:LB.HEAD["drum" if whole.engine in LB.SAMPLED else kind]], cut=True)
+        assert P.parse_preset(data[:LB.HEAD["synth"]], cut=True).meta == whole.meta == first.meta and LB.head_key(first) == LB.head_key(whole), path
+        seen += 1
+    assert seen > 100
 
 
-@pytest.mark.skipif(not os.path.isdir(BACKUP), reason="no disk backup of the Field on this machine")
-def test_learning_engine_identifiers_from_field_files(tmp_path):
-    cat = str(tmp_path / "engine-catalog.json")
-    r = P.learn_engines(BACKUP, cat)
-    assert r["presets_read"] >= 16
-    assert {"dimension", "digital", "string", "sampler"} <= set(r["synth_engines"])
-    assert {"drum", "dbox"} <= set(r["drum_engines"])
-    ids = P.known_engine_ids(cat)
-    assert "cluster" not in ids["synth"], "cluster has not been seen in a Field-written file yet"
+def test_the_first_part_of_a_file_tells_its_settings_and_a_file_cut_short_is_no_preset():
+    for sound in (preset("fm", "big bottom"), preset("drum", "cherry")):
+        data = P.preset_bytes(sound)
+        assert P.parse_preset(data[:6000], cut=True).meta == P.parse_preset(data).meta == sound.meta
+        with pytest.raises(ValueError, match="cut short"):
+            P.parse_preset(data[:-100])
+    for wrong in (b"", b"RIFF1234WAVE", b"FORM\0\0\0\4AIFF"):
+        with pytest.raises(ValueError):
+            P.parse_preset(wrong)

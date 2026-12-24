@@ -17,7 +17,6 @@ import soundfile as sf
 
 from op_bridge.analysis import harmonic_levels, modulation_rate
 from op_bridge.device import Field
-from op_bridge.player import detect_live_pair
 from op_bridge.session import Config
 
 
@@ -47,12 +46,11 @@ def main() -> None:
         with field.recorder() as rec:
             time.sleep(0.25); field.note_on(a.note, 100); time.sleep(a.hold); field.note_off(a.note); time.sleep(0.5)
         r = rec.stop()
-        pair = detect_live_pair(r.audio)
-        if not pair:
+        if not r.live_pair:
             return f"{label:12s} no live audio"
-        x = r.audio[:, pair[0] - 1: pair[1]].astype(np.float64).mean(axis=1)
+        x = r.mono.astype(np.float64)
         if a.out:
-            sf.write(os.path.join(a.out, label + ".wav"), (x / 32768.0 if np.abs(x).max() > 1.5 else x).astype(np.float32), r.samplerate)
+            sf.write(os.path.join(a.out, label + ".wav"), r.mono, r.samplerate, subtype="FLOAT")
         seg = x[int(0.9 * r.samplerate): len(x) - int(0.6 * r.samplerate)]
         m = modulation_rate(seg, r.samplerate, f0, lo_hz=lo_hz)
         H, _ = harmonic_levels(seg, r.samplerate, f0)

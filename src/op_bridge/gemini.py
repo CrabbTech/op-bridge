@@ -4,36 +4,30 @@ from __future__ import annotations
 import base64
 import datetime
 import json
-import os
 from pathlib import Path
 import sys
+from typing import Any
 import urllib.error
 import urllib.request
 
-MODELS = ("gemini-3.8-flash", "gemini-3.1-pro-preview")
-DEFAULT_MODEL = "gemini-3.1-pro-preview"
-PRICING_URL = "https://ai.google.dev/gemini-api/docs/pricing"
+from op_bridge.hearing import problems
+from op_bridge.keys import read_key
+
+# US dollars per million tokens, in and out, as PRICING_URL had them on PRICING_CHECKED (3.8 flash until the end of 2026: see rates)
+RATES = {"gemini-3.8-flash": (0.75, 3.75), "gemini-3.1-pro-preview": (2.0, 12.0), "gemini-helium": (1.5, 7.5),
+         "gemini-4-hydrogen": (1.5, 7.5), "gemini-4-neon": (3.0, 15.0), "gemini-4-carbon": (4.0, 20.0)}
+MODELS = tuple(RATES)
+DEFAULT_MODEL = "gemini-4-carbon"        # the best of the six on the owner's sounds and kits (docs/listening.md)
+PRICING_URL = "https://aistudio.google.com/docs/pricing"
+PRICING_CHECKED = "2026-12-22"
 MAX_RESPONSE_BYTES = 262144
 
 
 def api_key(home):
-    """Re-read the saved key each time, including after rotation in a live MCP server."""
-    path = Path(home) / "secrets.env"
-    try:
-        lines = path.read_text().splitlines()
-    except FileNotFoundError:
-        lines = []
-    except (OSError, UnicodeError):
-        raise RuntimeError("Cannot read op-bridge secrets.env") from None
-    saved = None
-    for line in lines:
-        key, separator, value = line.strip().partition("=")
-        if separator and key.strip() == "GEMINI_API_KEY":
-            saved = value.strip().strip('"').strip("'")
-    # The file takes precedence over session.load_secrets' possibly stale environment.
-    key = saved if saved is not None else os.environ.get("GEMINI_API_KEY", "")
+    """The saved key, read anew each time."""
+    key = read_key(home, "GEMINI_API_KEY")
     if not key or any(c.isspace() for c in key):
-        raise RuntimeError("Save GEMINI_API_KEY in op-bridge secrets.env or its environment")
+        raise RuntimeError("Save GEMINI_API_KEY in op-bridge secrets.env (scripts/set-secret.sh does it)")
     return key
 
 
@@ -49,11 +43,15 @@ def status(home):
             "note": "No network request made. Explicit backend='gemini' uploads the excerpt to Google and may incur charges."}
 
 
+def rates(model: str, today: datetime.date | None = None) -> tuple[float, float]:
+    """What a model costs now, in US dollars per million tokens in and out: 3.8 flash doubles with the year 2027."""
+    into, out = RATES[model]
+    return (2 * into, 2 * out) if model == "gemini-3.8-flash" and (today or datetime.date.today()) >= datetime.date(2027, 1, 1) else (into, out)
+
+
 def estimate_cost(model, usage, today=None):
     """Published standard-tier rates, not an account bill; no caching or tools are used."""
-    today = today or datetime.date.today()
-    rates = (2.0, 12.0) if model == "gemini-3.1-pro-preview" else (
-        (0.75, 3.75) if today < datetime.date(2027, 1, 1) else (1.5, 7.5))
+    into, out = rates(model, today)
     prompt = usage.get("promptTokenCount")
     output = usage.get("candidatesTokenCount", 0)
     thinking = usage.get("thoughtsTokenCount", 0)
@@ -62,14 +60,16 @@ def estimate_cost(model, usage, today=None):
         return None
     # Include hidden thinking or other output tokens even if their breakdown is absent.
     billable_output = max(output + thinking, total - prompt)
-    return {"usd": round((prompt * rates[0] + billable_output * rates[1]) / 1_000_000, 8),
+    return {"usd": round((prompt * into + billable_output * out) / 1_000_000, 8),
             "input_tokens": prompt, "output_including_thinking_tokens": billable_output,
-            "input_usd_per_million": rates[0], "output_usd_per_million": rates[1],
-            "pricing_checked": "2026-09-29", "pricing_url": PRICING_URL,
+            "input_usd_per_million": into, "output_usd_per_million": out,
+            "pricing_checked": PRICING_CHECKED, "pricing_url": PRICING_URL,
             "note": "Estimate from published standard-tier rates; excludes tax and account-specific credits."}
 
 
-def parse_response(payload, model):
+def parse_response(payload: Any, model: str, schema: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Google's reply as the bridge keeps it. With a schema the text has to be JSON of that shape and comes back parsed as
+    `answer`, in place of `observations`. One that is not stays there as it came, is not mended, and makes the reply unusable."""
     if not isinstance(payload, dict) or not isinstance(payload.get("usageMetadata", {}), dict):
         raise RuntimeError("Google returned an invalid audio response")
     candidates = payload.get("candidates", [])
@@ -84,17 +84,31 @@ def parse_response(payload, model):
     parts = content.get("parts", [])
     if any(not isinstance(p, dict) for p in parts):
         raise RuntimeError("Google returned invalid audio parts")
-    observations = "\n".join(p["text"] for p in parts
-                             if not p.get("thought") and isinstance(p.get("text"), str)).strip()
+    observations = ("" if schema else "\n").join(p["text"] for p in parts            # JSON may be cut anywhere, inside a word too
+                                                 if not p.get("thought") and isinstance(p.get("text"), str)).strip()
     finish = candidate.get("finishReason", "NO_CANDIDATE")
     usable = finish == "STOP" and bool(observations)
+    assessment = ("Fallible audio-model observations; verify consequential musical claims."
+                  if usable else "No complete description. Partial output is not a reliable review; no automatic retry was made.")
+    answer, misfits = _read_answer(observations, schema) if usable and schema else (None, [])
+    if misfits:
+        usable, assessment = False, f"The answer does not have the shape that was asked for: {'; '.join(misfits[:3])}. It is not used; no automatic retry was made."
     usage = payload.get("usageMetadata", {})
     return {"backend": "gemini", "provider": "Google Gemini API", "model_id": model,
-            "model_version": payload.get("modelVersion"), "observations": observations,
+            "model_version": payload.get("modelVersion"), "observations": "" if answer else observations[:20_000],
+            **({"answer": answer} if schema else {}),
             "usable": usable, "finish_reason": finish, "usage": usage,
-            "estimated_cost": estimate_cost(model, usage),
-            "assessment": ("Fallible audio-model observations; verify consequential musical claims."
-                           if usable else "No complete description. Partial output is not a reliable review; no automatic retry was made.")}
+            "estimated_cost": estimate_cost(model, usage), "assessment": assessment}
+
+
+def _read_answer(text: str, schema: dict[str, Any]) -> tuple[Any, list[str]]:
+    """The answer a JSON text holds, None when it does not fit the schema, and what does not fit."""
+    try:
+        answer = json.loads(text)
+    except (ValueError, RecursionError) as error:           # the second for brackets in brackets, ten thousand deep
+        return None, [f"it is not JSON ({error})"]
+    misfits = problems(answer, schema)
+    return None if misfits else answer, misfits
 
 
 class _NoRedirect(urllib.request.HTTPRedirectHandler):
@@ -102,7 +116,11 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-def generate(home, excerpt, question, model, max_tokens, timeout_seconds):
+def generate(home: str, excerpt: str | Path, question: str, model: str, max_tokens: int, timeout_seconds: float,
+             system: str | None = None, schema: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Send an excerpt and a question to a model, once. `system` tells it what it hears and how to go about it, `schema` gives
+    the answer its shape (hearing.py has both for the questions the bridge asks). Their names in the request are those Google's
+    own Python SDK 2.31 uses."""
     if model not in MODELS or type(max_tokens) is not int or not 256 <= max_tokens <= 4096:
         raise ValueError("Unsupported Gemini model or output budget")
     audio = Path(excerpt).read_bytes()
@@ -112,7 +130,9 @@ def generate(home, excerpt, question, model, max_tokens, timeout_seconds):
         {"inlineData": {"mimeType": "audio/wav", "data": base64.b64encode(audio).decode("ascii")}},
         {"text": question}]}],
         "generationConfig": {"maxOutputTokens": max_tokens, "candidateCount": 1,
-                             "thinkingConfig": {"thinkingLevel": "LOW"}}}
+                             "thinkingConfig": {"thinkingLevel": "LOW"},
+                             **({"responseMimeType": "application/json", "responseSchema": schema} if schema else {})},
+        **({"systemInstruction": {"parts": [{"text": system}]}} if system else {})}
     request = urllib.request.Request(
         "https://generativelanguage.googleapis.com/v1beta/models/" + model + ":generateContent",
         data=json.dumps(payload).encode(),
@@ -121,7 +141,7 @@ def generate(home, excerpt, question, model, max_tokens, timeout_seconds):
         with urllib.request.build_opener(_NoRedirect).open(request, timeout=timeout_seconds) as response:
             raw = response.read(MAX_RESPONSE_BYTES + 1)
     except urllib.error.HTTPError as error:
-        hints = {400: "Check key validity and model/request support.",
+        hints = {400: "Check key validity and model/request support" + (", or ask for a simpler answer: Google refuses a schema it finds too complex." if schema else "."),
                  401: "Check the saved API key.", 403: "Check the key's project permissions.",
                  404: "The selected model is unavailable.",
                  429: "Check the project's billing, quota or rate limit."}
@@ -136,15 +156,15 @@ def generate(home, excerpt, question, model, max_tokens, timeout_seconds):
         payload = json.loads(raw)
     except (ValueError, UnicodeError):
         raise RuntimeError("Google returned invalid JSON") from None
-    return parse_response(payload, model)
+    return parse_response(payload, model, schema)
 
 
 def main():
     try:
         request = json.load(sys.stdin)
         result = generate(request["home"], request["audio_path"], request["question"],
-                          request["model"], request["max_tokens"], request["timeout_seconds"])
-        print(json.dumps({"type": "result", **result}, allow_nan=False), flush=True)
+                          request["model"], request["max_tokens"], request["timeout_seconds"], request["system"], request["schema"])
+        print(json.dumps({"type": "result", **result}, allow_nan=False, ensure_ascii=False), flush=True)     # escaped, a long answer would not fit on the line
     except (RuntimeError, ValueError) as error:
         print(json.dumps({"type": "error", "message": str(error)}), flush=True)
     except Exception:
