@@ -1,6 +1,6 @@
 # Tools and capabilities
 
-op-bridge exposes **64 MCP tools**, four resource templates (`opbridge://guide/{topic}`, the same
+op-bridge exposes **58 MCP tools**, four resource templates (`opbridge://guide/{topic}`, the same
 text as `get_guide`, and `opbridge://takes/{id}.json`, `.png` and `.wav`: a take's record, spectrogram
 and audio) and one prompt (`make_a_track`). Every client sees the same surface. The server carries
 its own instructions, so a new session needs no preamble: the model starts with
@@ -14,6 +14,12 @@ with an hour-long cache hint; resource reads carry a five-minute private one.
 
 The authoritative descriptions are the docstrings in [`src/op_bridge/server.py`](../src/op_bridge/server.py);
 this page summarises them.
+
+Many clients send the whole tool list to the model with every request, so its size is kept under a budget
+(77,500 characters, about 19,000 tokens; `tests/test_mcp_protocol.py` fails when the list outgrows it). A
+description says what a tool does, what it takes and what comes back, in 1,200 characters at most. How to use it
+well and what was measured on the way are in the guide the description names. A tool publishes an output schema
+only when the schema names a field of the result; the results themselves are structured either way.
 
 - [What the model can do](#what-the-model-can-do)
 - [Tool reference](#tool-reference)
@@ -153,7 +159,7 @@ before and the model relays `human_steps`.
 
 | Tool | What it does |
 |---|---|
-| `list_takes` / `get_take` | The session's newest takes, auditions included, with their audio length: 30 unless `limit` says otherwise (200 at most), one `kind` only when asked, and `total` counts the rest; the full record (score and analysis) of one. |
+| `list_takes` / `get_take` | The session's newest takes, auditions included, with their audio length: 30 unless `limit` says otherwise (200 at most), one `kind` only when asked, and `total` counts the rest. `kind="seed"` lists what the human played instead. The full record of one take (score and analysis) or seed (everything captured). |
 | `view_spectrogram` | The spectrogram image of a take, audition or seed; `log_frequency=true` draws it from 30 Hz. A sample cut, a backup stem or a main mix, named by its file stem, is drawn when asked for. |
 | `hear_take` | An excerpt of a take's audio as an MCP audio block for clients and models that take audio input: a mono MP3 at 64 kbit/s, about 13 s at most, which is what fits in one answer in Claude (150,000 characters), with a line of text that says which part it is and where to go on. `format="wav"` sends 16-bit WAV with the channels apart, 30 s at most and about 25 times the size; the whole file, up to 100 MB or almost five minutes, is the resource `opbridge://takes/{id}.wav`. |
 | `measure_take` | Band levels, pitch track from E1 up with the vibrato of the longest note, harmonic levels, periodic movement, onsets, for a take, audition, seed, sample cut or backup stem by id. |
@@ -187,7 +193,7 @@ before and the model relays `human_steps`.
 </details>
 
 <details>
-<summary><b>Sequencers, seeds and arrangement</b> (8)</summary>
+<summary><b>Sequencers, seeds and arrangement</b> (6)</summary>
 
 | Tool | What it does |
 |---|---|
@@ -195,7 +201,6 @@ before and the model relays `human_steps`.
 | `run_sequencer` | Device, job. Play chords into the sequencer that is switched on, or only listen to it, and catch the notes it makes as a score. |
 | `score_from_take` | A score of the notes a sequencer made in a take or the human played in a seed: cut, put on a grid, transposed. |
 | `capture_seed` | Device, job. Listen while the human plays: notes, chords, progression, key and tempo guesses, audio. |
-| `list_seeds` / `get_seed` | Seeds in the session; everything captured for one. |
 | `compile_arrangement` | Compile a node graph of sections, parts and automation into one score per part. |
 | `play_arrangement_part` | Device, job, asks when `to_tape`. Play or record one part on its sound, moved by octaves into the range of that sound where it has to be. |
 
@@ -214,12 +219,11 @@ before and the model relays `human_steps`.
 </details>
 
 <details>
-<summary><b>Background jobs</b> (3)</summary>
+<summary><b>Background jobs</b> (2)</summary>
 
 | Tool | What it does |
 |---|---|
-| `job_status` | Status, stage, elapsed and remaining seconds, and when done the result a direct call would have returned. |
-| `list_jobs` | Running and recently finished jobs. |
+| `job_status` | Status, stage, elapsed and remaining seconds, and when done the result a direct call would have returned. Without a `job_id`: the running and recently finished jobs. |
 | `cancel_job` | Stop a job between events; held notes are released, a tape recording is stopped. |
 
 </details>
@@ -240,6 +244,7 @@ and the modules it imports:
 | `effects` | The ten effects: what each does, its knobs, what it is good for. LFOs and where their amount is at rest. The mixer and the master bus: what each control does, where it is heard, and what is not measured. |
 | `sampler` | Both samplers, the resampling loop, units and open questions. |
 | `sequencers` | Composing with the seven sequencers: who does what, recipes, what comes back as notes. |
+| `tape` | Onto the tape, step by step: a part (`record_to_tape`), audio from the Mac (`stream_to_tape`) and words through the vocoder (`speak_through_vocoder`), with what their replies mean and what was measured. |
 | `listening` | What tells how the Field sounds, the surest first, and what a listening model's words are worth. |
 | `device` | [`docs/device.md`](device.md), the device brief with what was verified on the real Field (a copy ships inside the package, so an installed wheel serves it too). Without `section` it returns the contents, with `section=n` that section. |
 | `manual`, `midi` | TE's user guide (contents first, then `section=page`) and MIDI tables, if you added local copies ([docs/reference](reference/README.md)). |

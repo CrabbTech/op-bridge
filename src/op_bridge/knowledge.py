@@ -106,7 +106,8 @@ recorded one after another line up within a millisecond *. A take is added to on
 the bridge listens first and records nothing over an earlier take unless layer=true asks for it. (With USB
 audio in stereo it cannot see that: then it records, and says so.) It listens to the first four seconds of the part.
 Before firmware 1.7.6, or when the Field sends no clock, the human also arms the recording (shift +
-record); the first incoming note then starts it *.
+record); the first incoming note then starts it *. get_guide("tape") has every step of this, of audio from the Mac and of
+words through the vocoder, and what their replies mean.
 A song that exists as audio goes on through the USB input, in stereo (stream_to_tape): up to four stems of one length that
 together are the mix, one call each with the same bar, from 2 on, at the song's tempo, T1 to T4 pressed in between *. Ask
 the human at the beginning for all their hands have to do: a new tape, the input on (human_steps input_to_tape), then the tracks.
@@ -128,7 +129,7 @@ them or detect_mode guesses by ear. Name the sound you need (kind and slot in pl
 play_drums) rather than assuming the mode.
 
 Effects, ten of them with named knobs: get_guide("effects"). Choosing sounds: get_guide("sounds"). Building a piece from
-sections and parts: get_guide("arrangement"). Drums: get_guide("drums"). Sampler and sequencers have their
+sections and parts: get_guide("arrangement"). Drums: get_guide("drums"). Sampler, sequencers and tape have their
 own topics too.
 
 Device limits measured: about 8 ms latency, velocity gives about 20 dB of range, eight voices with
@@ -218,12 +219,73 @@ the part's track (human_steps select_track) and call play_arrangement_part with 
 part's sound, winds the tape and records it from `bar`, the same bar for every part. on_tape says whether it is there. Keep clips in beats relative to their section; reuse with {"as": "A"}; loop short clips.
 """
 
+TAPE_GUIDE = """Onto the tape: a part, audio from the Mac, words through the vocoder. What each tool does step by step, and what
+its reply means.
+
+A PART: record_to_tape(score, kind, slot, bar)
+All the human does is select the track; get_status shows which one is selected. The bridge sets the Field to the score's
+tempo, winds the tape to `bar`, listens whether the track is free where the part begins, starts the recording, plays the score
+in time with the tape, stops, and plays the first seconds back. Parts recorded one after another line up within a millisecond.
+- on_tape says whether the part is there; found is null when the tape does not tell.
+- A take is added to one that is already there and does not replace it. So nothing is recorded over an earlier take unless
+  layer=true asks for it: have the human take the old one off first (human_steps tape_undo or tape_edit).
+- With USB audio in stereo neither the track nor an earlier take on it can be seen: the part is recorded all the same, and
+  track_not_seen says so (human_steps usb_audio_mode gives the bridge all ten channels).
+- All of this takes firmware 1.7.6 and the Field's clock. Without them armed_by_hand says why, and the human has to select the
+  track and arm the recording before each call (a client that shows forms asks for it, otherwise relay human_steps
+  arm_recording): the first note then starts the recording where the tape stands, and no tempo change is sent, which would
+  cancel the arm.
+- play_drums, play_arrangement_part and speak_through_vocoder put their part on the tape the same way with to_tape=true, and a
+  sequencer that is on is caught as in run_sequencer.
+
+AUDIO FROM THE MAC: stream_to_tape(wav_path or text, bar)
+A WAV (a finished song or one of its stems, any vocal, a rendered voice, a sample) or text the Mac speaks goes into the Field's
+USB input while the tape records: dry, with no vocoder, and in stereo when the file is. No notes are played.
+- The input is the human's: source usb audio, and the input key pressed while the Field is in tape mode (human_steps
+  input_to_tape; a client that shows forms asks for it inside the call). An input switched on from the input screen or from
+  synth mode feeds only the vocoder and the sampler. probe_usb_input tells whether the Field hears the Mac.
+- start="record", the default: the bridge first sends a quiet chirp through the input and records nothing when it is not
+  heard. Then it winds the tape, records on the selected track like record_to_tape, sends the audio so much earlier that its
+  first sample is on the tape at `bar`, and stops. On bar 1, where the tape only begins to run, the audio lands 0.3 s after the
+  bar: starts_on_tape_at_s says where. on_tape says whether it is there. That takes firmware 1.7.6 and the Field's clock.
+- start="now", and every start without that firmware or clock: the human starts the recording (record held, play pressed)
+  right before the call, and the audio streams at once.
+- start="play" rehearses it against what is on the tape: the bridge sends tape play, waits count_in_beats at `tempo`
+  (default: the Field's) and streams.
+- A song goes on as up to four stems of one length that together are the mix: set the song's tempo (set_tempo), then one call
+  for each stem with the same bar, from bar 2 on, and the human presses T1 to T4 between the calls. The stems then lie within a
+  millisecond of each other. Ask the human at the beginning for all their hands have to do: a new tape, the input on, then
+  the tracks.
+- The USB return is kept as a take with the level heard and, for what streams at once, the lag between sent and heard audio,
+  about 200 ms. speech_intelligibility on it gives STOI for spoken material; 0.94 was measured.
+- Another dry route: author_sampler_preset from the WAV (6 s at most), loaded into a slot and played onto the tape.
+
+WORDS THROUGH THE VOCODER: speak_through_vocoder(text or lines, chords)
+The Mac synthesises the words offline and streams them into the Field's USB input as the modulator, while the bridge holds
+carrier chords over MIDI and records the result. The human first loads a vocoder preset, sets the input source to usb audio and
+switches the input on (human_steps vocoder_setup).
+- A recipe measured on the owner's Field: input at middle gain; waveform 0, formant 64, bands 120, mix 0 (mix only blends in
+  the dry voice); a carrier of three or four notes with a low note around Bb2 to F3, velocity about 90.
+- With hold_chords a repeated chord is held rather than struck again, and the last chord holds to the end.
+- The result carries an STOI intelligibility score: 0.75 is clear, below 0.5 is mush. speech_intelligibility scores a take
+  again, also against another speech file, and is the measure that ranks vocoder settings reliably.
+- on_beat_error_ms is how late the words arrived against their beats once the latency from the Mac to the Field was taken
+  off: input_latency_ms, measured as 100 ms through the vocoder and 200 ms on the dry input path.
+- list_voices names the Mac's voices. A piece needs no vocal: the overview lists the other routes for one.
+"""
+
+
 SOUNDS_GUIDE = """Sounds: which there are, what each is good for, how to choose, and how to make one.
 
 1. Start every song with soundcheck(): it reads off the Field what the slots hold now, every knob as it stands, because the human
-   loads other sounds and turns knobs. That takes ten seconds for all sixteen. Only a sound that nobody has listened to is played,
-   which takes half a minute each. Name the slots when you need only some: soundcheck(["synth 3", "drum 2"]). play=false only reads
-   them: for a look at what is loaded, or while the human loads eight presets after another for the library.
+   loads other sounds and turns knobs. That takes ten seconds for all sixteen, in which the Field is silent and shows its connect
+   screen. Sounds the library does not have come into it. Only a sound that nobody has listened to is played, which takes half a
+   minute each: a synth sound for 20 s, a kit's 24 keys. The Mac measures what it can do, and when a Google key is saved Gemini
+   says what it resembles and is good for, and which drum each key is (one to two cents a sound, ten at most). All of it stays
+   with the sound, and the recording can be heard and looked at under its id. It needs the tape to stand and no sequencer to run;
+   the sound that was selected is selected again afterwards. Name the slots when you need only some:
+   soundcheck(["synth 3", "drum 2"]). play=false only reads them: for a look at what is loaded, or while the human loads eight
+   presets after another for the library.
 2. You are not limited to the sixteen. sounds() lists the library in one line each, sounds(find="warm bass") describes what
    fits, sounds("mystic") says everything about one, and load_sounds({"synth 3": "mystic", "drum 2": "vinyl"}) puts them into
    slots, in about ten seconds and without the human. Do it once, before the first take: it silences the Field. What a slot held
@@ -247,6 +309,9 @@ SOUNDS_GUIDE = """Sounds: which there are, what each is good for, how to choose,
    - let the Field roll the dice: sound_search("synth 5", "a round bass for slow dub", "dub bass"). Gemini listens to the rolls and the
      best go into the library; the slot gets its own sound back. The engine stays, so start from a slot whose engine can do it.
    - another engine, effect or LFO: author_synth_preset("dub bass", engine="dsynth", slot="synth 3", fx="mother", knobs=[...]).
+     Where a loaded sound already has the engine and the effect, the first way is quicker. Its voice.play_mode (poly, mono,
+     legato, unison) is written with the values read off the Field's presets, and none has been heard yet. A name is written as
+     the Field writes names: lowercase letters, digits, space, '-' and '#', 12 characters; name_truncated says when it was changed.
    - your own audio: author_sampler_preset (get_guide("sampler")).
    When the human has shaped a sound at the device, offer keep_sound: until then it lives in its slot only.
 6. What the human says about a sound goes in with describe_sound("synth 3", words), as they said it. It stays with the sound. A slot
@@ -328,13 +393,19 @@ thing, record again, and let them compare.
 ANY OTHER QUESTION: listen_to_take(id, question="...")
 A take, audition, seed, sample cut or backup stem by its id, or the path of a WAV (under OP_BRIDGE_HOME only when the server is
 confined; get_status says). 1 to 30 seconds, one concrete question. Name no instruments it could tick off: that made models
-invent them. A job by default: poll job_status. The model hears 16 kHz mono, so nothing about stereo or treble above 8 kHz;
-channels picks others than the first pair.
+invent them. A job by default: poll job_status, and cancel_job stops the model. The model hears 16 kHz mono, so nothing about
+stereo or treble above 8 kHz; channels (1-based) picks others than the first pair, which on a 10-channel recording is the
+Field's main mix. It plays, records and changes nothing and does not touch the Field. It saves the excerpt and a review with the
+source's timestamps, measured levels and the model's observations, which can be wrong: it cannot verify exact chords, notes,
+BPM or whether something is good, so compare stems and variants and put what it says beside the measurements. A request is
+never sent twice by itself. max_tokens is 256 locally and 2048 for Gemini when not given (4096 with intent), thinking
+included, and 4096 at most.
 
 GOOGLE (backend="gemini", and soundcheck)
 Sends the recording and the question to Google with the human's own key; usually one to two cents, ten at most. listen_to_take
 only with recordings the human wants to share; a soundcheck holds nothing but test notes. get_status says under listeners whether a key is saved, without asking Google. usable=false marks an answer that was
-blocked or cut off; estimated_cost is from published prices, not a bill. A cancelled request may still be billed.
+blocked or cut off; a review also has the usage, and estimated_cost is from published prices, not a bill. Cancelling closes the
+connection on this side, and Google may still bill a request it has received. get_status lists the Gemini models under listeners.
 
 LOCAL (backend="local", the default of listen_to_take)
 Qwen2-Audio on this Mac, offline and free, when it is installed (python3 adapters/qwen_audio/setup.py: Apple Silicon, 6.6 GB). It
@@ -368,7 +439,7 @@ def guide(topic: str = "overview") -> str:
         return _read(p) if os.path.exists(p) else MANUAL_MISSING
     if topic == "device":
         return device_brief() or DEVICE_BRIEF_MISSING
-    return {"quickstart": QUICKSTART, "listening": LISTENING_GUIDE, "score": SCORE_GUIDE, "sampler": SAMPLER, "sequencers": SEQUENCER_GUIDE, "sounds": SOUNDS_GUIDE}[topic]
+    return {"quickstart": QUICKSTART, "listening": LISTENING_GUIDE, "score": SCORE_GUIDE, "sampler": SAMPLER, "sequencers": SEQUENCER_GUIDE, "sounds": SOUNDS_GUIDE, "tape": TAPE_GUIDE}[topic]
 
 
 def device_brief() -> str | None:

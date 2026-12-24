@@ -93,7 +93,7 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
     async with Client(srv._server) as c:
         res = await c.list_tools()
         tools = {t.name: t for t in res.tools}
-        assert len(tools) == 61 and "hear_take" in tools
+        assert len(tools) == 58 and "hear_take" in tools
         assert res.ttl_ms == 3_600_000 and res.cache_scope == "public", "the tool list never changes while the server runs"
         assert all(t.title for t in res.tools) and tools["record_to_tape"].title == "Record to tape"
         play = tools["play"].input_schema
@@ -105,7 +105,7 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
         assert set(tools["human_steps"].input_schema["properties"]["topic"]["enum"]) == set(srv.HUMAN_STEPS)
         assert {"play", "stop", "loop_in", "next_bar"} <= set(tools["tape"].input_schema["properties"]["action"]["enum"])
         assert tools["set_effect"].input_schema["properties"]["knobs"]["additionalProperties"]["type"] == "number", "the fazer takes a rate in Hz"
-        assert tools["play"].output_schema["type"] == "object"
+        assert not [t.name for t in res.tools if t.output_schema], "a schema that names no field of the result says nothing, and is left out"
         assert '"title"' not in json.dumps([(t.input_schema, t.output_schema) for t in res.tools]), "titles generated from parameter names are left out"
         a = {n: t.annotations for n, t in tools.items()}
         assert a["get_status"].read_only_hint is True and a["play"].destructive_hint is False
@@ -114,6 +114,83 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
         assert a["sound_search"].open_world_hint and a["soundcheck"].open_world_hint and a["listen_to_take"].open_world_hint and not a["play"].open_world_hint
         assert a["sounds"].read_only_hint and not a["sounds"].open_world_hint and not a["describe_sound"].read_only_hint
         assert [p.name for p in (await c.list_prompts()).prompts] == ["make_a_track"]
+
+
+# Many clients send the whole tool list to the model with every request, so its size is paid for in every conversation.
+# The count is the one a client can make: each tool as it comes over the wire, as JSON. When this fails, the list has grown:
+# move how-to and history from a description into the guide it names, or raise the budget on purpose.
+TOOL_LIST_BUDGET = 77_500       # characters; about 4 to a token
+DESCRIPTION_LIMIT = 1_200       # of one tool: what it does, what it takes and what comes back. The rest is a guide's
+
+
+def _size(tool) -> int:
+    return len(json.dumps(tool.model_dump(by_alias=True, exclude_none=True)))
+
+
+@pytest.mark.anyio
+async def test_the_tool_list_stays_within_its_budget(home):
+    async with Client(srv._server) as c:
+        tools = (await c.list_tools()).tools
+    sizes = sorted(((_size(t), t.name) for t in tools), reverse=True)
+    total = sum(n for n, _ in sizes)
+    assert total <= TOOL_LIST_BUDGET, f"the tool list takes {total:,} characters, over its budget of {TOOL_LIST_BUDGET:,}; the largest: {sizes[:8]}"
+    long = {t.name: len(t.description) for t in tools if len(t.description) > DESCRIPTION_LIMIT}
+    assert not long, f"longer than {DESCRIPTION_LIMIT:,} characters, so part of it belongs in a guide: {long}"
+
+
+def test_an_output_schema_stays_only_when_it_names_a_field():
+    assert srv._names_no_field(None) and srv._names_no_field({"type": "object", "additionalProperties": True})
+    assert srv._names_no_field({"type": "object", "properties": {"result": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, "required": ["result"]})
+    assert not srv._names_no_field({"type": "object", "properties": {"takes": {"type": "array"}, "total": {"type": "integer"}}})
+    assert not srv._names_no_field({"type": "object", "properties": {"result": {"type": "object", "properties": {"id": {"type": "string"}}}}})
+
+
+@pytest.mark.anyio
+async def test_a_tool_without_a_published_schema_still_answers_with_structured_content(home):
+    async with Client(srv._server) as c:
+        assert _data(await c.call_tool("list_sessions", {})) == {"result": []}
+        assert _data(await c.call_tool("get_status", {}))["mode"] == "freeform"
+        assert isinstance(_data(await c.call_tool("job_status", {}))["jobs"], list)
+
+
+# What left a description went into the guide that the description names. Each row: the tool, that guide, and words of what moved.
+MOVED = [("record_to_tape", "tape", ["armed_by_hand", "track_not_seen", "found is null", "cancel the arm", "within a millisecond"]),
+         ("stream_to_tape", "tape", ["starts_on_tape_at_s", "quiet chirp", "T1 to T4", "about 200 ms", "0.94", "feeds only the vocoder and the sampler"]),
+         ("speak_through_vocoder", "tape", ["formant 64", "bands 120", "Bb2 to F3", "input_latency_ms", "100 ms through the vocoder"]),
+         ("listen_to_take", "listening", ["usable=false", "estimated_cost", "may still bill", "never sent twice", "thinking", "listeners"]),
+         ("soundcheck", "sounds", ["connect", "20 s", "24 keys", "ten at most", "selected again afterwards"]),
+         ("author_synth_preset", "sounds", ["play_mode", "none has been heard", "'-' and '#'", "the first way is quicker"]),
+         ("run_sequencer", "sequencers", ["one and the same note", "never stored", "strength and length", "play and record_to_tape catch them"])]
+
+
+@pytest.mark.anyio
+async def test_what_left_a_description_is_in_the_guide_it_names(home):
+    async with Client(srv._server) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        for name, topic, words in MOVED:
+            assert f'get_guide("{topic}")' in tools[name].description, name
+            guide = " ".join(_text(await c.call_tool("get_guide", {"topic": topic})).split())       # a guide's lines break anywhere
+            assert not [w for w in words if w not in guide], (name, topic)
+
+
+@pytest.mark.anyio
+async def test_no_text_the_model_reads_names_a_tool_or_a_guide_that_is_not_there(home):
+    """A tool that was merged into another must not be left behind in a description, a guide, the instructions or an error's hint."""
+    import inspect
+    import re
+    from typing import get_args
+    from op_bridge import knowledge
+    topics = set(get_args(srv.GuideTopic))
+    async with Client(srv._server) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+    guides = {t: knowledge.guide(t) for t in topics - {"manual", "midi"}}      # those two are Teenage Engineering's
+    read = {**{f"description of {n}": t.description + json.dumps(t.input_schema) for n, t in tools.items()},
+            **{f"guide {t}": text for t, text in guides.items()}, "instructions": srv.INSTRUCTIONS, "human_steps": json.dumps(srv.HUMAN_STEPS),
+            "server.py": inspect.getsource(srv)}
+    for where, text in read.items():
+        assert not [w for w in ("list_seeds", "get_seed", "list_jobs") if re.search(rf"\b{w}\b", text)], where
+        assert set(re.findall(r'get_guide\("([a-z_]+)"', text)) <= topics, where
+    assert set(guides) == topics - {"manual", "midi"} and all(len(g) > 200 for g in guides.values())
 
 
 @pytest.mark.anyio
@@ -187,7 +264,8 @@ async def test_take_resources_and_the_audio_block(home):
         listed = _data(await c.call_tool("list_takes", {}))
         assert listed == {"takes": [{"id": "take-proto", "kind": "take", "seconds": 2.0, "notes_heard": 1, "peak_db": -8.0, "tape_track": None}], "total": 1}
         assert _data(await c.call_tool("list_takes", {"kind": "tape", "limit": 5})) == {"takes": [], "total": 0}
-        for wrong in ({"kind": "seed"}, {"limit": 0}, {"limit": 201}):
+        assert _data(await c.call_tool("list_takes", {"kind": "seed"})) == {"takes": [], "total": 0}, "the seeds are a kind of their own, from their own folder"
+        for wrong in ({"kind": "seeds"}, {"limit": 0}, {"limit": 201}):
             assert (await c.call_tool("list_takes", wrong)).is_error, wrong
         assert _data(await c.call_tool("get_status", {}))["takes"] == ["take-proto"]
 

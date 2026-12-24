@@ -47,7 +47,7 @@ async def test_tools_and_readonly_calls(home):
             names = {t.name for t in tools.tools}
             for expected in ("get_status", "get_guide", "play", "record_to_tape", "author_synth_preset", "load_sounds", "keep_sound", "capture_seed", "set_constraints", "backup_tape",
                              "author_sampler_preset", "sample_from_take", "run_sequencer", "score_from_take", "list_sequencers",
-                             "job_status", "list_jobs", "cancel_job", "measure_take", "speech_intelligibility", "sounds", "describe_sound", "soundcheck"):
+                             "job_status", "cancel_job", "measure_take", "speech_intelligibility", "sounds", "describe_sound", "soundcheck"):
                 assert expected in names, expected
             st = await s.call_tool("get_status", {})
             data = st.structured_content or json.loads(_text(st))
@@ -167,5 +167,5 @@ async def test_job_round_trip_over_stdio(field_home):
                 await asyncio.sleep(0.5)
             assert sd["status"] == "done", sd
             assert sd["result"]["take_id"] and sd["result"]["analysis"]["notes_heard"] >= 1
-            listed = await s.call_tool("list_jobs", {})
+            listed = await s.call_tool("job_status", {})
             assert data["job_id"] in _text(listed)
