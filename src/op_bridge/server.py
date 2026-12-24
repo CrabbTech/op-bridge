@@ -10,6 +10,7 @@ import contextlib
 import functools
 import importlib.metadata
 import json
+import logging
 import math
 import os
 import select
@@ -20,6 +21,7 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Annotated, Any, Literal
+from urllib.parse import urlsplit
 
 import numpy as np
 from mcp import MCPError
@@ -3114,14 +3116,15 @@ def make_a_track(brief: str = "a short piece") -> str:
 
 
 def run(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, path_secret: str | None = None, public: bool = False,
-        confine: bool | None = None) -> None:
+        confine: bool | None = None, public_url: str | None = None, allow_origins: tuple[str, ...] | list[str] = ()) -> None:
     """Serve. `confine` limits the tools that take a file path to OP_BRIDGE_HOME; None means on over HTTP, where whoever
     has the URL is a client (a tunnel, a forwarded port, another program on this computer), and off over stdio, where the
-    only client is the program that started the server."""
+    only client is the program that started the server. `public_url` is the address a tunnel gives the server: the Host
+    and Origin checks stay on and let through that address, this computer's own, and the Origins in `allow_origins`."""
     global CONFINED
     CONFINED = transport != "stdio" if confine is None else bool(confine)
     try:
-        _serve(transport, host, port, path_secret, public)
+        _serve(transport, host, port, path_secret, public, public_url, allow_origins)
     finally:
         _leave()
 
@@ -3181,17 +3184,76 @@ def _end_with_the_client(line: int) -> None:
     os._exit(1)
 
 
-def _serve(transport: str, host: str, port: int, path_secret: str | None, public: bool) -> None:
+LOCAL_HOSTS = ["127.0.0.1:*", "localhost:*", "[::1]:*"]                             # the Host and Origin of a client on this computer, as the SDK
+LOCAL_ORIGINS = ["http://127.0.0.1:*", "http://localhost:*", "http://[::1]:*"]      # lets them through by itself for a server only it reaches
+KNOWN_ORIGINS = ["https://claude.ai", "https://claude.com", "https://chatgpt.com"]  # the web clients the setup names, should their requests say where they are from
+_turned_away = logging.getLogger("op_bridge.refused")
+
+
+def public_address(url: str) -> str:
+    """An address as a Host or Origin header names it, scheme://host with the port only when it is not the scheme's own, in
+    lower case: of --public-url, the address a tunnel gives the server, or of an --allow-origin. A ValueError says what is wrong."""
+    try:
+        u = urlsplit(url.strip() if "://" in url else "https://" + url.strip())
+        port = u.port
+    except ValueError as e:
+        raise ValueError(f"{url!r} is not an address: {e}") from e
+    if u.scheme not in ("http", "https") or not u.hostname or "*" in u.hostname or u.username or u.password or u.path.strip("/") or u.query or u.fragment:
+        raise ValueError(f"{url!r} is not an address like https://field.example.com: the scheme, the host and at most a port, without a path")
+    host = f"[{u.hostname}]" if ":" in u.hostname else u.hostname
+    return f"{u.scheme}://{host}" + (f":{port}" if port and port != {"http": 80, "https": 443}[u.scheme] else "")
+
+
+def checks_for(public_url: str, allow_origins: tuple[str, ...] | list[str] = ()) -> Any:
+    """The SDK's Host and Origin checks for a server behind a tunnel: a request must be for the tunnel's host or this computer's
+    own, and one that names an Origin must come from the tunnel's address, a known web client, one of `allow_origins` or this
+    computer. A request without an Origin, which is what a client that is no web page sends, passes on its Host alone."""
+    from mcp.server.transport_security import TransportSecuritySettings
+    address = public_address(public_url)
+    scheme, _, host = address.partition("://")
+    hosts = [host] if host.rpartition(":")[2].isdigit() else [host, f"{host}:{443 if scheme == 'https' else 80}"]
+    origins = dict.fromkeys([address, *KNOWN_ORIGINS, *(public_address(o) for o in allow_origins), *LOCAL_ORIGINS])
+    return TransportSecuritySettings(enable_dns_rebinding_protection=True, allowed_hosts=hosts + LOCAL_HOSTS, allowed_origins=list(origins))
+
+
+def _listed(value: str, allowed: list[str]) -> bool:
+    """Whether the SDK finds a Host or an Origin in its list: as it stands there, or with any port where the entry ends in :*."""
+    return value in allowed or any(a.endswith(":*") and value.startswith(a[:-1]) for a in allowed)
+
+
+def _naming_refusals(app: Any, sec: Any) -> Any:
+    """The app, which also says whom the SDK's checks have refused, and how to let them in: the answer alone, 421 or 403, reaches
+    only the client, and whoever runs the server must know the Origin by name to allow it. The path, which holds the secret, is not logged."""
+    async def named(scope: dict[str, Any], receive: Any, send: Any) -> None:
+        async def watched(message: dict[str, Any]) -> None:
+            if message["type"] == "http.response.start" and message["status"] in (403, 421):
+                said = {k.decode("latin-1").lower(): v.decode("latin-1")[:200] for k, v in scope.get("headers", [])}
+                host, origin = said.get("host", ""), said.get("origin")
+                if message["status"] == 421 and not _listed(host, sec.allowed_hosts):
+                    _turned_away.warning("Refused a request for Host %r: --public-url names %s. Start the server with the address the tunnel shows.", host, sec.allowed_hosts[0])
+                elif message["status"] == 403 and origin and not _listed(origin, sec.allowed_origins):
+                    _turned_away.warning("Refused a request from Origin %r.%s", origin,
+                                     f" If that is a client of yours, start the server again with --allow-origin {origin}" if "://" in origin else "")
+            await send(message)
+        await app(scope, receive, watched if scope["type"] == "http" else send)
+    return named
+
+
+def _serve(transport: str, host: str, port: int, path_secret: str | None, public: bool, public_url: str | None = None,
+           allow_origins: tuple[str, ...] | list[str] = ()) -> None:
     if transport == "stdio":
         _server.run(transport="stdio")
         return
     from mcp.server.transport_security import TransportSecuritySettings
     path = f"/{path_secret}/mcp" if path_secret else "/mcp"
-    # Behind a tunnel the Host header is the tunnel's, so the DNS-rebinding check must be off. Locally, None lets the SDK
-    # allow the loopback hosts; settings with the check on and no allowed_hosts would refuse every request with 421.
-    sec = TransportSecuritySettings(enable_dns_rebinding_protection=False) if public else None
+    # Behind a tunnel the Host header is the tunnel's. With public_url the SDK's checks stay on and know that host; with public
+    # alone, the fallback, the DNS-rebinding check is off and any Host and Origin pass. Locally, None lets the SDK allow the
+    # loopback hosts; settings with the check on and no allowed_hosts would refuse every request with 421.
+    sec = TransportSecuritySettings(enable_dns_rebinding_protection=False) if public else checks_for(public_url, allow_origins) if public_url else None
     import uvicorn
     app = _server.streamable_http_app(host=host, streamable_http_path=path, transport_security=sec)
+    if public_url and not public:
+        app = _naming_refusals(app, sec)
     # as the SDK serves it, except that a call that is still at work when the server is told to end gets one second, and not all it wants
     # and that no line is logged for each request when the URL holds the secret: the secret is the only key, and a log is read by others
     uvicorn.run(app, host=host, port=port, log_level=_server.settings.log_level.lower(), timeout_graceful_shutdown=1, access_log=not path_secret)

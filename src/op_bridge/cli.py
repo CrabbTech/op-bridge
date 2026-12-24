@@ -34,7 +34,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--host", default="127.0.0.1", help="address to listen on; any other than this computer's own (127.0.0.1, localhost, ::1) needs --path-secret")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--path-secret", default=None, help="random path segment so the URL itself is the secret; 'auto' generates one")
-    s.add_argument("--public", action="store_true", help="accept any Host header (needed behind a tunnel such as cloudflared or ngrok)")
+    s.add_argument("--public-url", default=None, metavar="URL",
+                   help="the address a tunnel such as cloudflared or ngrok gives the server, like https://field.example.com: only requests for that host, or "
+                        "for this computer's own, are answered, and of those that name an Origin only the ones from that address, claude.ai, claude.com, "
+                        "chatgpt.com, this computer and --allow-origin")
+    s.add_argument("--allow-origin", action="append", default=[], metavar="ORIGIN",
+                   help="with --public-url, one more Origin to answer, like https://app.example.com (the server names each Origin it refuses); may be given more than once")
+    s.add_argument("--public", action="store_true", help="accept any Host and Origin header behind a tunnel; the fallback where --public-url cannot be used")
     s.add_argument("--confine-paths", action=argparse.BooleanOptionalAction, default=None,
                    help="let the tools that take a file path (author_sampler_preset, sample_from_take, listen_to_take, stream_to_tape, "
                         "speech_intelligibility) read only files under OP_BRIDGE_HOME, never any WAV on this computer; on by default with --http, off over stdio")
@@ -50,11 +56,22 @@ def main(argv: list[str] | None = None) -> int:
 
     a = ap.parse_args(argv)
     if a.cmd == "serve":
-        from .server import end_well, run
+        from .server import end_well, public_address, run
         secret = secrets.token_urlsafe(18) if a.path_secret == "auto" else a.path_secret
-        exposed = a.http and (a.public or a.host not in LOOPBACK)          # reachable from beyond this computer
+        if a.public_url and a.public:
+            ap.error("--public-url checks the Host and Origin headers and --public turns the checks off: use one of them")
+        if a.allow_origin and not a.public_url:
+            ap.error("--allow-origin adds to what --public-url lets through, and needs it")
+        if a.public_url and not a.http:
+            ap.error("--public-url is for a server that a tunnel reaches, and needs --http")
+        try:
+            address = a.public_url and public_address(a.public_url)
+            origins = [public_address(o) for o in a.allow_origin]
+        except ValueError as e:
+            ap.error(str(e))
+        exposed = a.http and (a.public or bool(address) or a.host not in LOOPBACK)          # reachable from beyond this computer
         if exposed and not secret:
-            ap.error(f"{'--public' if a.public else '--host ' + a.host} needs --path-secret (use 'auto'): without it anyone who finds the "
+            ap.error(f"{'--public' if a.public else '--public-url' if address else '--host ' + a.host} needs --path-secret (use 'auto'): without it anyone who finds the "
                      "URL, through the tunnel or on the network, can drive the Field")
         if exposed and len(secret) < MIN_SECRET:
             ap.error(f"--path-secret is the only key to a server others can reach: use 'auto', or {MIN_SECRET} characters or more that nobody could guess")
@@ -62,8 +79,11 @@ def main(argv: list[str] | None = None) -> int:
         if a.http:
             url = f"http://{a.host}:{a.port}/{secret + '/' if secret else ''}mcp"
             print(f"op-bridge MCP server on {url}" + (" (file paths confined to OP_BRIDGE_HOME)" if confined else ""), file=sys.stderr)
+            if address:
+                print(f"the connector URL is {address}/{secret}/mcp; requests for any other host than {address.partition('://')[2]} or this computer are refused", file=sys.stderr)
         end_well(stdio=not a.http)
-        run("streamable-http" if a.http else "stdio", a.host, a.port, secret, a.public, confine=a.confine_paths)
+        behind = {"public_url": address, "allow_origins": origins} if address else {}
+        run("streamable-http" if a.http else "stdio", a.host, a.port, secret, a.public, confine=a.confine_paths, **behind)
         return 0
     try:
         cfg = Config.load(repair=a.cmd == "mode" or a.cmd == "constraints" and a.action == "clear")

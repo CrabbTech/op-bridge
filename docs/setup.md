@@ -108,19 +108,19 @@ versions that have `codex mcp`). Any other stdio MCP client takes the same comma
 
 ### claude.ai and ChatGPT (remote connector)
 
-Both need a public HTTPS URL. Run the server over Streamable HTTP with a secret path, then expose it
-with a tunnel:
-
-```bash
-uv run op-bridge serve --http --port 8765 --path-secret auto --public
-```
+Both need a public HTTPS URL. Start a tunnel, then run the server over Streamable HTTP with a secret
+path and the address the tunnel printed:
 
 ```bash
 cloudflared tunnel --url http://localhost:8765
 ```
 
-The server prints its local URL, for example `http://127.0.0.1:8765/<secret>/mcp`; the connector
-URL is the tunnel host plus the same path. In claude.ai: Settings > Connectors > Add custom
+```bash
+uv run op-bridge serve --http --port 8765 --path-secret auto --public-url https://YOUR-TUNNEL-HOST
+```
+
+The server prints its local URL, for example `http://127.0.0.1:8765/<secret>/mcp`, and the connector
+URL, which is the tunnel's address plus the same path. In claude.ai: Settings > Connectors > Add custom
 connector, paste the URL, no OAuth. In ChatGPT: Settings > Connectors > Advanced > Developer mode,
 add the URL.
 
@@ -134,9 +134,21 @@ backups, where over stdio they read any WAV on the Mac. `--no-confine-paths` lif
 and `--confine-paths` applies it to a stdio server; `get_status` reports which applies as
 `file_access`.
 
-`--public` makes the server accept any Host header (it turns off the MCP SDK's DNS-rebinding
-protection), which a tunnel such as cloudflared or ngrok needs; leave it off for local use.
-A server that others can reach, with `--public` or with a `--host` other than `127.0.0.1`,
+`--public-url` keeps the MCP SDK's Host and Origin checks on behind the tunnel. The server answers
+only requests whose Host header is the tunnel's host or this computer's own (`127.0.0.1`,
+`localhost`, `::1`); any other gets 421. A request without an Origin header, which is what a client
+that is no web page sends, passes on its Host alone. One that names an Origin must come from the
+tunnel's address, `https://claude.ai`, `https://claude.com`, `https://chatgpt.com` or this computer;
+any other gets 403, and the server prints the refused Origin with the flag that lets it in,
+`--allow-origin https://that-origin` (may be given more than once). A quick tunnel gets a new host
+each time it starts, so start the server again with the new address.
+
+`--public`, instead of `--public-url`, makes the server accept any Host and Origin header (it turns
+off the SDK's DNS-rebinding protection). It is the fallback for a tunnel whose address is not known
+when the server starts; leave both off for local use. A `--host` other than this computer's own,
+without `--public-url`, is not checked either: give `--public-url http://THAT-ADDRESS:8765` to have it
+checked.
+A server that others can reach, with `--public-url`, `--public` or a `--host` other than `127.0.0.1`,
 `localhost` or `::1`, is refused without `--path-secret`, and with one typed by hand that is
 shorter than 16 characters, so the Field is never exposed without a secret in the URL that nobody
 could guess. With a secret in the URL the server logs no line for each request, so the secret
@@ -178,7 +190,7 @@ the mode the file names; where that is lost, the mode is guided.
 
 | Command | What it does |
 |---|---|
-| `op-bridge serve [--http --host --port --path-secret --public --confine-paths]` | Run the MCP server (stdio by default; `--confine-paths` is on with `--http`). |
+| `op-bridge serve [--http --host --port --path-secret --public-url --allow-origin --public --confine-paths]` | Run the MCP server (stdio by default; `--confine-paths` is on with `--http`). |
 | `op-bridge status` | Configuration and whether the Field is visible. |
 | `op-bridge mode freeform\|guided` | Set the mode. |
 | `op-bridge constraints set\|clear\|show [key=value ...]` | Human-side constraints. |
