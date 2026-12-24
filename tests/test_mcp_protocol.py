@@ -92,19 +92,24 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
     async with Client(srv._server) as c:
         res = await c.list_tools()
         tools = {t.name: t for t in res.tools}
-        assert len(tools) == 60 and "hear_take" in tools
+        assert len(tools) == 57 and "hear_take" in tools
         assert res.ttl_ms == 3_600_000 and res.cache_scope == "public", "the tool list never changes while the server runs"
         assert all(t.title for t in res.tools) and tools["record_to_tape"].title == "Record to tape"
         play = tools["play"].input_schema
         assert "Score" in play["$defs"] and {"tempo", "notes", "cc", "bends", "sustain", "swing"} <= set(play["$defs"]["Score"]["properties"])
         assert play["$defs"]["Note"]["properties"]["pitch"]["description"].startswith("MIDI number")
         assert "ready" not in tools["record_to_tape"].input_schema["properties"], "the form fills it, not the model"
+        tape = tools["record_to_tape"].input_schema
+        assert "$defs" not in tape and tape["properties"]["score"] == tools["validate_score"].input_schema["properties"]["score"] == {
+            "type": "object", "additionalProperties": True, "description": 'a score document, the format play takes and get_guide("score") describes'}, \
+            "the score format is published once, in play"
         sel = tools["select_sound"].input_schema["properties"]
         assert sel["kind"]["enum"] == ["synth", "drum"] and (sel["slot"]["minimum"], sel["slot"]["maximum"]) == (1, 8)
         assert set(tools["human_steps"].input_schema["properties"]["topic"]["enum"]) == set(srv.HUMAN_STEPS)
         assert {"play", "stop", "loop_in", "next_bar"} <= set(tools["tape"].input_schema["properties"]["action"]["enum"])
         assert tools["set_effect"].input_schema["properties"]["knobs"]["additionalProperties"]["type"] == "number", "the fazer takes a rate in Hz"
-        assert tools["play"].output_schema["type"] == "object"
+        assert tools["play"].output_schema is None and not [t.name for t in res.tools if t.output_schema and srv._names_no_field(t.output_schema)], \
+            "a schema that names no field of the result says nothing, and is left out"
         assert '"title"' not in json.dumps([(t.input_schema, t.output_schema) for t in res.tools]), "titles generated from parameter names are left out"
         a = {n: t.annotations for n, t in tools.items()}
         assert a["get_status"].read_only_hint is True and a["play"].destructive_hint is False
@@ -113,6 +118,94 @@ async def test_tools_list_carries_types_titles_hints_and_a_cache_hint(home):
         assert a["sound_search"].open_world_hint and a["soundcheck"].open_world_hint and a["listen_to_take"].open_world_hint and not a["play"].open_world_hint
         assert a["sounds"].read_only_hint and not a["sounds"].open_world_hint and not a["describe_sound"].read_only_hint
         assert [p.name for p in (await c.list_prompts()).prompts] == ["make_a_track"]
+
+
+# Many clients send the whole tool list to the model with every request, so its size is paid for in every conversation.
+# The count is the one a client can make: each tool as it comes over the wire, as JSON. When this fails, the list has grown:
+# move how-to and history from a description into the guide it names, or raise the budget on purpose.
+TOOL_LIST_BUDGET = 73_000       # characters; about 4 to a token
+DESCRIPTION_LIMIT = 1_200       # of one tool: what it does, what it takes and what comes back. The rest is a guide's
+
+
+def _size(tool) -> int:
+    return len(json.dumps(tool.model_dump(by_alias=True, exclude_none=True)))
+
+
+@pytest.mark.anyio
+async def test_the_tool_list_stays_within_its_budget(home):
+    async with Client(srv._server) as c:
+        tools = (await c.list_tools()).tools
+    sizes = sorted(((_size(t), t.name) for t in tools), reverse=True)
+    total = sum(n for n, _ in sizes)
+    assert total <= TOOL_LIST_BUDGET, f"the tool list takes {total:,} characters, over its budget of {TOOL_LIST_BUDGET:,}; the largest: {sizes[:8]}"
+    long = {t.name: len(t.description) for t in tools if len(t.description) > DESCRIPTION_LIMIT}
+    assert not long, f"longer than {DESCRIPTION_LIMIT:,} characters, so part of it belongs in a guide: {long}"
+
+
+def test_an_output_schema_stays_only_when_it_names_a_field():
+    assert srv._names_no_field(None) and srv._names_no_field({"type": "object", "additionalProperties": True})
+    assert srv._names_no_field({"type": "object", "properties": {"result": {"type": "array", "items": {"type": "object", "additionalProperties": True}}}, "required": ["result"]})
+    assert not srv._names_no_field({"type": "object", "properties": {"takes": {"type": "array"}, "total": {"type": "integer"}}})
+    assert not srv._names_no_field({"type": "object", "properties": {"result": {"type": "object", "properties": {"id": {"type": "string"}}}}})
+
+
+@pytest.mark.anyio
+async def test_a_tool_without_a_published_schema_still_answers_with_structured_content(home):
+    async with Client(srv._server) as c:
+        assert _data(await c.call_tool("list_sessions", {})) == {"result": []}
+        assert _data(await c.call_tool("get_status", {}))["session"] == "default"
+        assert isinstance(_data(await c.call_tool("job_status", {}))["jobs"], list)
+
+
+# What left a description went into the guide that the description names. Each row: the tool, that guide, and phrases of the
+# sentences that moved, none of which the guide had before (the phrases are long enough to be those sentences and no others).
+MOVED = [("record_to_tape", "tape", ["listens whether the track is free where the part begins", "found is null when the tape does not tell",
+                                     "no tempo change is sent, which would cancel the arm", "neither the track nor an earlier take on it can be seen"]),
+         ("stream_to_tape", "tape", ["first sends a quiet chirp through the input and records nothing when it is not heard", "the lag between sent and heard audio, about 200 ms",
+                                     "0.94 was measured", "feeds only the vocoder and the sampler", "waits count_in_beats at `tempo`"]),
+         ("speak_through_vocoder", "tape", ["waveform 0, formant 64, bands 120, mix 0", "velocity about 90", "the last chord holds to the end",
+                                            "100 ms through the vocoder and 200 ms on the dry input path"]),
+         ("listen_to_take", "listening", ["A request is never sent twice by itself", "Google may still bill a request it has received",
+                                          "saves the excerpt and a review with the source's timestamps", "does not touch the Field"]),
+         ("soundcheck", "sounds", ["shows its connect screen", "a synth sound for 20 s, a kit's 24 keys", "the sound that was selected is selected again afterwards",
+                                   "the recording can be heard and looked at under its id"]),
+         ("author_synth_preset", "sounds", ["none has been heard yet", "lowercase letters, digits, space, '-' and '#', 12 characters", "the first way is quicker"]),
+         ("run_sequencer", "sequencers", ["back with their strength and length", "play and record_to_tape catch them the same way", "its notes would go into the sequencer like any others"])]
+
+
+@pytest.mark.anyio
+async def test_what_left_a_description_is_in_the_guide_it_names(home):
+    async with Client(srv._server) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+        for name, topic, words in MOVED:
+            assert f'get_guide("{topic}")' in tools[name].description, name
+            guide = " ".join(_text(await c.call_tool("get_guide", {"topic": topic})).split())       # a guide's lines break anywhere
+            assert not [w for w in words if w not in guide], (name, topic)
+
+
+@pytest.mark.anyio
+async def test_no_text_the_model_reads_names_a_merged_tool_or_a_guide_that_is_not_there(home):
+    """A tool that was merged into another must not be left behind in a description, a guide, the instructions or, anywhere in
+    the package, an error's hint. And every guide that any of these names is one get_guide has."""
+    import importlib
+    import inspect
+    import pkgutil
+    import re
+    from typing import get_args
+    import op_bridge
+    from op_bridge import knowledge
+    topics = set(get_args(srv.GuideTopic))
+    async with Client(srv._server) as c:
+        tools = {t.name: t for t in (await c.list_tools()).tools}
+    guides = {t: knowledge.guide(t) for t in topics - {"manual", "midi"}}      # those two are Teenage Engineering's
+    read = {**{f"description of {n}": t.description + json.dumps(t.input_schema) for n, t in tools.items()},
+            **{f"guide {t}": text for t, text in guides.items()}, "instructions": srv.INSTRUCTIONS, "human_steps": json.dumps(srv.HUMAN_STEPS),
+            **{f"{m.name}.py": inspect.getsource(importlib.import_module(f"op_bridge.{m.name}")) for m in pkgutil.iter_modules(op_bridge.__path__)}}
+    assert "server.py" in read and "soundcheck.py" in read
+    for where, text in read.items():
+        assert not [w for w in ("list_seeds", "get_seed", "list_jobs") if re.search(rf"\b{w}\b", text)], where
+        assert set(re.findall(r'get_guide\("([a-z_]+)"', text)) <= topics, where
+    assert set(guides) == topics - {"manual", "midi"} and all(len(g) > 200 for g in guides.values())
 
 
 @pytest.mark.anyio
@@ -143,6 +236,13 @@ async def test_schema_refuses_bad_arguments_before_the_device_is_touched(home, f
         assert v["ok"] is False and [p.split(":")[0] for p in v["problems"]] == ["tempo", "notes.0.duration", "notes.1.start"], v
         r = await c.call_tool("play", {"score": wrong})
         assert r.is_error and "notes.0.duration" in _text(r)
+        # record_to_tape takes the score as a plain object, so the call itself names every field that is wrong, and where the format is
+        sent = list(field_log.sent)
+        r = await c.call_tool("record_to_tape", {"score": wrong})
+        assert r.is_error and all(p in _text(r) for p in ("tempo:", "notes.0.duration:", "notes.1.start:", "the format play takes", 'get_guide("score")')), _text(r)
+        r = await c.call_tool("record_to_tape", {"score": {**SCORE, "tempi": 100}})
+        assert r.is_error and "tempi" in _text(r), "a field the format does not have is refused, not dropped"
+        assert field_log.sent == sent, "nothing more reached the Field"
         # ids stay inside the session folder
         r = await c.call_tool("get_take", {"take_id": "../../config"})
         assert r.is_error and "not a take id" in _text(r)
@@ -186,7 +286,8 @@ async def test_take_resources_and_the_audio_block(home):
         listed = _data(await c.call_tool("list_takes", {}))
         assert listed == {"takes": [{"id": "take-proto", "kind": "take", "seconds": 2.0, "notes_heard": 1, "peak_db": -8.0, "tape_track": None}], "total": 1}
         assert _data(await c.call_tool("list_takes", {"kind": "tape", "limit": 5})) == {"takes": [], "total": 0}
-        for wrong in ({"kind": "seed"}, {"limit": 0}, {"limit": 201}):
+        assert _data(await c.call_tool("list_takes", {"kind": "seed"})) == {"takes": [], "total": 0}, "the seeds are a kind of their own, from their own folder"
+        for wrong in ({"kind": "seeds"}, {"limit": 0}, {"limit": 201}):
             assert (await c.call_tool("list_takes", wrong)).is_error, wrong
         assert _data(await c.call_tool("get_status", {}))["takes"] == ["take-proto"]
 

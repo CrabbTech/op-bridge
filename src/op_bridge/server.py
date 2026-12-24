@@ -45,7 +45,7 @@ INSTRUCTIONS = """op-bridge controls a Teenage Engineering OP-1 field that is pl
 Start with get_guide("quickstart") (five moves, a minute to read), then get_status. Start every song with
 soundcheck(): it reads which sounds the slots hold now and listens to the ones it does not know. Other sounds
 of the library go into any slot with load_sounds, and keep_sound saves one you or the human have shaped; none of
-that takes hands. Scores follow get_guide("score"); the other guides (drums, arrangement, sounds, effects, sampler, sequencers, listening,
+that takes hands. Scores follow get_guide("score"); the other guides (drums, arrangement, sounds, effects, sampler, sequencers, tape, listening,
 device, manual) are there for specific questions. Some steps need the human at the device
 (select a tape track, enable a sequencer, toggle an effect): ask with the exact key presses from human_steps;
 in a client that shows forms, the tools that record to tape and set_master_effect put that question to the
@@ -79,11 +79,22 @@ def _untitled(schema: Any, names: bool = False) -> Any:
     return [_untitled(v) for v in schema] if isinstance(schema, list) else schema
 
 
+def _names_no_field(schema: Any) -> bool:
+    """Whether an output schema says nothing about the result: the SDK's for a tool that returns a dict of any keys, or its
+    {"result": ...} around a string or a list. One that names a field of the result says something, and stays."""
+    if isinstance(schema, dict):
+        return set(schema.get("properties", {})) <= {"result"} and all(_names_no_field(v) for v in schema.values())
+    return all(_names_no_field(v) for v in schema) if isinstance(schema, list) else True
+
+
 class _Server(MCPServer):
     async def list_tools(self):
-        """The tool list as the SDK makes it, minus the titles generated from parameter names ("Fx Knobs" for fx_knobs). They
-        say nothing the names do not, and took a tenth of a list that many clients send to the model with every request."""
-        return [t.model_copy(update={"input_schema": _untitled(t.input_schema), "output_schema": _untitled(t.output_schema)})
+        """The tool list as the SDK makes it, minus what says nothing in a list that many clients send to the model with every
+        request: the titles generated from parameter names ("Fx Knobs" for fx_knobs), which took a tenth of it, and the output
+        schemas that name no field of the result, which took 4,700 characters. The results themselves are unchanged: a tool
+        still answers with structured content, which the MCP specification allows without a schema."""
+        return [t.model_copy(update={"input_schema": _untitled(t.input_schema),
+                                     "output_schema": None if _names_no_field(t.output_schema) else _untitled(t.output_schema)})
                 for t in await super().list_tools()]
 
     async def call_tool(self, name, arguments, context=None):
@@ -152,6 +163,9 @@ FxType = Literal[tuple(sorted(FX.EFFECTS))]                                     
 TapeAction = Literal[tuple(sorted(T.TAPE_ACTIONS))]
 Seconds = Annotated[float, Param(gt=0, le=30, description="seconds")]
 Pattern = Annotated[dict[str, Any], Param(description='a drum grid document, the format of get_guide("drums")')]
+# The score format is published once, in play's schema, which is 3,900 characters of a list sent with every request. Every
+# other tool that takes a score takes it as a plain object and says where the format is; _score checks it all the same.
+ScoreDocument = Annotated[dict[str, Any], Param(description='a score document, the format play takes and get_guide("score") describes')]
 Arrangement = Annotated[dict[str, Any], Param(description='an arrangement graph of sections, parts and automation, the format of get_guide("arrangement")')]
 
 
@@ -384,7 +398,7 @@ def _sess_dir(cfg: Config) -> str:
 def _id(take_id: str) -> str:
     """A take, seed or audition id as a bare file stem: nothing that could name another folder."""
     if not take_id or take_id in (".", "..") or any(c in take_id for c in "/\\\x00"):
-        raise ValueError(f"{take_id!r} is not a take id (list_takes and list_seeds show them)")
+        raise ValueError(f"{take_id!r} is not a take id (list_takes shows them, and with kind='seed' the seeds)")
     return take_id
 
 
@@ -402,6 +416,15 @@ def _score(score: Score | dict[str, Any] | str) -> Score:
     if isinstance(score, str):
         score = json.loads(score)
     return Score.model_validate(score)
+
+
+def _score_or_refuse(score: Score | dict[str, Any] | str) -> Score:
+    """The Score of a tool whose schema does not carry the format: one that does not fit it is refused with every field that
+    is wrong, as the schema of play refuses it, and with where the format is."""
+    try:
+        return _score(score)
+    except ValidationError as e:
+        raise ValueError('the score does not fit the format play takes (get_guide("score") has it): ' + "; ".join(problems_in(e))) from e
 
 
 def _human(audio: dict[str, Any] | None, told: dict[str, Any]) -> list[str]:
@@ -496,12 +519,12 @@ def _list_samples(session_d: str) -> list[dict[str, Any]]:
     return out
 
 
-GuideTopic = Literal["quickstart", "overview", "score", "drums", "arrangement", "sounds", "effects", "sampler", "sequencers", "listening", "midi", "device", "manual"]
+GuideTopic = Literal["quickstart", "overview", "score", "drums", "arrangement", "sounds", "effects", "sampler", "sequencers", "tape", "listening", "midi", "device", "manual"]
 
 
 @mcp.tool(annotations=RO)
 def get_guide(topic: GuideTopic = "overview", section: int | None = None) -> str:
-    """Reference for wielding the Field: quickstart (a piece in five moves), overview (the Field in a page; items verified on the device are marked *), score (the score format), drums (the grid notation), arrangement (the graph format), sounds (what is known about each and how to choose), effects (the ten effects, LFOs, the mixer and the master bus), sampler (both samplers and the resampling loop), sequencers (the seven sequencers and what MIDI drives), listening (the soundcheck, a model that hears, and what to believe), midi and manual (TE's references, if added locally), device (what was verified on the real Field). device and manual are long: without a section they return their contents, with section=n that section of the brief or page of the manual."""
+    """Reference for wielding the Field: quickstart (a piece in five moves), overview (the Field in a page; items verified on the device are marked *), score (the score format), drums (the grid notation), arrangement (the graph format), sounds (what is known about each and how to choose), effects (the ten effects, LFOs, the mixer and the master bus), sampler (both samplers and the resampling loop), sequencers (the seven sequencers and what MIDI drives), tape (recording a part, audio from the Mac and words through the vocoder), listening (the soundcheck, a model that hears, and what to believe), midi and manual (TE's references, if added locally), device (what was verified on the real Field). device and manual are long: without a section they return their contents, with section=n that section of the brief or page of the manual."""
     return knowledge.guide_part(topic, section)
 
 
@@ -658,8 +681,11 @@ def _ask_for_tape(ctx: Context, bar: int, look: Callable[[], tuple[dict[str, Any
                   + " Confirm once the track is armed, or decline to cancel the recording.", TapeReady)
 
 
-def _tape_for_score(score: Score, track: int | None, bar: int, kind: str | None, slot: int | None, ctx: Context) -> Elicit[TapeReady] | None:
-    return _ask_for_tape(ctx, bar, lambda: ({**_for_sound(score, kind, slot), "score": score}, track))
+def _tape_for_score(score: dict[str, Any], track: int | None, bar: int, kind: str | None, slot: int | None, ctx: Context) -> Elicit[TapeReady] | None:
+    def look():                         # a score that does not fit the format asks the human nothing: the call refuses it
+        s = _score_or_refuse(score)
+        return {**_for_sound(s, kind, slot), "score": s}, track
+    return _ask_for_tape(ctx, bar, look)
 
 
 def _tape_for_drums(to_tape: bool, pattern: dict[str, Any], kit_slot: int | None, track: int | None, bar: int, ctx: Context) -> Elicit[TapeReady] | None:
@@ -1483,7 +1509,7 @@ def soundcheck(slots: Annotated[list[str] | None, Param(description='like ["synt
                again: Annotated[bool, Param(description="the whole test also for a sound that has had it")] = False,
                play: Annotated[bool, Param(description="false: only read the slots. Nothing is played, and new sounds come into the library without being listened to, which soundcheck(sounds=[...]) can do later")] = True,
                model: Annotated[str | None, Param(description=f"which Gemini, when not {GE.DEFAULT_MODEL}; get_status lists them under listeners")] = None, wait: bool | None = None) -> dict[str, Any]:
-    """Find out what the slots hold now and what those sounds are like. Start every song with this. It reads the slots off the Field, about ten seconds for all sixteen, in which the Field is silent and shows its connect screen: which sound each holds, with every knob as it stands, also when the human has loaded another or turned something. Sounds the library does not have come into it. Then every sound that nobody has listened to is played: a synth sound for 20 s, a kit's 24 keys. The Mac measures what it can do, Gemini says what it resembles and is good for, and which drum each key is (one to two cents a sound, ten at most). In the reply, how_to_write says what the measurements mean for a part, and believe_it how far to go by the model's words; the human's come first. All of it stays with the sound. The recording can be heard and looked at under its id. Needs the tape to stand and no sequencer to run; the sound that was selected is selected again afterwards. get_guide("sounds") says how to choose from what comes back."""
+    """Find out what the slots hold now and what those sounds are like. Start every song with this. It reads the slots off the Field, about ten seconds for all sixteen, in which the Field is silent: which sound each holds, with every knob as it stands, also when the human has loaded another or turned something. Then every sound that nobody has listened to is played, about half a minute each: the Mac measures what it can do, and Gemini says what it resembles and is good for, and which drum each key is (one to two cents a sound). In the reply, how_to_write says what the measurements mean for a part, and believe_it how far to go by the model's words; the human's come first. Needs the tape to stand and no sequencer to run. get_guide("sounds") says how to choose from what comes back."""
     cfg, known = _cfg(), LB.load(HOME)
     places = _slots_to_check(slots) if slots or not sounds else []
     if not play:
@@ -1584,7 +1610,7 @@ def author_synth_preset(name: str, engine: str | None = None, slot: IntoSlot = N
                         knobs: list[float | None] | None = None, adsr: list[float | None] | None = None,
                         based_on: Annotated[str | None, Param(description="the sound of the library to start from, whatever its engine is")] = None,
                         voice: P.Voice | None = None, fx_knobs: list[float | None] | None = None, lfo_knobs: list[float | None] | None = None) -> dict[str, Any]:
-    """Design a synth sound: the way to an engine, an effect or an LFO that no loaded sound has, because no MIDI message changes those. Name an engine (list_engines has them), and it starts from a factory preset of that, or name a sound in based_on. knobs (engine encoders 1-4), adsr (attack, decay, sustain, release), fx_knobs and lfo_knobs are fractions 0..1 of the way each encoder goes, null to leave one as it is. The last two go in the order of the type's four knobs (get_guide("effects")). A new effect or LFO starts the way a factory preset has it set up. voice sets what no MIDI message reaches: play_mode (poly, mono, legato or unison: values read off the Field's presets, none heard yet) and, as fractions, portamento, bend_range and volume. An effect or LFO is on when you name its type and otherwise as the sound had it; fx_active and lfo_active say otherwise, which with based_on alone switches one on or off without hands. For your own audio use author_sampler_preset. Names are written as the Field writes them (lowercase, digits, space, '-', '#', 12 characters; name_truncated says when they were changed). It goes into the library, and with slot onto the Field. Where a loaded sound already has the engine and the effect, turning its knobs with set_parameters and saving the result with keep_sound is quicker."""
+    """Design a synth sound: the way to an engine, an effect or an LFO that no loaded sound has, because no MIDI message changes those. Name an engine (list_engines has them), and it starts from a factory preset of that, or name a sound in based_on. knobs (engine encoders 1-4), adsr (attack, decay, sustain, release), fx_knobs and lfo_knobs are fractions 0..1 of the way each encoder goes, null to leave one as it is. The last two go in the order of the type's four knobs (get_guide("effects")). A new effect or LFO starts the way a factory preset has it set up. voice sets what no MIDI message reaches: play_mode (poly, mono, legato or unison) and, as fractions, portamento, bend_range and volume. An effect or LFO is on when you name its type and otherwise as the sound had it; fx_active and lfo_active say otherwise, which with based_on alone switches one on or off without hands. For your own audio use author_sampler_preset. A name is written the way the Field writes names (12 characters; name_truncated says when it was changed). It goes into the library, and with slot onto the Field. get_guide("sounds") has quicker ways to a sound when one that is loaded comes near."""
     cfg = _cfg()
     place = _for_design(slot)
     known = LB.load(HOME)
@@ -1666,7 +1692,7 @@ def _map_of(known: dict[str, Any], card: dict[str, Any]) -> KT.KitMap | None:
 
 
 @mcp.tool(annotations=RO)
-def validate_score(score: Annotated[dict[str, Any], Param(description='a score document, the format play takes and get_guide("score") describes')],
+def validate_score(score: ScoreDocument,
                    kind: Annotated[Kind | None, Param(description="the sound it is for, together with slot; without them the loaded one")] = None, slot: Slot | None = None) -> dict[str, Any]:
     """Check a score's format and the Field's limits without playing it. What does not fit the format comes back first; once it does, every other problem comes in one list. fit says what will not work on the sound it is for, by its soundcheck: chords on a sound that plays one note, notes too short for it to speak, or outside its range."""
     try:
@@ -1807,7 +1833,7 @@ def run_sequencer(chords: Annotated[list[list[str | int]] | None, Param(descript
                   tempo: Annotated[float | None, Param(ge=40, le=180, description="BPM to set; without it the Field keeps the tempo it has. One that does not send its clock is set to the last tempo known when chords are played")] = None,
                   velocity: Velocity = 100, gap_beats: Annotated[float, Param(ge=0, description="let go this long before the next chord")] = 0.0,
                   tail_seconds: Annotated[float, Param(ge=0, le=20)] = 1.5, name: str | None = None, wait: bool | None = None) -> dict[str, Any]:
-    """Play chords (or single keys, [["C4"]]) into the sequencer the human has switched on, and catch every note it makes of them: the Field sends its sequencers' notes back with their strength and length. The way to an arpeggio, a tombola's bounces, or whatever the human has stored in endless, pattern or finger, as notes to edit: the reply holds the audio take and, up to 64 notes, the score; score_from_take cuts, straightens or transposes it. Without chords it only listens, to one that runs by itself because its HOLD is lit, which is how PATTERN has to run; beat 0 is then the first note. Switch the sequencer off before playing the score. Choosing a sequencer, switching it on and turning its encoders is the human's (human_steps enable_sequencer, arpeggio_setup ...): no MIDI message does it, and notes sent over MIDI are played by a sequencer, never stored in it. Of sketch only the sound can be had: it sends one and the same note for everything. On a drum kit a chord names keys like a pattern row does. record_to_tape and play catch a sequencer's notes in the same way."""
+    """Play chords (or single keys, [["C4"]]) into the sequencer the human has switched on, and catch every note it makes of them: the way to an arpeggio, a tombola's bounces, or whatever the human has stored in endless, pattern or finger, as notes to edit (not sketch, which sends one and the same note for everything). The reply holds the audio take and, up to 64 notes, the score; score_from_take cuts, straightens or transposes it. Without chords it only listens, to one that runs by itself because its HOLD is lit, which is how PATTERN has to run; beat 0 is then the first note. Choosing a sequencer, switching it on and off and turning its encoders is the human's (human_steps enable_sequencer, arpeggio_setup ...): have it switched off before the score is played. On a drum kit a chord names keys like a pattern row does. get_guide("sequencers") has what each of the seven does and recipes."""
     cfg, state = _cfg(), read_state()
     known = [_keys(state.get("mode"), state.get("drum_slot"), chord) for chord in chords or []]
 
@@ -1846,7 +1872,7 @@ def _caught_score(cfg: Config, id: str, **cut) -> dict[str, Any]:
     """The notes a take or a seed holds beside its audio, as a score: score_from_take without the MCP part."""
     record = _take_json(cfg, id)
     if not record:
-        raise FileNotFoundError(f"no take or seed {id!r} in session {cfg.current_session}; list_takes and list_seeds show the ids")
+        raise FileNotFoundError(f"no take or seed {id!r} in session {cfg.current_session}; list_takes shows the ids, and with kind='seed' those of the seeds")
     if "caught" in record:
         by, tempo, notes = "a sequencer, or somebody at the keys", record["caught"]["tempo"], record["caught"]["notes"]
     elif record.get("captured"):
@@ -1874,10 +1900,10 @@ def score_from_take(id: str, start_beat: Annotated[float, Param(ge=0)] = 0.0, be
 
 
 @mcp.tool(annotations=OVERWRITES)
-def record_to_tape(score: Score, name: str | None = None, kind: OnKind = None, slot: Slot | None = None, track: ForTrack = None, bar: TapeBar = 1, layer: Layer = False, wait: bool | None = None,
+def record_to_tape(score: ScoreDocument, name: str | None = None, kind: OnKind = None, slot: Slot | None = None, track: ForTrack = None, bar: TapeBar = 1, layer: Layer = False, wait: bool | None = None,
                    ready: Annotated[AcceptedElicitation[TapeReady] | Asked, Resolve(_tape_for_score)] = None) -> dict[str, Any]:
-    """Record a part on the Field's tape. All the human does is select the track (get_status shows which one is): the bridge sets the Field to the score's tempo, winds the tape to `bar`, listens whether the track is free where the part begins, starts the recording, plays the score in time with the tape, so that parts recorded one after another line up within a millisecond, stops, and plays the first seconds back: on_tape says whether the part is there (found: null when the tape does not tell). A take is added to one that is already there and does not replace it. So nothing is recorded then, unless layer=true asks for it: have the human take the old one off first (human_steps tape_undo or tape_edit). With USB audio in stereo neither the track nor an earlier take on it can be seen: the part is recorded all the same, and track_not_seen says so. Name the sound it is for with kind and slot, or it is recorded on the loaded one; the reply says which it was. This takes firmware 1.7.6 and the Field's clock; without them armed_by_hand says why, and the human has to select the track and arm the recording before each call (a client that shows forms asks for it, otherwise relay human_steps arm_recording): the first note then starts it where the tape stands, and no tempo change is sent, which would cancel the arm. Parts longer than about 25 s run as a background job."""
-    cfg = _cfg(); s = _score(score)
+    """Record a part on the Field's tape. All the human does is select the track (get_status shows which one is): the bridge sets the Field to the score's tempo, winds the tape to `bar`, records the score in time with the tape, so that parts recorded one after another line up, and plays the first seconds back: on_tape says whether the part is there. A take is added to one that is already there, so nothing is recorded over an earlier take unless layer=true asks for it: have the human take the old one off first (human_steps tape_undo or tape_edit). With USB audio in stereo the bridge cannot see an earlier take and records all the same: track_not_seen says so. Name the sound it is for with kind and slot, or it is recorded on the loaded one; the reply says which it was. Before firmware 1.7.6, or when the Field sends no clock (get_status tells both), the human also has to arm the recording before every call (human_steps arm_recording; a client that shows forms asks for it), and it starts where the tape stands, not at `bar`: armed_by_hand in the reply says why. Parts longer than about 25 s run as a background job. get_guide("tape") has each step."""
+    cfg = _cfg(); s = _score_or_refuse(score)
     on = _for_sound(s, kind, slot)
     if on["problems"]:
         return {"recorded": False, "problems": on["problems"]}
@@ -1890,14 +1916,20 @@ def record_to_tape(score: Score, name: str | None = None, kind: OnKind = None, s
     return _run_or_job("record_to_tape", name or "tape-take", _expected(s, tape=True), wait, work)
 
 
-TakeKind = Literal["take", "sequencer", "tape", "vocoder", "input", "audition"]
+TakeKind = Literal["take", "sequencer", "tape", "vocoder", "input", "audition", "seed"]       # a seed is kept in a folder of its own
 
 
 @mcp.tool(annotations=RO)
-def list_takes(kind: Annotated[TakeKind | None, Param(description="only the takes of this kind")] = None,
+def list_takes(kind: Annotated[TakeKind | None, Param(description="only the takes of this kind, or the seeds")] = None,
                limit: Annotated[int, Param(ge=1, le=200, description="how many of the newest to show")] = 30) -> dict[str, Any]:
-    """The newest takes of the current session, 30 unless limit says otherwise, the oldest of them first: each with its kind (take, sequencer, tape, vocoder, input, audition), length in seconds, notes or drum hits heard, peak level and, when it is known, the tape track. kind shows one kind only. total counts all there are of that kind, shown or not, so a total above the number of takes shown means older ones were left out."""
+    """The newest takes of the current session, 30 unless limit says otherwise, the oldest of them first: each with its kind (take, sequencer, tape, vocoder, input, audition), length in seconds, notes or drum hits heard, peak level and, when it is known, the tape track. kind shows one kind only; kind="seed" lists instead what the human played for capture_seed, each with its progression, key and tempo guesses. total counts all there are of that kind, shown or not, so a total above the number of takes shown means older ones were left out."""
     import soundfile as sf
+    if kind == "seed":
+        d = os.path.join(_sess_dir(_cfg()), "seeds")
+        ids = _recent_ids(d)
+        seeds = [read_json(os.path.join(d, sid + ".json")) for sid in ids[-limit:]]
+        return {"takes": [{"id": j.get("id"), "kind": "seed", "progression": j.get("progression"), "key_guesses": (j.get("key_guesses") or [])[:2], "tempo_guess": j.get("tempo_guess")}
+                          for j in seeds], "total": len(ids)}
     d = os.path.join(_sess_dir(_cfg()), "takes")
     ids = _recent_ids(d)
     # a session grows to hundreds of takes, and each row costs a record and a WAV header: only a kind asks for every record
@@ -1923,10 +1955,10 @@ def list_takes(kind: Annotated[TakeKind | None, Param(description="only the take
 
 @mcp.tool(annotations=RO)
 def get_take(take_id: str) -> dict[str, Any]:
-    """Full record of a take: score and analysis."""
-    cfg = _cfg(); path = _find(cfg, take_id, ".json", ("takes",))
+    """Full record of a take (score and analysis) or of a seed (everything captured), by its id."""
+    cfg = _cfg(); path = _find(cfg, take_id, ".json")
     if path is None:
-        raise FileNotFoundError(f"no take {take_id!r} in session {cfg.current_session}; list_takes shows the ids")
+        raise FileNotFoundError(f"no take or seed {take_id!r} in session {cfg.current_session}; list_takes shows the ids, and with kind='seed' those of the seeds")
     return read_json(path)
 
 
@@ -1956,7 +1988,7 @@ def _take_wav(cfg: Config, id: str) -> str:
         wav = own if own and os.path.exists(own) else _find(cfg, tid, ".wav", (sub,))
         if wav:
             return wav
-    raise FileNotFoundError(f"no WAV for {id!r} in session {cfg.current_session}: not in its takes, seeds, samples or backups (list_takes and list_seeds show the ids)")
+    raise FileNotFoundError(f"no WAV for {id!r} in session {cfg.current_session}: not in its takes, seeds, samples or backups (list_takes shows the ids, and with kind='seed' those of the seeds)")
 
 
 def _take_json(cfg: Config, id: str) -> dict[str, Any]:
@@ -1977,24 +2009,10 @@ def _take_png(cfg: Config, id: str) -> str:
 def listen_to_take(id: str, start_s: float = 0.0, seconds: Annotated[float | None, Param(description="1 to 30; without it 15, or for a mix as much as there is, up to 30")] = None,
                    question: str | None = None, channels: list[int] | None = None,
                    max_tokens: int | None = None, timeout_seconds: float = 300.0,
-                   wait: bool | None = False, model: str | None = None,
+                   wait: bool | None = False,
+                   model: Annotated[str | None, Param(description=f"which Gemini, when not {GE.DEFAULT_MODEL}; get_status lists them under listeners")] = None,
                    intent: Annotated[str | None, Param(description="for a mix: what it is meant to do, in a sentence, like \"the new bass should carry the chords without covering the kick\"")] = None) -> dict[str, Any]:
-    """Describe a saved take, seed, audition, sample cut or backup stem (by id), or an absolute WAV path, with an audio model.
-    Uploads the excerpt and question to Google's Gemini, using the saved GEMINI_API_KEY; API charges may apply.
-    Without a saved key it refuses. get_status lists the Gemini models under listeners. No automatic retries.
-    With intent it judges a mix: the id is a take recorded over other tracks, or the -all file of a backup_tape.
-    The model gets the main mix, what it is meant to do and what plays on each track, and says whether it works and what to
-    change. measured tells how the tracks stand to each other, and is the surer of the two: believe_it says whether the model has
-    passed our test on mixes.
-    max_tokens defaults to 2048 (4096 with intent; including thinking; maximum 4096).
-    Select 1–30 seconds; channels are 1-based (default: first stereo pair, the Field main mix).
-    Returns a background job by default; poll job_status and use cancel_job to stop inference.
-    Cancelling closes the local connection; Google may still bill a request already received.
-    Saves an excerpt and review with source timestamps, measured levels and fallible observations.
-    Reviews include usage, estimated cost and usable=false for blocked/truncated answers.
-    Does not play, record, alter the source audio or access the Field. It cannot verify exact chords,
-    notes, BPM or aesthetic quality. Compare stems/variants and combine observations with measurements.
-    """
+    """Have an audio model describe a take, seed, audition, sample cut or backup stem (by id), or an absolute WAV path. It uploads the excerpt and the question to Google's Gemini with the human's saved key, which may cost a cent or two, and refuses when no key is saved. With intent it judges a mix: the id is a take recorded over other tracks, or the -all file of a backup_tape; measured in that reply is surer than the model's words, and believe_it says how far to go by them. usable=false marks an answer that was blocked or cut off. The excerpt is 1 to 30 seconds; channels are 1-based (default: the first pair). max_tokens: 256 to 4096, thinking included (default 2048, with intent 4096). A background job by default: poll job_status. It plays and changes nothing, and cannot verify chords, notes or BPM: get_guide("listening") says what to ask and what to believe."""
     from pathlib import Path
     if intent is not None:
         if question is not None:
@@ -2285,18 +2303,14 @@ def list_sequencers() -> list[dict[str, Any]]:
 # ------------------------------------------------------------------ background jobs
 
 @mcp.tool(annotations=RO)
-def job_status(job_id: str) -> dict[str, Any]:
-    """Progress of a background job, whichever tool returned its job_id: status running, done, failed or cancelled, the stage, seconds elapsed and remaining, and when done the full result the direct call would have returned. Poll every few seconds; do not send other device calls while it runs, they are refused as busy."""
+def job_status(job_id: str | None = None) -> dict[str, Any]:
+    """Progress of a background job, whichever tool returned its job_id: status running, done, failed or cancelled, the stage, seconds elapsed and remaining, and when done the full result the direct call would have returned. Poll every few seconds; do not send other device calls while it runs, they are refused as busy. Without a job_id: the jobs, running and recently finished, oldest first and without their results."""
+    if job_id is None:
+        return {"jobs": [{k: v for k, v in j.snapshot().items() if k != "result"} for j in JOBS.all()]}
     job = JOBS.get(job_id)
     if job is None:
-        raise KeyError(f"no job {job_id!r}; list_jobs shows the recent ones")
+        raise KeyError(f"no job {job_id!r}; job_status() without one shows the recent ones")
     return job.snapshot()
-
-
-@mcp.tool(annotations=RO)
-def list_jobs() -> list[dict[str, Any]]:
-    """Background jobs, running and recently finished, oldest first (without their results; job_status has those)."""
-    return [{k: v for k, v in j.snapshot().items() if k not in ("result",)} for j in JOBS.all()]
 
 
 @mcp.tool(annotations=RW)
@@ -2328,27 +2342,6 @@ def capture_seed(wait_seconds: Annotated[float, Param(gt=0, le=600)] = 60.0, max
         kept = _keep_take(cfg, rec, new_id(name or "seed"), res, folder="seeds")
         return {"id": kept["take_id"], **res, "wav": kept["wav"]}
     return _run_or_job("capture_seed", name or "seed", wait_seconds + max_seconds + 2.0, wait, work)
-
-
-@mcp.tool(annotations=RO)
-def list_seeds() -> list[dict[str, Any]]:
-    """Seeds captured in this session."""
-    cfg = _cfg(); d = os.path.join(_sess_dir(cfg), "seeds")
-    out = []
-    for f in sorted(os.listdir(d)):
-        if f.endswith(".json"):
-            j = read_json(os.path.join(d, f))
-            out.append({"id": j.get("id"), "progression": j.get("progression"), "key_guesses": (j.get("key_guesses") or [])[:2], "tempo_guess": j.get("tempo_guess")})
-    return out
-
-
-@mcp.tool(annotations=RO)
-def get_seed(seed_id: str) -> dict[str, Any]:
-    """Everything captured for a seed."""
-    cfg = _cfg(); path = _find(cfg, seed_id, ".json", ("seeds",))
-    if path is None:
-        raise FileNotFoundError(f"no seed {seed_id!r} in session {cfg.current_session}; list_seeds shows the ids")
-    return read_json(path)
 
 
 # ------------------------------------------------------------------ drums: patterns, kits, endless
@@ -2574,9 +2567,10 @@ def _ready_words(slot: int | None, text: str | None, lines: list[dict[str, Any]]
 def speak_through_vocoder(text: str | None = None, lines: list[dict[str, Any]] | None = None, chords: list[list[str | int]] | None = None,
                           beats_per_chord: Annotated[float, Param(gt=0)] = 2.0, tempo: Annotated[float, Param(ge=20, le=300)] = 90.0,
                           voice: str | None = None, rate: int | None = None, slot: Slot | None = None, speech_gain_db: float = 0.0, velocity: Velocity = 100, record: bool = True,
-                          name: str | None = None, hold_chords: bool = True, send_clock: bool = False, to_tape: bool = False, track: ForTrack = None, bar: TapeBar = 1, layer: Layer = False, min_beats: float | None = None, input_latency_ms: float = 100.0,
+                          name: str | None = None, hold_chords: bool = True, send_clock: bool = False, to_tape: bool = False, track: ForTrack = None, bar: TapeBar = 1, layer: Layer = False, min_beats: float | None = None,
+                          input_latency_ms: Annotated[float, Param(description="how long the Mac's audio takes into the Field: the words are sent that much earlier. 100 was measured through the vocoder")] = 100.0,
                           wait: bool | None = None, ready: Annotated[AcceptedElicitation[TapeReady] | Asked, Resolve(_tape_for_words)] = None) -> dict[str, Any]:
-    """Speak words through the Field's vocoder: the Mac synthesises them offline and streams them into the Field's USB input as the modulator while the bridge holds carrier chords over MIDI, and records the result. The human must first load a vocoder preset (slot, or already loaded), set the input source to usb audio and switch the input on (human_steps vocoder_setup). Words: `text` (one line at beat 0) or `lines`, a list of {"beat": b, "text": "..."} (or {"seconds": s, ...}) placed on the score's beat grid, with [[slnc 400]] for a pause inside a line. Chords: lists of note names cycled every beats_per_chord over the whole length (the last word's end, or min_beats if longer); with hold_chords a repeated chord is held rather than re-struck and the last chord holds to the end. send_clock sends CC 80 tempo and MIDI clock like play; to_tape puts it onto the tape the way record_to_tape does. Recipe measured on this Field: input at middle gain; waveform 0, formant 64, bands 120, mix 0 (mix only blends in the dry voice); a 3-4 note carrier with a low note around Bb2-F3, velocity about 90. The result carries an STOI intelligibility score (0.75 is clear, below 0.5 is mush) and on_beat_error_ms, how late the words arrived against their beats after the Mac-to-Field latency (input_latency_ms; measured 100 ms through the vocoder, 200 ms on the dry input path) was compensated. Longer speech runs as a job."""
+    """Speak words through the Field's vocoder: the Mac synthesises them offline and streams them into the Field's USB input as the modulator while the bridge holds carrier chords over MIDI, and records the result. The human must first load a vocoder preset (slot, or already loaded), set the input source to usb audio and switch the input on (human_steps vocoder_setup). Words: `text` (one line at beat 0) or `lines`, a list of {"beat": b, "text": "..."} (or {"seconds": s, ...}) placed on the score's beat grid, with [[slnc 400]] for a pause inside a line. Chords: lists of note names (three or four with a low one around Bb2 to F3 came out clear) cycled every beats_per_chord over the whole length (the last word's end, or min_beats if longer); with hold_chords a repeated chord is held rather than re-struck. send_clock sends CC 80 tempo and MIDI clock like play; to_tape puts it onto the tape the way record_to_tape does. The result carries an STOI intelligibility score (0.75 is clear, below 0.5 is mush) and on_beat_error_ms, how late the words arrived against their beats. Longer speech runs as a job. get_guide("tape") has the vocoder settings that were measured as clear."""
     import soundfile as sf
     cfg = _cfg()
     words = _ready_words(slot, text, lines, chords, beats_per_chord, tempo, voice, rate, send_clock, min_beats, velocity, hold_chords)
@@ -2645,7 +2639,7 @@ def _check_input(wav_path: str | None, text: str | None, voice: str | None, rate
 def stream_to_tape(wav_path: str | None = None, text: str | None = None, voice: str | None = None, rate: int | None = None, gain_db: float = 0.0, start: Literal["record", "now", "play"] = "record",
                    track: ForTrack = None, bar: TapeBar = 1, layer: Layer = False, count_in_beats: float = 4.0, tempo: float | None = None, record: bool = True, name: str | None = None, wait: bool | None = None,
                    ready: Annotated[AcceptedElicitation[InputReady] | Asked, Resolve(_ask_input_ready)] = None) -> dict[str, Any]:
-    """Put audio from the Mac onto the Field's tape dry, with no vocoder, and in stereo when it is: a WAV (a finished song or one of its stems, any vocal, a rendered voice, a sample) or `text` the Mac speaks is streamed into the Field's USB input while the tape records; no notes are played. The human switches the input on: usb audio, and the input key pressed while in tape mode (human_steps input_to_tape; a client that shows forms asks for it inside this call). An input switched on from the input screen or synth mode feeds only the vocoder and the sampler. With start="record" the bridge first sends a quiet chirp through the input and records nothing when it is not heard. Then it winds the tape, records on the selected track like record_to_tape, sends the audio so much earlier that its first sample is on the tape at `bar` (on bar 1, where the tape only begins, 0.3 s after it: starts_on_tape_at_s), and stops; on_tape says whether it is there. A song goes on as up to four stems of one length that together are the mix: one call for each with the same bar, from bar 2 on, at the song's tempo (set_tempo), and the human presses T1 to T4 between the calls; the stems then lie within a millisecond of each other. That takes firmware 1.7.6 and the Field's clock; without them, or with start="now", the human starts the recording (record held, play pressed) right before the call, and the audio streams at once. start="play" rehearses it against what is on the tape: it sends tape play, waits count_in_beats at `tempo` (default: the Field's) and streams. The USB return is kept as a take with the level heard and, for what streams at once, the lag between sent and heard audio, about 200 ms (speech_intelligibility on it gives STOI for spoken material; 0.94 was measured). Another dry route: a sampler preset authored from the WAV (6 s), installed and played onto the tape."""
+    """Put audio from the Mac onto the Field's tape dry, with no vocoder, and in stereo when it is: a WAV or `text` the Mac speaks goes into the Field's USB input while the tape records; no notes are played. The human switches the input on first: usb audio, and the input key pressed while in tape mode (human_steps input_to_tape; a client that shows forms asks for it inside this call). start="record" makes sure the input is heard, then winds the tape and records on the selected track like record_to_tape, so that the audio begins at `bar` (at bar 1, 0.3 s after it: starts_on_tape_at_s); on_tape says whether it is there. Without firmware 1.7.6 and the Field's clock, or with start="now", the human starts the recording right before the call, and the audio streams at once. start="play" rehearses against what is on the tape, after count_in_beats at `tempo` (default: the Field's). A song goes on as up to four stems of one length: set_tempo to the song's tempo, then one call each with the same bar, from bar 2 on, and the human presses T1 to T4 in between. The USB return is kept as a take. get_guide("tape") has the rest."""
     import soundfile as sf
     cfg = _cfg()
     seconds = _check_input(wav_path, text, voice, rate)
@@ -3037,7 +3031,7 @@ def take_record_resource(id: str) -> str:
     """The saved record of a take, audition or seed in the current session: score, analysis and paths (what get_take returns)."""
     j = _take_json(_cfg(), id)
     if not j:
-        raise ResourceError(f"no record for {id!r} in the current session; list_takes and list_seeds show the ids")
+        raise ResourceError(f"no record for {id!r} in the current session; list_takes shows the ids, and with kind='seed' those of the seeds")
     return json.dumps(j, indent=1)
 
 

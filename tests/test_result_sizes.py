@@ -245,4 +245,4 @@ async def test_no_answer_of_either_tool_is_larger_than_claude_takes(home):
                                                                            "description": "mp3: mono, sized to fit one answer; wav: 16-bit, every channel asked for, any size"}
         assert tools["hear_take"].output_schema is None
         takes = tools["list_takes"].input_schema["properties"]
-        assert takes["limit"]["default"] == 30 and takes["limit"]["maximum"] == 200 and set(KINDS) == set(takes["kind"]["anyOf"][0]["enum"])
+        assert takes["limit"]["default"] == 30 and takes["limit"]["maximum"] == 200 and {*KINDS, "seed"} == set(takes["kind"]["anyOf"][0]["enum"])

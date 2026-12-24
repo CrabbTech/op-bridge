@@ -39,8 +39,26 @@ def test_what_somebody_plays_becomes_notes_chords_and_knob_moves(home, monkeypat
     assert seed["captured"] and seed["note_count"] == 24 and seed["progression"] == ["C", "Am", "F", "G"] * 2
     assert all(n["duration"] == pytest.approx(0.4, abs=0.02) for n in seed["notes"]) and [k["value"] for k in seed["knob_moves"]] == [70]
     assert seed["key_guesses"][0]["key"] == "C major" and seed["tempo_guess"]["bpm"] == pytest.approx(120, abs=2)
-    kept = srv.get_seed(seed["id"])
-    assert kept["notes"] == seed["notes"] and sf.info(seed["wav"]).duration > 4 and [s["id"] for s in srv.list_seeds()] == [seed["id"]]
+    kept = srv.get_take(seed["id"])                 # a seed is read like a take
+    assert kept["notes"] == seed["notes"] and sf.info(seed["wav"]).duration > 4 and srv.list_takes(kind="seed")["total"] == 1
+
+
+def test_seeds_are_listed_as_a_kind_of_take_and_read_like_one(home):
+    """What list_seeds and get_seed did, now that list_takes and get_take do it: no device is needed to read what was kept."""
+    from mcp.server.mcpserver.exceptions import ToolError
+    d = os.path.join(session.session_dir(session.Config.load().current_session), "seeds")
+    guesses = [{"key": "C major"}, {"key": "A minor"}, {"key": "G major"}]
+    for n in range(3):
+        path = os.path.join(d, f"seed-{n}.json")
+        session.write_json(path, {"id": f"seed-{n}", "captured": True, "progression": ["C", "F"], "key_guesses": guesses, "tempo_guess": {"bpm": 96 + n}, "notes": []})
+        os.utime(path, (1_000 + n, 1_000 + n))
+    listed = srv.list_takes(kind="seed", limit=2)
+    assert listed["total"] == 3 and [s["id"] for s in listed["takes"]] == ["seed-1", "seed-2"], "the newest two, the older of them first"
+    assert listed["takes"][-1] == {"id": "seed-2", "kind": "seed", "progression": ["C", "F"], "key_guesses": guesses[:2], "tempo_guess": {"bpm": 98}}
+    assert srv.list_takes() == {"takes": [], "total": 0}, "a seed is not counted among the takes"
+    assert srv.get_take("seed-1")["tempo_guess"] == {"bpm": 97}
+    with pytest.raises(ToolError, match="no take or seed 'seed-9'"):
+        srv.get_take("seed-9")
 
 
 @pytest.mark.parametrize("chords, key", [([[60, 64, 67], [57, 60, 64], [65, 69, 72], [67, 71, 74]], "C major"), ([[57, 60, 64], [65, 69, 72], [60, 64, 67], [67, 71, 74]], "A minor"),
@@ -62,7 +80,7 @@ def test_a_key_struck_again_and_two_channels_keep_their_notes_apart(home, monkey
 def test_listening_that_hears_nothing_says_why_and_keeps_nothing(home, monkeypatch):
     connect(monkeypatch, srv, VirtualField())
     out = srv.capture_seed(wait_seconds=3, wait=True)
-    assert out == {"captured": False, "reason": "nothing played within 3 s"} and srv.list_seeds() == []
+    assert out == {"captured": False, "reason": "nothing played within 3 s"} and srv.list_takes(kind="seed") == {"takes": [], "total": 0}
     job = srv.capture_seed(wait_seconds=1e9, wait=False)["job_id"]
     srv.cancel_job(job)
     for _ in range(200):

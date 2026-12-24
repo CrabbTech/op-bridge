@@ -144,7 +144,9 @@ def test_an_armed_tape_track_gets_clock_and_notes_but_no_tempo_change(home, monk
     assert log.sent.count(("cc", "tape_stop", 127)) == 2, "the tape is still stopped at the end of each take"
     assert srv.play_drums(beat, record=False, wait=True)["to_tape"] is False
     assert asked[-1] is True, "off the tape, the Field's tempo still follows the score"
-    assert "which would cancel the arm" in srv.record_to_tape.__doc__
+    # the description says that an armed track is the human's to arm, and names the guide that says why no tempo goes out
+    assert "armed_by_hand" in srv.record_to_tape.__doc__ and 'get_guide("tape")' in srv.record_to_tape.__doc__
+    assert "which would cancel the arm" in " ".join(knowledge.guide("tape").split())
     # the player itself: with set_tempo off the tempo CC never goes out, with it on it does
     tiny = Score(tempo=240, notes=[Note(start=0, duration=0.1, pitch="D4")], tail_seconds=0.0)
     quiet = _SentLog(); play_score(quiet, tiny, record=False, set_tempo=False)

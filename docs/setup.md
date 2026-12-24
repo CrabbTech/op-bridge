@@ -54,7 +54,7 @@ The model can ask for any of these with `human_steps("midi_settings")` or
 
 ## Connect a client
 
-Every client sees the same 64 tools and the same guides (a client that can show forms, MCP
+Every client sees the same 57 tools and the same guides (a client that can show forms, MCP
 elicitation, is also asked for the hand steps directly); the server carries its own instructions
 (`get_guide("quickstart")`, then `get_status`), so a new session needs no preamble beyond what you
 want made.
