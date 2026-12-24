@@ -1,19 +1,15 @@
 """How the server ends, and how a call does that somebody stops: whatever the Field holds then is let go. Each test runs the
 server as its client does, as a process of its own on a software Field that plays in real time."""
-import contextlib
 import fcntl
 import json
 import os
 import re
 import signal
-import socket
 import subprocess
 import sys
 import time
 
-import anyio
 import pytest
-from mcp import Client as OverHttp
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 LONG = {"tempo": 60, "send_clock": False, "tail_seconds": 0.3, "notes": [{"start": 0, "duration": 40, "pitch": p} for p in ("C3", "G3")]}
@@ -115,8 +111,8 @@ def test_a_server_that_ends_during_a_visit_brings_the_field_back(client, way):
 
 def test_a_server_that_was_started_to_outlive_its_terminal_does():
     """As nohup starts it."""
-    code = "import signal, time; signal.signal(signal.SIGHUP, signal.SIG_IGN); from op_bridge import server; server.end_well(stdio=False); print('ready', flush=True); time.sleep(30)"
-    server = subprocess.Popen([sys.executable, "-c", code], stdout=subprocess.PIPE, text=True)
+    code = "import signal, time; signal.signal(signal.SIGHUP, signal.SIG_IGN); from op_bridge import server; server.end_well(); print('ready', flush=True); time.sleep(30)"
+    server = subprocess.Popen([sys.executable, "-c", code], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)       # a client that stays
     try:
         assert server.stdout.readline() == "ready\n"
         server.send_signal(signal.SIGHUP)
@@ -140,39 +136,6 @@ def test_a_server_that_is_stuck_does_not_outlive_its_client(tmp_path):
         c.close()
     with open(tmp_path / ".device.lock", "w") as f:
         fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
-
-
-@pytest.mark.anyio
-async def test_a_server_over_http_does_not_wait_for_a_take_to_end(tmp_path):
-    """There the client is somewhere else, and whoever serves presses Ctrl-C."""
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0)); port = s.getsockname()[1]
-    heard = tmp_path / "heard.txt"
-    server = subprocess.Popen([sys.executable, "-m", "tests.virtual_server", str(heard), str(port)], cwd=ROOT, env={**os.environ, "OP_BRIDGE_HOME": str(tmp_path)}, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-    try:
-        with anyio.fail_after(20):
-            while True:
-                try:
-                    await (await anyio.connect_tcp("127.0.0.1", port)).aclose()
-                    break
-                except OSError:
-                    await anyio.sleep(0.1)
-
-        async def play():
-            with contextlib.suppress(BaseException):            # the line goes dead in the middle of its answer
-                async with OverHttp(f"http://127.0.0.1:{port}/mcp") as c:
-                    await c.call_tool("play", {"score": LONG, "wait": True})
-        async with anyio.create_task_group() as calls:
-            calls.start_soon(play)
-            with anyio.fail_after(20):
-                while not heard.exists() or "note_on" not in heard.read_text():
-                    await anyio.sleep(0.05)
-            server.send_signal(signal.SIGINT)
-            await anyio.to_thread.run_sync(lambda: server.wait(timeout=10))
-            calls.cancel_scope.cancel()
-        assert _hanging(heard.read_text().split("\n")) == ([], False)
-    finally:
-        server.kill()
 
 
 def test_a_recording_ends_with_the_server(client):

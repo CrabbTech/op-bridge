@@ -4,7 +4,7 @@
 - [Install](#install)
 - [Settings on the Field](#settings-on-the-field)
 - [Connect a client](#connect-a-client): [Claude Desktop](#claude-desktop) ·
-  [Claude Code](#claude-code) · [Codex CLI](#codex-cli) · [claude.ai and ChatGPT](#claudeai-and-chatgpt-remote-connector)
+  [Claude Code](#claude-code) · [Codex CLI](#codex-cli)
 - [Modes and constraints](#modes-and-constraints)
 - [Command line](#command-line)
 - [Secrets](#secrets)
@@ -60,6 +60,10 @@ elicitation, is also asked for the hand steps directly); the server carries its 
 (`get_guide("quickstart")`, then `get_status`), so a new session needs no preamble beyond what you
 want made.
 
+The server speaks MCP over stdio only, to the client that starts it on the Mac the Field is plugged
+into, and opens no network port. A client that reaches a server only through a public web address,
+such as a claude.ai custom connector or ChatGPT, cannot use it.
+
 ### Claude Desktop
 
 `claude_desktop_config.json`:
@@ -106,42 +110,6 @@ args = ["--directory", "/ABSOLUTE/PATH/op-bridge", "run", "op-bridge", "serve"]
 (or `codex mcp add op-bridge -- uv --directory /ABSOLUTE/PATH/op-bridge run op-bridge serve` on
 versions that have `codex mcp`). Any other stdio MCP client takes the same command and arguments.
 
-### claude.ai and ChatGPT (remote connector)
-
-Both need a public HTTPS URL. Run the server over Streamable HTTP with a secret path, then expose it
-with a tunnel:
-
-```bash
-uv run op-bridge serve --http --port 8765 --path-secret auto --public
-```
-
-```bash
-cloudflared tunnel --url http://localhost:8765
-```
-
-The server prints its local URL, for example `http://127.0.0.1:8765/<secret>/mcp`; the connector
-URL is the tunnel host plus the same path. In claude.ai: Settings > Connectors > Add custom
-connector, paste the URL, no OAuth. In ChatGPT: Settings > Connectors > Advanced > Developer mode,
-add the URL.
-
-The secret path is the only access control, so treat the URL like a password and restart with a
-new one when done. Anyone with the URL can play your Field, change the sounds on it and read the
-session files, nothing more on the Mac. (With a Gemini key saved, they can also have Gemini listen,
-at your cost.) Over HTTP the tools that take a file path (`author_sampler_preset`,
-`sample_from_take`, `listen_to_take`, `stream_to_tape`, `speech_intelligibility`) read only files
-under `~/Music/op-bridge` (`OP_BRIDGE_HOME`), that is the sessions' takes, seeds, samples and
-backups, where over stdio they read any WAV on the Mac. `--no-confine-paths` lifts that over HTTP
-and `--confine-paths` applies it to a stdio server; `get_status` reports which applies as
-`file_access`.
-
-`--public` makes the server accept any Host header (it turns off the MCP SDK's DNS-rebinding
-protection), which a tunnel such as cloudflared or ngrok needs; leave it off for local use.
-A server that others can reach, with `--public` or with a `--host` other than `127.0.0.1`,
-`localhost` or `::1`, is refused without `--path-secret`, and with one typed by hand that is
-shorter than 16 characters, so the Field is never exposed without a secret in the URL that nobody
-could guess. With a secret in the URL the server logs no line for each request, so the secret
-does not end up in a log. Stop the tunnel when you are done.
-
 ## Modes and constraints
 
 Two modes:
@@ -178,7 +146,7 @@ the mode the file names; where that is lost, the mode is guided.
 
 | Command | What it does |
 |---|---|
-| `op-bridge serve [--http --host --port --path-secret --public --confine-paths]` | Run the MCP server (stdio by default; `--confine-paths` is on with `--http`). |
+| `op-bridge serve` | Run the MCP server over stdio, for the client that starts it. |
 | `op-bridge status` | Configuration and whether the Field is visible. |
 | `op-bridge mode freeform\|guided` | Set the mode. |
 | `op-bridge constraints set\|clear\|show [key=value ...]` | Human-side constraints. |

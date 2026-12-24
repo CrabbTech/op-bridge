@@ -1,7 +1,7 @@
 """The op-bridge MCP server: lets a model wield a connected OP-1 field.
 
-Runs over stdio (Claude Desktop, Claude Code, Cursor) or Streamable HTTP (claude.ai and ChatGPT
-custom connectors, through a public HTTPS tunnel). Every tool talks to the real device.
+Runs over stdio, started by its client on the Mac the Field is plugged into (Claude Desktop, Claude Code,
+Codex, Cursor). Every tool talks to the real device.
 """
 from __future__ import annotations
 
@@ -175,27 +175,6 @@ def _shows_files() -> str | None:
 
 JOBS = Jobs()
 SYNC_LIMIT = float(os.environ.get("OP_BRIDGE_SYNC_LIMIT", "25"))   # seconds a tool call may take before the work becomes a job
-
-# Over HTTP the tools that take a file path read only what lives under OP_BRIDGE_HOME, where every session's takes, seeds,
-# samples and backups are, so a client that has the URL cannot read other files on this computer through them. run() sets
-# it from the command line (on over HTTP, off over stdio, unless asked otherwise); get_status reports it.
-CONFINED = False
-
-
-def _confine(path: str) -> str:
-    """A file path a tool was given, with ~ expanded. When the server is confined, the file's real path, refused outside
-    OP_BRIDGE_HOME before anything looks for it (so a remote client cannot probe for files either)."""
-    given = os.path.expanduser(str(path))
-    if not CONFINED:
-        return given
-    root = os.path.realpath(HOME)
-    real = os.path.realpath(given)
-    if real != root and not real.startswith(root + os.sep):
-        raise PermissionError(f"{path} is outside OP_BRIDGE_HOME ({HOME}): this server is confined to the takes, seeds, samples and "
-                              "backups of its sessions (an id, or a path under that folder) because it serves remote clients "
-                              "(--confine-paths, on over HTTP)")
-    return real
-
 
 def _busy() -> RuntimeError:
     """What to raise when something else holds the Field: it names the work that does."""
@@ -515,8 +494,6 @@ def get_status() -> dict[str, Any]:
                       "gemini": {**{k: v for k, v in LI.status(HOME, "gemini").items() if k in ("configured", "reason", "default_model", "models")},
                                  "passed_our_test": {q.name: models for q in (HE.SOUND, HE.KIT) if (models := HE.proven(HOME, q))}}},
         "home": HOME,
-        "file_access": ("confined: the tools that take a file path read only under OP_BRIDGE_HOME (--confine-paths)" if CONFINED
-                        else "unconfined: the tools that take a file path read any WAV on this computer"),
     }
 
 
@@ -1695,10 +1672,10 @@ def author_sampler_preset(wav_path: str, name: str, slot: IntoSlot = None, root_
                           loop_fade: float | None = None, fx_active: bool | None = None, lfo_active: bool | None = None,
                           adsr: list[float | None] | None = None, truncate: bool = False, voice: P.Voice | None = None,
                           fx_knobs: list[float | None] | None = None, lfo_knobs: list[float | None] | None = None) -> dict[str, Any]:
-    """Make a synth sound of a WAV on this computer (a sample_from_take cut, a backup stem, any audio file): the Field's chromatic stereo sampler, 6 s at most. root_note (name like C4 or MIDI number) is the key that plays the sample as it was recorded. start_s, loop_in_s, loop_out_s and end_s are places in the sample, by default all of it, looping while a key is held; loop=false plays it once. gain 1.0 is its own level, fine_tune goes from -1 to 1, loop_fade from 0 to 1. fx, lfo, adsr, voice, fx_knobs and lfo_knobs work as in author_synth_preset; without them the sound has no effect and no LFO. The reply names under derived.unverified what has not been heard on a Field yet (reverse, loop=false, gain above 1). It goes into the library, and with slot onto the Field. get_guide("sampler") has the resampling loop and the limits. The path must lie under OP_BRIDGE_HOME when the server is confined for remote use (get_status says)."""
+    """Make a synth sound of a WAV on this computer (a sample_from_take cut, a backup stem, any audio file): the Field's chromatic stereo sampler, 6 s at most. root_note (name like C4 or MIDI number) is the key that plays the sample as it was recorded. start_s, loop_in_s, loop_out_s and end_s are places in the sample, by default all of it, looping while a key is held; loop=false plays it once. gain 1.0 is its own level, fine_tune goes from -1 to 1, loop_fade from 0 to 1. fx, lfo, adsr, voice, fx_knobs and lfo_knobs work as in author_synth_preset; without them the sound has no effect and no LFO. The reply names under derived.unverified what has not been heard on a Field yet (reverse, loop=false, gain above 1). It goes into the library, and with slot onto the Field. get_guide("sampler") has the resampling loop and the limits."""
     cfg = _cfg()
     place = _for_design(cfg, slot)
-    wav_path = _confine(wav_path)
+    wav_path = os.path.expanduser(wav_path)
     if not os.path.isfile(wav_path):
         raise FileNotFoundError(f"no audio file at {wav_path}")
     pre, notes = SM.make_sampler_preset(wav_path, name, root_note, start_s, loop_in_s, loop_out_s, end_s, loop=loop, direction=direction,
@@ -1713,7 +1690,7 @@ def _safe_name(name: str) -> str:
 
 @mcp.tool(annotations=RW)
 def sample_from_take(take_id: str, start_s: float, end_s: float | None = None, name: str | None = None, fade_ms: float = 5.0, normalize_db: float | None = None) -> dict[str, Any]:
-    """Cut a region out of a recorded take, audition or seed of the current session (its id, e.g. take-20260926-121031 or aud-20260926-121031; a WAV path also works, under OP_BRIDGE_HOME only when the server is confined) into sessions/<session>/samples/<name>.wav (get_status lists them): [start_s, end_s) in seconds of the take (end_s omitted = to the end), faded over fade_ms at both ends so it starts and ends at zero and loops without a click, optionally peak-normalized to normalize_db dBFS. Pass normalize_db=-1.0 unless you want the take's own level: the Field plays a sample at its recorded level, and a cut left at -22 dBFS came out about 16 dB quiet on the device. The cut keeps the take's sample rate and channels. Feed the path to author_sampler_preset (6 s at most; fits_sampler says whether it fits). This is the resampling loop: play a sound, record it, cut it, make a sound of it."""
+    """Cut a region out of a recorded take, audition or seed of the current session (its id, e.g. take-20260926-121031 or aud-20260926-121031; a WAV path also works) into sessions/<session>/samples/<name>.wav (get_status lists them): [start_s, end_s) in seconds of the take (end_s omitted = to the end), faded over fade_ms at both ends so it starts and ends at zero and loops without a click, optionally peak-normalized to normalize_db dBFS. Pass normalize_db=-1.0 unless you want the take's own level: the Field plays a sample at its recorded level, and a cut left at -22 dBFS came out about 16 dB quiet on the device. The cut keeps the take's sample rate and channels. Feed the path to author_sampler_preset (6 s at most; fits_sampler says whether it fits). This is the resampling loop: play a sound, record it, cut it, make a sound of it."""
     cfg = _cfg(); d = _sess_dir(cfg)
     src = _take_wav(cfg, take_id)
     out_dir = os.path.join(d, "samples")
@@ -2021,11 +1998,9 @@ def _find(cfg: Config, id: str, ext: str, folders: tuple[str, ...] = ("takes", "
 
 def _take_wav(cfg: Config, id: str) -> str:
     """The WAV behind an id in the current session: a take, audition or seed (its record's own wav field wins), a cut in
-    samples/ or a stem in backups/; a .wav suffix on the id is allowed. A path to a WAV also works, under OP_BRIDGE_HOME
-    only when the server is confined, and so does the path a record names: a record is a file like any other, and one
-    that points out of home must not be the way around the limit."""
+    samples/ or a stem in backups/; a .wav suffix on the id is allowed. A path to a WAV also works."""
     if id.lower().endswith(".wav") and (os.sep in id or os.path.isfile(os.path.expanduser(id))):
-        p = _confine(id)
+        p = os.path.expanduser(id)
         if os.path.isfile(p):
             return p
         raise FileNotFoundError(f"no WAV at {id}")
@@ -2037,7 +2012,6 @@ def _take_wav(cfg: Config, id: str) -> str:
         own = read_json(record).get("wav") if record else None
         wav = own if own and os.path.exists(own) else _find(cfg, tid, ".wav", (sub,))
         if wav:
-            _confine(wav)
             return wav
     raise FileNotFoundError(f"no WAV for {id!r} in session {cfg.current_session}: not in its takes, seeds, samples or backups (list_takes and list_seeds show the ids)")
 
@@ -2062,7 +2036,7 @@ def listen_to_take(id: str, start_s: float = 0.0, seconds: Annotated[float | Non
                    max_tokens: int | None = None, timeout_seconds: float = 300.0,
                    wait: bool | None = False, backend: Literal["local", "gemini"] = "local",
                    model: str | None = None, intent: Annotated[str | None, Param(description="for a mix: what it is meant to do, in a sentence, like \"the new bass should carry the chords without covering the kick\"")] = None) -> dict[str, Any]:
-    """Describe a saved take, seed, audition, sample cut or backup stem (by id), or an absolute WAV path (under OP_BRIDGE_HOME only when the server is confined), with an audio model.
+    """Describe a saved take, seed, audition, sample cut or backup stem (by id), or an absolute WAV path, with an audio model.
     Default backend='local' uses offline Qwen2-Audio. Explicit backend='gemini' uploads the
     excerpt and question to Google, using the saved GEMINI_API_KEY; API charges may apply.
     get_status lists the Gemini models under listeners. No automatic retries.
@@ -2090,7 +2064,7 @@ def listen_to_take(id: str, start_s: float = 0.0, seconds: Annotated[float | Non
     cfg = _cfg()
     by_path = os.path.isabs(os.path.expanduser(id))
     if by_path:
-        source = str(Path(_confine(id)).resolve(strict=True))      # a WAV by path: under OP_BRIDGE_HOME only when confined
+        source = str(Path(os.path.expanduser(id)).resolve(strict=True))
     else:
         source = _take_wav(cfg, id)
     report_dir = Path(_sess_dir(cfg)) / "reviews"
@@ -2222,12 +2196,11 @@ def measure_take(id: str, f0_hz: float | None = None, start_s: float = 0.0, end_
 
 @mcp.tool(annotations=RO)
 def speech_intelligibility(id: str, speech_wav: str | None = None) -> dict[str, Any]:
-    """STOI score (0-1) of a vocoder or vocal take against the speech that was sent (the take's own speech file by default, or any WAV, under OP_BRIDGE_HOME only when the server is confined): the measure that ranks vocoder settings reliably. About 0.75 is clearly intelligible on the Field's vocoder, below 0.5 is mush."""
+    """STOI score (0-1) of a vocoder or vocal take against the speech that was sent (the take's own speech file by default, or any WAV): the measure that ranks vocoder settings reliably. About 0.75 is clearly intelligible on the Field's vocoder, below 0.5 is mush."""
     import soundfile as sf
     cfg = _cfg()
     ref = speech_wav or _take_json(cfg, id).get("speech_wav")
     if ref:
-        _confine(ref)             # given or named by the take's record: under OP_BRIDGE_HOME only when confined
         ref = os.path.expanduser(ref)
     if not ref or not os.path.exists(ref):
         raise ValueError("no speech file for this take; pass speech_wav")
@@ -2669,8 +2642,8 @@ def _check_input(cfg: Config, start: str, wav_path: str | None, text: str | None
         cfg.check("transport")      # the tape stop at the end is a safety action and always sent
     if text and text.strip():
         seconds = len(SP.speak(text, voice, rate)) / SP.RATE
-    elif wav_path and os.path.exists(_confine(wav_path)):
-        seconds = sf.info(_confine(wav_path)).duration
+    elif wav_path and os.path.exists(os.path.expanduser(wav_path)):
+        seconds = sf.info(os.path.expanduser(wav_path)).duration
     else:
         raise FileNotFoundError("give wav_path (an existing WAV) or text")
     if seconds > 600:
@@ -2685,7 +2658,7 @@ def _check_input(cfg: Config, start: str, wav_path: str | None, text: str | None
 def stream_to_tape(wav_path: str | None = None, text: str | None = None, voice: str | None = None, rate: int | None = None, gain_db: float = 0.0, start: Literal["record", "now", "play"] = "record",
                    track: ForTrack = None, bar: TapeBar = 1, layer: Layer = False, count_in_beats: float = 4.0, tempo: float | None = None, record: bool = True, name: str | None = None, wait: bool | None = None,
                    ready: Annotated[AcceptedElicitation[InputReady] | Asked, Resolve(_ask_input_ready)] = None) -> dict[str, Any]:
-    """Put audio from the Mac onto the Field's tape dry, with no vocoder, and in stereo when it is: a WAV (a finished song or one of its stems, any vocal, a rendered voice, a sample; under OP_BRIDGE_HOME only when the server is confined) or `text` the Mac speaks is streamed into the Field's USB input while the tape records; no notes are played. The human switches the input on: usb audio, and the input key pressed while in tape mode (human_steps input_to_tape; a client that shows forms asks for it inside this call). An input switched on from the input screen or synth mode feeds only the vocoder and the sampler. With start="record" the bridge first sends a quiet chirp through the input and records nothing when it is not heard. Then it winds the tape, records on the selected track like record_to_tape, sends the audio so much earlier that its first sample is on the tape at `bar` (on bar 1, where the tape only begins, 0.3 s after it: starts_on_tape_at_s), and stops; on_tape says whether it is there. A song goes on as up to four stems of one length that together are the mix: one call for each with the same bar, from bar 2 on, at the song's tempo (set_tempo), and the human presses T1 to T4 between the calls; the stems then lie within a millisecond of each other. That takes firmware 1.7.6 and the Field's clock; without them, or with start="now", the human starts the recording (record held, play pressed) right before the call, and the audio streams at once. start="play" rehearses it against what is on the tape: it sends tape play, waits count_in_beats at `tempo` (default: the Field's) and streams. The USB return is kept as a take with the level heard and, for what streams at once, the lag between sent and heard audio, about 200 ms (speech_intelligibility on it gives STOI for spoken material; 0.94 was measured). Another dry route: a sampler preset authored from the WAV (6 s), installed and played onto the tape."""
+    """Put audio from the Mac onto the Field's tape dry, with no vocoder, and in stereo when it is: a WAV (a finished song or one of its stems, any vocal, a rendered voice, a sample) or `text` the Mac speaks is streamed into the Field's USB input while the tape records; no notes are played. The human switches the input on: usb audio, and the input key pressed while in tape mode (human_steps input_to_tape; a client that shows forms asks for it inside this call). An input switched on from the input screen or synth mode feeds only the vocoder and the sampler. With start="record" the bridge first sends a quiet chirp through the input and records nothing when it is not heard. Then it winds the tape, records on the selected track like record_to_tape, sends the audio so much earlier that its first sample is on the tape at `bar` (on bar 1, where the tape only begins, 0.3 s after it: starts_on_tape_at_s), and stops; on_tape says whether it is there. A song goes on as up to four stems of one length that together are the mix: one call for each with the same bar, from bar 2 on, at the song's tempo (set_tempo), and the human presses T1 to T4 between the calls; the stems then lie within a millisecond of each other. That takes firmware 1.7.6 and the Field's clock; without them, or with start="now", the human starts the recording (record held, play pressed) right before the call, and the audio streams at once. start="play" rehearses it against what is on the tape: it sends tape play, waits count_in_beats at `tempo` (default: the Field's) and streams. The USB return is kept as a take with the level heard and, for what streams at once, the lag between sent and heard audio, about 200 ms (speech_intelligibility on it gives STOI for spoken material; 0.94 was measured). Another dry route: a sampler preset authored from the WAV (6 s), installed and played onto the tape."""
     import soundfile as sf
     cfg = _cfg()
     seconds = _check_input(cfg, start, wav_path, text, voice, rate)
@@ -2699,7 +2672,7 @@ def stream_to_tape(wav_path: str | None = None, text: str | None = None, voice: 
         src = os.path.join(d, "speech", new_id(name or "speech") + ".wav")
         spoken = SP.synthesize(text, src, voice=voice, rate=rate)
     else:
-        src = _confine(wav_path)
+        src = os.path.expanduser(wav_path)
     audio, ssr = sf.read(src, dtype="float32", always_2d=True)
     audio = audio[:, :2] if audio.shape[1] > 1 else np.repeat(audio, 2, axis=1)     # both sides, as they are
     bpm = float((None if rolls else tempo) or read_state().get("tempo_bpm") or 120.0)          # the bars of the tape are the Field's
@@ -3113,28 +3086,22 @@ def make_a_track(brief: str = "a short piece") -> str:
     return f"Make {brief} on the OP-1 field using the op-bridge tools. Read get_guide('quickstart') first and go by it. Use a seed if one exists."
 
 
-def run(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, path_secret: str | None = None, public: bool = False,
-        confine: bool | None = None) -> None:
-    """Serve. `confine` limits the tools that take a file path to OP_BRIDGE_HOME; None means on over HTTP, where whoever
-    has the URL is a client (a tunnel, a forwarded port, another program on this computer), and off over stdio, where the
-    only client is the program that started the server."""
-    global CONFINED
-    CONFINED = transport != "stdio" if confine is None else bool(confine)
+def run() -> None:
+    """Serve over stdio: the only client is the program that started the server."""
     try:
-        _serve(transport, host, port, path_secret, public)
+        _server.run(transport="stdio")
     finally:
         _leave()
 
 
-def end_well(stdio: bool) -> None:
-    """For a process that is nothing but this server: see to it that it lets go of the Field also when a signal ends it, and, over
-    stdio, that it does end when its client is gone."""
+def end_well() -> None:
+    """For a process that is nothing but this server: see to it that it lets go of the Field also when a signal ends it, and
+    that it does end when its client is gone."""
     for name in ("SIGTERM", "SIGHUP"):
         if hasattr(signal, name) and signal.getsignal(getattr(signal, name)) is not signal.SIG_IGN:         # as nohup leaves it, to outlive its terminal
             signal.signal(getattr(signal, name), _ended)
-    if stdio:
-        with contextlib.suppress(OSError):          # a copy of its end of the line, because the SDK puts something else in the place of 0
-            threading.Thread(target=_end_with_the_client, args=(os.dup(0),), name="op-bridge-client", daemon=True).start()
+    with contextlib.suppress(OSError):          # a copy of its end of the line, because the SDK puts something else in the place of 0
+        threading.Thread(target=_end_with_the_client, args=(os.dup(0),), name="op-bridge-client", daemon=True).start()
 
 
 def _leave() -> None:
@@ -3179,19 +3146,3 @@ def _end_with_the_client(line: int) -> None:
     time.sleep(GRACE)
     _leave()
     os._exit(1)
-
-
-def _serve(transport: str, host: str, port: int, path_secret: str | None, public: bool) -> None:
-    if transport == "stdio":
-        _server.run(transport="stdio")
-        return
-    from mcp.server.transport_security import TransportSecuritySettings
-    path = f"/{path_secret}/mcp" if path_secret else "/mcp"
-    # Behind a tunnel the Host header is the tunnel's, so the DNS-rebinding check must be off. Locally, None lets the SDK
-    # allow the loopback hosts; settings with the check on and no allowed_hosts would refuse every request with 421.
-    sec = TransportSecuritySettings(enable_dns_rebinding_protection=False) if public else None
-    import uvicorn
-    app = _server.streamable_http_app(host=host, streamable_http_path=path, transport_security=sec)
-    # as the SDK serves it, except that a call that is still at work when the server is told to end gets one second, and not all it wants
-    # and that no line is logged for each request when the URL holds the secret: the secret is the only key, and a log is read by others
-    uvicorn.run(app, host=host, port=port, log_level=_server.settings.log_level.lower(), timeout_graceful_shutdown=1, access_log=not path_secret)
