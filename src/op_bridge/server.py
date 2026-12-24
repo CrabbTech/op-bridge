@@ -553,7 +553,7 @@ GuideTopic = Literal["quickstart", "overview", "score", "drums", "arrangement", 
 
 @mcp.tool(annotations=RO)
 def get_guide(topic: GuideTopic = "overview", section: int | None = None) -> str:
-    """Reference for wielding the Field: quickstart (a piece in five moves), overview (the Field in a page; items verified on the device are marked *), score (the score format), drums (the grid notation), arrangement (the graph format), sounds (what is known about each and how to choose), effects (the ten effects), sampler (both samplers and the resampling loop), sequencers (the seven sequencers and what MIDI drives), listening (the soundcheck, a model that hears, and what to believe), midi and manual (TE's references, if added locally), device (what was verified on the real Field). device and manual are long: without a section they return their contents, with section=n that section of the brief or page of the manual."""
+    """Reference for wielding the Field: quickstart (a piece in five moves), overview (the Field in a page; items verified on the device are marked *), score (the score format), drums (the grid notation), arrangement (the graph format), sounds (what is known about each and how to choose), effects (the ten effects, LFOs, the mixer and the master bus), sampler (both samplers and the resampling loop), sequencers (the seven sequencers and what MIDI drives), listening (the soundcheck, a model that hears, and what to believe), midi and manual (TE's references, if added locally), device (what was verified on the real Field). device and manual are long: without a section they return their contents, with section=n that section of the brief or page of the manual."""
     return knowledge.guide_part(topic, section)
 
 
@@ -595,7 +595,7 @@ HUMAN_STEPS: dict[str, str] = {
     "vocoder_setup": "In synth mode hold shift and press a sound key, choose vocoder with the blue encoder, pick a preset and confirm. Then hold shift and press the input key (mic symbol), turn the blue encoder to usb audio, and press the input key so the input is on; set the input gain to the middle. The Mac's speech then arrives as the vocoder's modulator.",
     "enable_endless": "Press drum (or synth), choose the sound, then hold shift and press the sequencer key, pick endless with the blue encoder and confirm. The sequencer key toggles it on and off. Set the note value with the blue encoder on the endless screen before entering steps.",
     "input_to_tape": "Verified 2026-09-28. Hold shift and press the input (mic) key and choose usb audio with the blue encoder; press tape and pick the track with T1-T4; press the input key while in tape mode so the external audio is on (in tape mode the key routes external audio to the mix and tape; from the input screen or synth mode it only feeds the vocoder and sampler); set the gain with orange. The model then records with stream_to_tape. Before firmware 1.7.6 start the recording by hand: move to where it should begin, hold record and press play, let the model call stream_to_tape(start='now') at once, and press stop at the end. Press the input key again afterwards to switch the external audio off.",
-    "toggle_effect": "With the sound loaded, press T3 to show its effect page; pressing T3 again toggles the effect on or off (the page dims when off). No MIDI message does this, and the bridge cannot tell whether an effect is on: if the FX encoders change nothing, ask for T3.",
+    "toggle_effect": "With the sound loaded, press T3 to show its effect page; pressing T3 again toggles the effect on or off (the page dims when off). No MIDI message does this. The bridge sees it in the slot's file: after a soundcheck, sounds shows the effect of a slot with (off) behind it when it is off. If the FX encoders change nothing, ask for T3, or load a copy with the effect on: author_synth_preset(name, based_on=the sound, fx_active=true, slot=its slot).",
     "revert_preset": "From firmware 1.7.6 on revert_sound does this. By hand: with the changed sound loaded, hold shift and press the synth key (the waveform icon); for a drum sound hold shift and press the drum key. The Field discards every change to the active sound and reloads its saved preset. load_sounds puts any sound of the library back into the slot as well.",
 }
 HUMAN_STEPS.update(SAMPLING_STEPS)
@@ -973,11 +973,22 @@ def _page(known: dict[str, Any], card: dict[str, Any], place: str | None) -> dic
         out["a_model_heard"] = _heard(card["heard"])
     fx = file["fx"]
     out["file"] = {k: v for k, v in file.items() if k not in ("knobs", "adsr", "fx")}
-    out["effect"] = {**fx, "character": FX.EFFECTS.get(fx["type"], {}).get("character"), "units": "file values, 0 to 32767 (a few knobs go negative): divide by 258 for the 0-127 of set_effect"}
+    out["effect"] = {**fx, **_positions(fx), "character": FX.EFFECTS.get(fx["type"], {}).get("character")}
     if card["kind"] == "drum":
         out["kit"] = _kit_page(_map_of(known, card))
     out["other_versions"] = [{"sound": LB.called(v), "in_slots": LB.slots_of(known, v), "human": LB.newest(v, "said")} for v in LB.versions(known, card)]
     return {k: v for k, v in out.items() if v not in (None, [], {})}
+
+
+def _positions(fx: dict[str, Any]) -> dict[str, Any]:
+    """Where each knob of an effect stands, as a fraction of the way it goes. A file's numbers are not the 0-127 of a message
+    times 258: every knob has its own two ends (presets.RANGES, measured), and a delay's first goes from 1024 to 11264."""
+    ends = P.RANGES["fx"].get(fx.get("type"))
+    if not ends:
+        return {"units": "knobs are the file's own values; how far this effect's knobs go has not been measured"}
+    at = {name: round(min(1.0, max(0.0, (value - lo) / (hi - lo))), 2) for (name, value), (lo, hi) in zip(fx["knobs"].items(), ends)}
+    return {"positions": at, "units": "knobs are the file's own values, and every knob has its own two ends. positions says how far along each stands, 0 to 1: what fx_knobs of "
+                                      "author_synth_preset takes, and times 127 about what set_effect takes (the ends were measured, the way between them was not)"}
 
 
 def _kit_page(km: KT.KitMap | None) -> dict[str, Any]:
@@ -1171,7 +1182,7 @@ def select_sound(kind: Kind, slot: Slot) -> dict[str, Any]:
 
 @mcp.tool(annotations=SETS)
 def set_parameters(values: dict[str, CCValue]) -> dict[str, Any]:
-    """Turn encoders of the loaded sound by name, value 0-127. Names: engine1-4, attack, decay, sustain, release, fx1-4, lfo1-4, midi_lfo1-4 (the four inputs of an LFO of the midi type), tape_rec_level, metronome, or a CC number. octave is a step, not a value: each call with 64 or more goes one octave up and each below 64 one down, and nothing reads back where it stands. The Field keeps these until revert_sound (a program change does not reload the preset); sounds() shows what the bridge has turned, and keep_sound saves the result."""
+    """Turn encoders of the loaded sound by name, value 0-127. Names: engine1-4, attack, decay, sustain, release, fx1-4, lfo1-4, midi_lfo1-4 (the four inputs of an LFO of the midi type), tape_rec_level (the level a part goes onto the tape with), metronome (the click's level), or a CC number. An LFO's amount, lfo2, is at rest at 64 and not at 0 on a tremolo, element or value LFO (get_guide("effects")); on a drum kit the names mean other things (get_guide("sounds")). octave is a step, not a value: each call with 64 or more goes one octave up and each below 64 one down, and nothing reads back where it stands. The Field keeps these until revert_sound (a program change does not reload the preset); sounds() shows what the bridge has turned, and keep_sound saves the result."""
     cfg = _cfg()
     for k in values:
         group = cc_group(k)
@@ -1660,7 +1671,7 @@ def author_synth_preset(name: str, engine: str | None = None, slot: IntoSlot = N
                         knobs: list[float | None] | None = None, adsr: list[float | None] | None = None,
                         based_on: Annotated[str | None, Param(description="the sound of the library to start from, whatever its engine is")] = None,
                         voice: P.Voice | None = None, fx_knobs: list[float | None] | None = None, lfo_knobs: list[float | None] | None = None) -> dict[str, Any]:
-    """Design a synth sound: the way to an engine, an effect or an LFO that no loaded sound has, because no MIDI message changes those. Name an engine (list_engines has them), and it starts from a factory preset of that, or name a sound in based_on. knobs (engine encoders 1-4), adsr (attack, decay, sustain, release), fx_knobs and lfo_knobs are fractions 0..1 of the way each encoder goes, null to leave one as it is. A new effect or LFO starts the way a factory preset has it set up. voice sets what no MIDI message reaches: play_mode (poly, mono, legato or unison: values read off the Field's presets, none heard yet) and, as fractions, portamento, bend_range and volume. An effect or LFO is on when you name its type and otherwise as the sound had it; fx_active and lfo_active say otherwise. For your own audio use author_sampler_preset. Names are written as the Field writes them (lowercase, digits, space, '-', '#', 12 characters; name_truncated says when they were changed). It goes into the library, and with slot onto the Field. Where a loaded sound already has the engine and the effect, turning its knobs with set_parameters and saving the result with keep_sound is quicker."""
+    """Design a synth sound: the way to an engine, an effect or an LFO that no loaded sound has, because no MIDI message changes those. Name an engine (list_engines has them), and it starts from a factory preset of that, or name a sound in based_on. knobs (engine encoders 1-4), adsr (attack, decay, sustain, release), fx_knobs and lfo_knobs are fractions 0..1 of the way each encoder goes, null to leave one as it is. The last two go in the order of the type's four knobs (get_guide("effects")). A new effect or LFO starts the way a factory preset has it set up. voice sets what no MIDI message reaches: play_mode (poly, mono, legato or unison: values read off the Field's presets, none heard yet) and, as fractions, portamento, bend_range and volume. An effect or LFO is on when you name its type and otherwise as the sound had it; fx_active and lfo_active say otherwise, which with based_on alone switches one on or off without hands. For your own audio use author_sampler_preset. Names are written as the Field writes them (lowercase, digits, space, '-', '#', 12 characters; name_truncated says when they were changed). It goes into the library, and with slot onto the Field. Where a loaded sound already has the engine and the effect, turning its knobs with set_parameters and saving the result with keep_sound is quicker."""
     cfg = _cfg()
     place = _for_design(cfg, slot)
     known = LB.load(HOME)
@@ -2252,7 +2263,7 @@ def set_tempo(bpm: Annotated[float, Param(ge=40, le=180, description="BPM, the F
 
 @mcp.tool(annotations=SETS)
 def set_mixer(track: Track, volume: CCValue | None = None, pan: CCValue | None = None, mute: bool | None = None) -> dict[str, Any]:
-    """Tape track 1-4 mixer: volume 0-127, pan 0-127 (64 centre), mute."""
+    """Tape track 1-4 mixer: volume 0-127, pan 0-127 (64 centre), mute. The USB pairs come after the mixer, so a take and the stems of backup_tape carry these values, and a muted track is a silent stem. Nothing reads them back. In a score's cc they are mixer_volume, mixer_pan and mixer_mute with channel 1-4."""
     cfg = _cfg(); cfg.check("mixer")
     with _device(cfg) as f:
         return T.set_mixer(f, track, volume, pan, mute)
@@ -2260,7 +2271,7 @@ def set_mixer(track: Track, volume: CCValue | None = None, pan: CCValue | None =
 
 @mcp.tool(annotations=SETS)
 def set_master(values: dict[str, CCValue]) -> dict[str, Any]:
-    """Master bus, values 0-127: fx1-fx4 (master FX encoders), left, right, drive, release, eq_low, eq_mid, eq_high."""
+    """Master bus, values 0-127: eq_low, eq_mid, eq_high; drive (evens out loud and quiet, distorts when high) and release (how quickly: long ones pump); left, right (output levels); fx1-fx4 (master effect encoders, which set_master_effect takes by name). Heard on the main mix alone (a take's main_mix_id, in 10-channel USB mode), never on stems or the tape, and nothing reads the values back. get_guide("effects") has how to listen, a setting to start from and what nobody has measured."""
     cfg = _cfg(); cfg.check("master")
     with _device(cfg) as f:
         return T.set_master(f, values)
@@ -2268,7 +2279,7 @@ def set_master(values: dict[str, CCValue]) -> dict[str, Any]:
 
 @mcp.tool(annotations=RW)
 def backup_tape(name: str = "tape", seconds: float | None = None, wait: bool | None = None) -> dict[str, Any]:
-    """Play the tape from the start and record every USB channel to the session's backups folder, then split into stems per track (and the main mix in 10-channel mode). Stops after `seconds`, or when the tape goes silent."""
+    """Play the tape from the start and record every USB channel to the session's backups folder, then split into stems per track (and the main mix in 10-channel mode). Stops after `seconds`, or when the tape goes silent. Stems have the mixer's levels, pans and mutes and none of the master bus; the main mix has both."""
     cfg = _cfg(); cfg.check("transport")      # playing the tape is transport
     d = os.path.join(_sess_dir(cfg), "backups")
     base = new_id(name)
@@ -3029,7 +3040,7 @@ def _turn_effect(cfg: Config, cc_names: list[str], fx_type: str | None, knobs: d
 
 @mcp.tool(annotations=SETS)
 def set_effect(knobs: dict[str, float], fx_type: FxType | None = None, kind: OnKind = None, slot: Slot | None = None) -> dict[str, Any]:
-    """Turn the effect of a sound by knob name, values 0-127: e.g. {"feedback": 90, "mix": 64} on a delay, {"bits": 30, "rate": 40} on terminal, {"lows": 40, "highs": 100} for the nitro's two frequencies. On the fazer, "rate_hz" takes the speed as a sweep rate in Hz (0.15 to 69) instead of a CC value. With kind and slot that sound is loaded first, without them it is the loaded one. Which effect it has is known from the last soundcheck; give fx_type when the human has chosen another since. Knob positions "1"-"4" always work. Values stay on the sound until revert_sound."""
+    """Turn the effect of a sound by knob name, values 0-127: e.g. {"feedback": 90, "mix": 64} on a delay, {"bits": 30, "rate": 40} on terminal, {"lows": 40, "highs": 100} for the nitro's two frequencies. On the fazer, "rate_hz" takes the speed as a sweep rate in Hz (0.15 to 69) instead of a CC value. With kind and slot that sound is loaded first, without them it is the loaded one. Which effect it has is known from the last soundcheck; give fx_type when the human has chosen another since. Knob positions "1"-"4" always work. Values stay on the sound until revert_sound. Another effect, or this one on or off, takes author_synth_preset; get_guide("effects") says what each does."""
     cfg = _cfg(); cfg.check("sound_design")
     if (kind is None) != (slot is None):
         raise ValueError("kind and slot go together: give both to turn the effect of that sound, or neither for the loaded one")
@@ -3045,7 +3056,7 @@ def set_effect(knobs: dict[str, float], fx_type: FxType | None = None, kind: OnK
 @mcp.tool(annotations=SETS)
 def set_master_effect(knobs: dict[str, float], fx_type: FxType | None = None,
                       choice: Annotated[AcceptedElicitation[MasterEffectChoice] | Asked, Resolve(_ask_master_effect)] = None) -> dict[str, Any]:
-    """Turn the master bus effect by knob name, values 0-127, as in set_effect. The master effect type is chosen by hand in the mixer and no MIDI message reports it: pass fx_type, record it once with set_device_state(master_fx=...), or, in a client that shows forms, let this tool ask the human which effect the mixer's T3 page shows when the type is unknown (the answer is remembered)."""
+    """Turn the master bus effect by knob name, values 0-127, as in set_effect. The master effect type is chosen by hand in the mixer and no MIDI message reports it: pass fx_type, record it once with set_device_state(master_fx=...), or, in a client that shows forms, let this tool ask the human which effect the mixer's T3 page shows when the type is unknown (the answer is remembered). Heard on the main mix alone, and not recorded to tape."""
     cfg = _cfg(); cfg.check("master")
     t = fx_type or read_state().get("master_fx")
     answer = _answer(choice)

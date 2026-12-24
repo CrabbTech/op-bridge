@@ -82,8 +82,9 @@ def test_a_saved_effect_is_shown_with_all_four_knobs_in_file_units(field):
     field.slots["synth 2"] = _Slot("drive", preset("dna", "drive", fx_type="nitro", fx_active=True, fx_params=[1000, 2000, 3000, 16448, 0, 0, 0, 0]))
     srv._read_slots(srv._cfg(), None, ["synth 2"])
     out = srv.sounds("synth 2")["effect"]
-    assert out["type"] == "nitro" and out["on"] is True and "0 to 32767" in out["units"] and "for the 0-127 of set_effect" in out["units"]
+    assert out["type"] == "nitro" and out["on"] is True and "its own two ends" in out["units"] and "258" not in out["units"]
     assert out["knobs"] == {"frequency (lows)": 1000, "filter follow": 2000, "feedback": 3000, "frequency (highs)": 16448}
+    assert out["positions"] == {"frequency (lows)": 0.06, "filter follow": 0.53, "feedback": 0.15, "frequency (highs)": 1.0}, "how far along its own way each knob stands"
     assert srv.set_effect({"frequency (highs)": 64}, kind="synth", slot=2)["effect"] == "nitro", "the type comes from the slot's file"
 
 
