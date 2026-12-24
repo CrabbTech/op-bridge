@@ -149,10 +149,60 @@ when the server starts; leave both off for local use. A `--host` other than this
 without `--public-url`, is not checked either: give `--public-url http://THAT-ADDRESS:8765` to have it
 checked.
 A server that others can reach, with `--public-url`, `--public` or a `--host` other than `127.0.0.1`,
-`localhost` or `::1`, is refused without `--path-secret`, and with one typed by hand that is
-shorter than 16 characters, so the Field is never exposed without a secret in the URL that nobody
-could guess. With a secret in the URL the server logs no line for each request, so the secret
-does not end up in a log. Stop the tunnel when you are done.
+`localhost` or `::1`, is refused without `--path-secret` (or `--oauth`, below), and with a secret
+typed by hand that is shorter than 16 characters, so the Field is never exposed without a secret in
+the URL that nobody could guess, or a sign-in. With a secret in the URL the server logs no line for
+each request, so the secret does not end up in a log. Stop the tunnel when you are done.
+
+#### Sign-in instead of a secret in the URL (`--oauth`)
+
+A URL that is its own password ends up in browser histories and in other people's logs. With
+`--oauth` the URL holds no secret: a client has to sign in, and the sign-in is a one-time code that
+only this terminal shows.
+
+```bash
+cloudflared tunnel --url http://localhost:8765
+```
+
+```bash
+uv run op-bridge serve --http --port 8765 --oauth --public-url https://YOUR-TUNNEL-HOST
+```
+
+1. The server prints the connector URL, `https://YOUR-TUNNEL-HOST/mcp`. In claude.ai: Settings >
+   Connectors > Add custom connector, paste it, and leave the OAuth client fields empty.
+2. Connect. The browser opens a page of the bridge, "Sign in to the OP-1 field bridge", which names
+   the app that asks and the site the browser goes back to (`claude.ai`).
+3. The terminal shows a line like `sign-in request 1: code K7QM-3XPD ...`. Type that code into the
+   page. The browser returns to Claude, and the connector is connected.
+
+From then on the client sends a token in a header with every request. What to know:
+
+- **The address is fixed when the server starts**, because clients are told where to sign in. A
+  quick tunnel keeps its host for as long as it runs; start it first and the server second, and
+  after a new tunnel add the connector again under the new address. A tunnel with a name of its own
+  (a named cloudflared tunnel on your domain, or the domain ngrok assigns your account) keeps the
+  address for good. `--oauth` needs an `https` address, and it takes the place of `--path-secret`.
+- **Sign-ins live in memory.** Stopping the server signs every client out; after a restart Claude
+  asks you to connect again, and you type a new code. Nothing is written to disk.
+- **The code** is good for one request, five minutes and five tries. Ten wrong codes within ten
+  minutes pause every new sign-in until they are ten minutes old; clients that are signed in go on
+  working. A code that appears when you are not connecting is someone else's request: ignore it,
+  it expires.
+- **Where a sign-in may be sent back to**: Claude's callback (`https://claude.ai/api/mcp/auth_callback`),
+  a program on the computer of the browser (`http://localhost:...`, which is how Claude Code
+  connects), and nothing else. A client with another callback, such as ChatGPT, is refused when it
+  registers, and the terminal prints the address: start the server again with
+  `--oauth-redirect THAT-ADDRESS` if the client is yours.
+- **Tokens**: an access token lasts an hour and is bound to this server's address; the client renews
+  it by itself with a refresh token that is replaced at every use and lasts 30 days from its last
+  use. A replaced refresh token that comes back later ends that sign-in.
+- **The log**: the server prints a line for each request with its method, path and status, never the
+  query or a header, so neither a code nor a token is written anywhere but the one line that shows
+  you the one-time code. The server keeps only hashes of codes and tokens.
+
+Signed in, a client can do what a holder of the secret URL can: play the Field, change its sounds
+and read the session files (the paragraph on file paths above applies). The path secret stays the
+simple option for a quick session; they cannot be combined.
 
 ## Modes and constraints
 
@@ -190,7 +240,7 @@ the mode the file names; where that is lost, the mode is guided.
 
 | Command | What it does |
 |---|---|
-| `op-bridge serve [--http --host --port --path-secret --public-url --allow-origin --public --confine-paths]` | Run the MCP server (stdio by default; `--confine-paths` is on with `--http`). |
+| `op-bridge serve [--http --host --port --path-secret --public-url --allow-origin --public --oauth --oauth-redirect --confine-paths]` | Run the MCP server (stdio by default; `--confine-paths` is on with `--http`). |
 | `op-bridge status` | Configuration and whether the Field is visible. |
 | `op-bridge mode freeform\|guided` | Set the mode. |
 | `op-bridge constraints set\|clear\|show [key=value ...]` | Human-side constraints. |

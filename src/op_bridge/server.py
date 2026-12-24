@@ -3116,15 +3116,17 @@ def make_a_track(brief: str = "a short piece") -> str:
 
 
 def run(transport: str = "stdio", host: str = "127.0.0.1", port: int = 8765, path_secret: str | None = None, public: bool = False,
-        confine: bool | None = None, public_url: str | None = None, allow_origins: tuple[str, ...] | list[str] = ()) -> None:
+        confine: bool | None = None, public_url: str | None = None, allow_origins: tuple[str, ...] | list[str] = (), oauth: bool = False,
+        oauth_redirects: tuple[str, ...] | list[str] = ()) -> None:
     """Serve. `confine` limits the tools that take a file path to OP_BRIDGE_HOME; None means on over HTTP, where whoever
     has the URL is a client (a tunnel, a forwarded port, another program on this computer), and off over stdio, where the
     only client is the program that started the server. `public_url` is the address a tunnel gives the server: the Host
-    and Origin checks stay on and let through that address, this computer's own, and the Origins in `allow_origins`."""
+    and Origin checks stay on and let through that address, this computer's own, and the Origins in `allow_origins`.
+    `oauth` makes every client sign in at that address (signin.py), where a sign-in may also be sent back to `oauth_redirects`."""
     global CONFINED
     CONFINED = transport != "stdio" if confine is None else bool(confine)
     try:
-        _serve(transport, host, port, path_secret, public, public_url, allow_origins)
+        _serve(transport, host, port, path_secret, public, public_url, allow_origins, oauth, oauth_redirects)
     finally:
         _leave()
 
@@ -3240,7 +3242,7 @@ def _naming_refusals(app: Any, sec: Any) -> Any:
 
 
 def _serve(transport: str, host: str, port: int, path_secret: str | None, public: bool, public_url: str | None = None,
-           allow_origins: tuple[str, ...] | list[str] = ()) -> None:
+           allow_origins: tuple[str, ...] | list[str] = (), oauth: bool = False, oauth_redirects: tuple[str, ...] | list[str] = ()) -> None:
     if transport == "stdio":
         _server.run(transport="stdio")
         return
@@ -3251,9 +3253,30 @@ def _serve(transport: str, host: str, port: int, path_secret: str | None, public
     # loopback hosts; settings with the check on and no allowed_hosts would refuse every request with 421.
     sec = TransportSecuritySettings(enable_dns_rebinding_protection=False) if public else checks_for(public_url, allow_origins) if public_url else None
     import uvicorn
-    app = _server.streamable_http_app(host=host, streamable_http_path=path, transport_security=sec)
+    if oauth:
+        if not public_url or path_secret:
+            raise ValueError("sign-in needs the public address clients reach the server at, and takes the place of a secret in the URL")
+        from .signin import SignIn
+        app = _signin_app(SignIn(public_url, redirects=tuple(oauth_redirects)), host, sec)
+    else:
+        app = _server.streamable_http_app(host=host, streamable_http_path=path, transport_security=sec)
     if public_url and not public:
         app = _naming_refusals(app, sec)
     # as the SDK serves it, except that a call that is still at work when the server is told to end gets one second, and not all it wants
-    # and that no line is logged for each request when the URL holds the secret: the secret is the only key, and a log is read by others
-    uvicorn.run(app, host=host, port=port, log_level=_server.settings.log_level.lower(), timeout_graceful_shutdown=1, access_log=not path_secret)
+    # and that uvicorn logs no line for each request when the URL holds the secret (the secret is the only key, and a log is read by
+    # others) or when clients sign in (those lines would carry the query; signin.RequestLog writes lines without it)
+    uvicorn.run(app, host=host, port=port, log_level=_server.settings.log_level.lower(), timeout_graceful_shutdown=1, access_log=not (path_secret or oauth))
+
+
+def _signin_app(door: Any, host: str, transport_security: Any = None) -> Any:
+    """The HTTP app of a server whose clients sign in: the MCP endpoint answers only a request with a token this server
+    issued (401 otherwise, naming where to sign in), beside the SDK's OAuth routes and the page that asks for the code.
+    The server object was made without auth when this module was loaded, so the app is built one level down, where the
+    SDK's own streamable_http_app hands the same arguments."""
+    from .signin import RequestLog
+    app = _server._lowlevel_server.streamable_http_app(
+        streamable_http_path=door.mcp_path, transport_security=transport_security, host=host, auth=door.settings, token_verifier=door.verifier(),
+        auth_server_provider=door, custom_starlette_routes=door.routes(), debug=_server.settings.debug)
+    app.router.routes.insert(0, door.metadata_route())
+    app.add_middleware(RequestLog, say=door.say)
+    return app

@@ -202,6 +202,7 @@ may use, and put its sound back, with every knob as it stood; one records on the
 | Path | Contents |
 |---|---|
 | [`src/op_bridge/server.py`](src/op_bridge/server.py) | The MCP server: every tool, the job runner, the device lock. |
+| [`src/op_bridge/signin.py`](src/op_bridge/signin.py) | Sign-in for a server reached through a tunnel (`--oauth`): the one-time code page and the tokens. |
 | [`src/op_bridge/knowledge.py`](src/op_bridge/knowledge.py) | The guides the model reads through `get_guide`. |
 | [`src/op_bridge/device.py`](src/op_bridge/device.py), [`player.py`](src/op_bridge/player.py) | USB MIDI and audio, score playback and take analysis. |
 | [`src/op_bridge/mtp.py`](src/op_bridge/mtp.py), [`library.py`](src/op_bridge/library.py) | The Field's files over USB, and the library of sounds with what is known about each. |

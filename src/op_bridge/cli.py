@@ -31,7 +31,7 @@ def main(argv: list[str] | None = None) -> int:
 
     s = sub.add_parser("serve", help="run the MCP server")
     s.add_argument("--http", action="store_true", help="Streamable HTTP instead of stdio")
-    s.add_argument("--host", default="127.0.0.1", help="address to listen on; any other than this computer's own (127.0.0.1, localhost, ::1) needs --path-secret")
+    s.add_argument("--host", default="127.0.0.1", help="address to listen on; any other than this computer's own (127.0.0.1, localhost, ::1) needs --path-secret or --oauth")
     s.add_argument("--port", type=int, default=8765)
     s.add_argument("--path-secret", default=None, help="random path segment so the URL itself is the secret; 'auto' generates one")
     s.add_argument("--public-url", default=None, metavar="URL",
@@ -41,6 +41,13 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--allow-origin", action="append", default=[], metavar="ORIGIN",
                    help="with --public-url, one more Origin to answer, like https://app.example.com (the server names each Origin it refuses); may be given more than once")
     s.add_argument("--public", action="store_true", help="accept any Host and Origin header behind a tunnel; the fallback where --public-url cannot be used")
+    s.add_argument("--oauth", action="store_true",
+                   help="make every client sign in, in place of --path-secret: the browser asks for a one-time code that this terminal shows, and from then "
+                        "on the client sends a token and the URL holds no secret. Needs --public-url with a hostname that stays (a named cloudflared tunnel, "
+                        "an ngrok domain). Sign-ins live in memory: after a restart each client connects once more")
+    s.add_argument("--oauth-redirect", action="append", default=[], metavar="URL",
+                   help="with --oauth, a further address a sign-in may be sent back to, besides Claude's callback and a program on the browser's own computer; "
+                        "the terminal names the address when a client is refused for it (repeatable)")
     s.add_argument("--confine-paths", action=argparse.BooleanOptionalAction, default=None,
                    help="let the tools that take a file path (author_sampler_preset, sample_from_take, listen_to_take, stream_to_tape, "
                         "speech_intelligibility) read only files under OP_BRIDGE_HOME, never any WAV on this computer; on by default with --http, off over stdio")
@@ -69,20 +76,42 @@ def main(argv: list[str] | None = None) -> int:
             origins = [public_address(o) for o in a.allow_origin]
         except ValueError as e:
             ap.error(str(e))
+        redirects: tuple[str, ...] = ()
+        if a.oauth:
+            from .signin import https_or_this_computer, return_address
+            if not a.http:
+                ap.error("--oauth goes with --http: over stdio the only client is the program that started the server")
+            if secret:
+                ap.error("--oauth takes the place of --path-secret: with sign-in the URL holds no secret")
+            if not address:
+                ap.error("--oauth needs --public-url https://your-tunnel-host: clients are told where to sign in when the server starts, "
+                         "so the tunnel needs a hostname that stays (a named cloudflared tunnel, an ngrok domain)")
+            try:
+                https_or_this_computer(address)
+                redirects = tuple(return_address(u) for u in a.oauth_redirect)
+            except ValueError as e:
+                ap.error(str(e))
+        elif a.oauth_redirect:
+            ap.error("--oauth-redirect goes with --oauth")
         exposed = a.http and (a.public or bool(address) or a.host not in LOOPBACK)          # reachable from beyond this computer
-        if exposed and not secret:
-            ap.error(f"{'--public' if a.public else '--public-url' if address else '--host ' + a.host} needs --path-secret (use 'auto'): without it anyone who finds the "
-                     "URL, through the tunnel or on the network, can drive the Field")
-        if exposed and len(secret) < MIN_SECRET:
+        if exposed and not secret and not a.oauth:
+            ap.error(f"{'--public' if a.public else '--public-url' if address else '--host ' + a.host} needs --path-secret (use 'auto'), "
+                     "or --oauth with --public-url: without one of them anyone who finds the URL, through the tunnel or on the network, can drive the Field")
+        if exposed and secret and len(secret) < MIN_SECRET:
             ap.error(f"--path-secret is the only key to a server others can reach: use 'auto', or {MIN_SECRET} characters or more that nobody could guess")
         confined = a.http if a.confine_paths is None else a.confine_paths
         if a.http:
             url = f"http://{a.host}:{a.port}/{secret + '/' if secret else ''}mcp"
             print(f"op-bridge MCP server on {url}" + (" (file paths confined to OP_BRIDGE_HOME)" if confined else ""), file=sys.stderr)
-            if address:
+            if a.oauth:
+                print(f"clients sign in: the connector URL is {address}/mcp. When one connects, the code its sign-in page asks for appears here. "
+                      f"Requests for any other host than {address.partition('://')[2]} or this computer are refused", file=sys.stderr)
+            elif address:
                 print(f"the connector URL is {address}/{secret}/mcp; requests for any other host than {address.partition('://')[2]} or this computer are refused", file=sys.stderr)
         end_well(stdio=not a.http)
         behind = {"public_url": address, "allow_origins": origins} if address else {}
+        if a.oauth:
+            behind |= {"oauth": True, "oauth_redirects": redirects}
         run("streamable-http" if a.http else "stdio", a.host, a.port, secret, a.public, confine=a.confine_paths, **behind)
         return 0
     try:
